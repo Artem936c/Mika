@@ -10,6 +10,7 @@ def exercise(browser, url):
     start = url + "?mock=settings&page=tools"
     page.goto(start)
     review = page.locator(".doc-review")
+    review.wait_for(timeout=90000)
     select = review.get_by_role("button", name="Проверить файлы")
     select.click()
     review.get_by_text("Смета.xlsx", exact=True).wait_for()
@@ -36,6 +37,7 @@ def exercise(browser, url):
     review.get_by_role("button", name="Закрыть отчёт").click()
     assert not review.locator("details").count()
     page.goto(start + "&slowdocs=1")
+    review.wait_for(timeout=90000)
     select.click()
     review.get_by_role("button", name="Остановить").click()
     review.get_by_text("Проверка остановлена", exact=True).wait_for()

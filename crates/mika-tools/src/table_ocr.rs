@@ -173,7 +173,11 @@ pub(crate) fn layout(
     if words.len() > crate::page_layout::MAX_WORDS {
         return Err(Status::Limit);
     }
-    let size = if turn % 180 == 0 { (w, h) } else { (h, w) };
+    let size = if turn.is_multiple_of(180) {
+        (w, h)
+    } else {
+        (h, w)
+    };
     let mut tokens = Vec::with_capacity(words.len());
     for word in words {
         if word.text.trim().is_empty() {

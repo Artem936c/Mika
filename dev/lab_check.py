@@ -52,7 +52,7 @@ def check_lab(browser, url):
     page.goto(url + "?mock=settings&page=tools")
     # Loading Settings also compiles the main app on a cold Vite server.
     launcher = page.get_by_role("button", name="Проверить двойной Esc")
-    launcher.wait_for(timeout=20000)
+    launcher.wait_for(timeout=90000)
     page.evaluate("document.fonts.ready.then(() => true)")
     with page.expect_popup() as opened:
         launcher.click()

@@ -72,6 +72,26 @@ jobs:
           } | Set-Content -Encoding utf8NoBOM out/SHA256SUMS.txt
           Get-Content out/SHA256SUMS.txt
           Get-FileHash out/SHA256SUMS.txt | Format-List
+      - name: Test the installer and portable copy on the disposable Windows runner
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable GitHub runner' }
+          $folder = Join-Path $env:RUNNER_TEMP 'MikaCandidate'
+          $portable = Join-Path $env:RUNNER_TEMP 'MikaPortable'
+          if ((Test-Path $folder) -or (Test-Path $portable)) { throw 'Test folders already exist' }
+          $setup = Get-Item out/*-setup.exe
+          $zip = Get-Item out/*.zip
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $portable
+          $expected = (Get-FileHash target/release/mika-gui.exe).Hash
+          if ((Get-FileHash "$portable/mika-gui.exe").Hash -ne $expected) { throw 'Portable payload mismatch' }
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$folder" -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer exit $($install.ExitCode)" }
+          if ((Get-FileHash "$folder/mika-gui.exe").Hash -ne $expected) { throw 'Installed payload mismatch' }
+          if ((Get-FileHash "$folder/licenses/Mika.txt").Hash -ne (Get-FileHash LICENSE).Hash) { throw 'License mismatch' }
+          $uninstall = Start-Process -FilePath "$folder/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$folder/mika-gui.exe")) { throw 'Uninstall failed' }
+          Write-Host "Installed and portable copies verified, SHA256 $expected"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mika-rc-${{ github.sha }}

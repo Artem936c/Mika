@@ -85,7 +85,11 @@ struct Mapping {
 }
 impl Mapping {
     fn new(w: u32, h: u32, turn: u16, skew: f32) -> Self {
-        let (a, b) = if turn % 180 == 0 { (w, h) } else { (h, w) };
+        let (a, b) = if turn.is_multiple_of(180) {
+            (w, h)
+        } else {
+            (h, w)
+        };
         let (s, c) = skew.to_radians().sin_cos();
         let (sin, cos) = match turn {
             90 => (c, -s),

@@ -230,6 +230,7 @@
       {/if}
       <CodeReview {run} {session} {root} {lost} {refresh}/>
     {:else if parser}
+      <p class="inspection-scope">{t('project.untrusted')}</p>
       {#key selected}
         <ProjectInspection {session} {root} {lost} {profile} {report} index={selected} activity={value=>inspecting=value}/>
       {/key}
@@ -327,6 +328,7 @@
 
 <style>
   .review-only {font-size:12px; padding:6px 10px; margin-top:5px}
+  .inspection-scope { font-size:12px; margin:0 0 8px; }
   .checks {
     height: clamp(245px, calc(100cqh - 196px), 650px); overflow-y: auto; scrollbar-width: thin;
     border: 1px solid var(--line2); border-radius: 15px; padding: 10px 13px;

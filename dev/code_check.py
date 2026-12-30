@@ -157,6 +157,19 @@ def exercise(browser, url):
                       ("checkslow","code.verdict.cancelled")]:
         page, panel, msg = visit(params="&"+flag)
         checks = begin(panel)
+        if flag=="checklost":
+            # Hold the recovered reply until we inspect the disconnected state.
+            # Otherwise its 400 ms window can expire between two browser polls.
+            page.evaluate("""() => {
+                const api=window.__TAURI_INTERNALS__, call=api.invoke.bind(api);
+                const recovery=new Promise(resolve=>window.releaseRecovery=resolve);
+                api.invoke=async(cmd,data,...args)=>{
+                    const reply=await call(cmd,data,...args);
+                    if(cmd==='project_checks' && data.request.action==='status' && reply?.verdict==='verified')
+                        await recovery;
+                    return reply;
+                };
+            }""")
         if flag != "checkmissing":
             allow(checks)
         if flag=="checkslow":
@@ -164,6 +177,7 @@ def exercise(browser, url):
         checks.get_by_text(msg[key],exact=True).wait_for()
         assert not checks.locator(".outcome.good").count()
         if flag=="checklost":
+            page.evaluate("window.releaseRecovery()")
             checks.get_by_text(msg["code.verdict.verified"],exact=True).wait_for()
         if flag=="checkmismatch":
             checks.get_by_role("button",name=msg["code.stop"],exact=True).click()
@@ -174,6 +188,8 @@ def exercise(browser, url):
     panel.get_by_role("button",name=msg["project.choose"],exact=True).click()
     panel.get_by_role("button",name=msg["code.checks"],exact=True).click()
     panel.get_by_text(msg["project.untrusted"],exact=True).wait_for()
+    panel.locator("[data-inspection]").wait_for()
+    assert not panel.locator(".start").count()
     assert not panel.locator(".permit").count()
     assert page.evaluate("window.submissions") == 0
     page.close()

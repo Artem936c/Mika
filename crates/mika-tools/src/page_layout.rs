@@ -400,7 +400,7 @@ impl Page {
                 .sum::<usize>()
     }
     fn displayed_width(&self) -> u32 {
-        if self.turn % 180 == 0 {
+        if self.turn.is_multiple_of(180) {
             self.width
         } else {
             self.height

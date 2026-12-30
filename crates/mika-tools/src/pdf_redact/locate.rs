@@ -177,7 +177,7 @@ pub(crate) fn inspect(
                 );
             }
         }
-        let (w, h) = if page.turn % 180 == 0 {
+        let (w, h) = if page.turn.is_multiple_of(180) {
             (frame.w, frame.h)
         } else {
             (frame.h, frame.w)

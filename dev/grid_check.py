@@ -15,7 +15,7 @@ def check(browser, url):
         try:
             page.goto(f"{url}?view=target&mock=grid&grid=1&mode={mode}&path={path}&lang={lang}")
             ui = page.locator('[data-guide="painted"]')
-            ui.wait_for()
+            ui.wait_for(timeout=90000)
             assert ui.locator("[data-cell]").count() == count
             assert ui.evaluate("e => getComputedStyle(e).pointerEvents") == "none"
             assert page.get_by_text("Экран 2" if lang == "ru" else "Display 2", exact=True).count() == 1
