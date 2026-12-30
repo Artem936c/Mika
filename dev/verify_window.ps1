@@ -33,19 +33,23 @@ function Find-WelcomeButton {
     $button = [System.Windows.Automation.PropertyCondition]::new(
         $elem::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
     $until = [DateTime]::UtcNow.AddSeconds(40)
+    $last = $null
     do {
         Start-Sleep -Milliseconds 300
         $app.Refresh()
         if ($app.HasExited) { throw "Mika exited with $($app.ExitCode)" }
         $hwnd = $app.MainWindowHandle
-        if (!$hwnd) { continue }
+        if ($hwnd -eq [IntPtr]::Zero) { continue }
         $root = $elem::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $app.Id) { throw 'Unexpected window owner' }
         foreach ($b in $root.FindAll($scope, $button)) {
             if ($b.Current.Name -in @('Начать без ключа','Start without a key') -and $b.Current.IsEnabled) {
                 $r = $b.Current.BoundingRectangle
                 if ($r.Width -gt 0 -and $r.Height -gt 0) {
-                    return [MikaInput+Point]@{ X = $r.X + $r.Width/2; Y = $r.Y + $r.Height/2 }
+                    # The island animates while the welcome panel opens.
+                    $point = [MikaInput+Point]@{ X = $r.X + $r.Width/2; Y = $r.Y + $r.Height/2 }
+                    if ($point.Equals($last)) { return $point }
+                    $last = $point
                 }
             }
         }
@@ -55,7 +59,7 @@ function Find-WelcomeButton {
 
 function Test-MikaHit([MikaInput+Point]$Point) {
     $target = [MikaInput]::WindowFromPoint($Point)
-    return ($target -and [MikaInput]::GetAncestor($target, 2) -eq $app.MainWindowHandle)
+    return ($target -ne [IntPtr]::Zero -and [MikaInput]::GetAncestor($target, 2) -eq $app.MainWindowHandle)
 }
 
 function Invoke-WelcomeClick([MikaInput+Point]$Point) {
