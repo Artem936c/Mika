@@ -24,6 +24,7 @@ import {
   type ChatItem,
 } from './chat';
 import { isMessageKey } from './i18n';
+import { lang, setLang } from './locale.svelte';
 
 const run = (events: unknown[], start: ChatItem[] = []) => events.reduce<ChatItem[]>(reduceChat, start);
 
@@ -471,6 +472,18 @@ describe('background jobs', () => {
 });
 
 describe('formatSeconds', () => {
+  it('follows the interface language when timing a tool', () => {
+    const original = lang();
+    try {
+      setLang('en');
+      expect(formatSeconds(84)).toBe('0.08');
+      expect(formatSeconds(420)).toBe('0.4');
+      setLang('ru');
+      expect(formatSeconds(84)).toBe('0,08');
+    } finally {
+      setLang(original);
+    }
+  });
   it('uses a comma and fewer digits for longer times', () => {
     expect(formatSeconds(400)).toBe('0,4');
     expect(formatSeconds(3849)).toBe('3,8');

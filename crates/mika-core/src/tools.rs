@@ -384,11 +384,12 @@ impl Tool for TimeTool {
     }
 
     fn assess(&self, _args: &Value) -> Result<Assessment, ToolError> {
+        let lang = crate::i18n::lang();
         Ok(Assessment::new(
             RiskLevel::Low,
-            "Узнать время",
-            "часы компьютера",
-            "только чтение",
+            crate::i18n::tr_in(lang, "flow.get_time"),
+            crate::i18n::tr_in(lang, "core.time.target"),
+            crate::i18n::tr_in(lang, "core.time.reason"),
         ))
     }
 

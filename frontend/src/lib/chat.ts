@@ -2,7 +2,7 @@
 
 import { listJobs, newestJob, parseJob, type JobView, type JobsSeen } from './bgjobs';
 import type { MessageKey } from './i18n';
-import { dateLocale } from './locale.svelte';
+import { dateLocale, lang } from './locale.svelte';
 import { TASK_TOOLS } from './task';
 import { costCard, dayCard, type CostReportData, type DaySummaryData } from './costs';
 
@@ -432,11 +432,12 @@ export function reduceChat(items: ChatItem[], event: unknown): ChatItem[] {
   }
 }
 
-/** Seconds for a tool row: `0,4`, `3,8`, `19`. The unit comes from the locale file. */
+/** Seconds for a tool row, with the decimal separator of the interface language. */
 export function formatSeconds(ms: number): string {
   if (ms <= 0) return '0';
   const digits = ms < 95 ? 2 : ms < 9950 ? 1 : 0;
-  return (ms / 1000).toFixed(digits).replace('.', ',');
+  const value = (ms / 1000).toFixed(digits);
+  return lang() === 'ru' ? value.replace('.', ',') : value;
 }
 
 export interface SpokenWord {

@@ -17,7 +17,7 @@ use mika_core::i18n::{self, Lang};
 use mika_core::llm::{LlmChunk, LlmError, LlmProvider, LlmRequest, LlmStream, Role};
 use mika_core::session::answer_hint;
 use mika_core::task::TASK_RULES;
-use mika_core::tools::{Assessment, ToolRegistry};
+use mika_core::tools::{Assessment, TimeTool, Tool, ToolRegistry};
 use mika_core::{EventBus, StateHandle};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -83,6 +83,9 @@ async fn the_english_interface_changes_the_prompt_and_the_texts_of_the_core() {
     let russian_hint = answer_hint();
     assert!(cyrillic(&russian_hint));
     assert_eq!(i18n::tr("tray.quit"), "Выход");
+    let clock = || TimeTool.assess(&serde_json::json!({})).unwrap();
+    let russian_clock = clock();
+    assert_eq!(russian_clock.summary, "Узнать время");
     agent
         .handle("привет", CancellationToken::new())
         .await
@@ -102,6 +105,12 @@ async fn the_english_interface_changes_the_prompt_and_the_texts_of_the_core() {
 
     assert_eq!(i18n::lang(), Lang::En);
     assert_eq!(i18n::tr("tray.quit"), "Quit");
+    let english_clock = clock();
+    assert_eq!(english_clock.summary, "Get time");
+    assert_eq!(english_clock.target, "computer clock");
+    assert_eq!(english_clock.reason, "read-only");
+    assert_eq!(english_clock.level, russian_clock.level);
+    assert_eq!(english_clock.scope, russian_clock.scope);
     assert_eq!(i18n::tr("no.such.key"), "no.such.key");
     let english_hint = answer_hint();
     assert!(!cyrillic(&english_hint), "{english_hint}");
@@ -128,6 +137,7 @@ async fn the_english_interface_changes_the_prompt_and_the_texts_of_the_core() {
 
     // Back to Russian: the same agent stops sending the reminder.
     i18n::set_lang(Lang::Ru);
+    assert_eq!(clock(), russian_clock);
     agent.set_system_prompt(system_prompt(&AssistantConfig::default()));
     agent
         .handle("ещё раз", CancellationToken::new())
