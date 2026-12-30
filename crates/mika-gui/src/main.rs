@@ -564,7 +564,16 @@ fn main() {
                 .get_webview_window("island")
                 .expect("island window in tauri.conf.json");
             let (origin, scale) = window::place_on(&island, monitor.as_deref())?;
-            island.set_ignore_cursor_events(true)?;
+            bridge::spawn_bridge(app.handle().clone(), bus.clone());
+            tauri::async_runtime::spawn(emotions.run());
+            // Choose the mode before the hit-test thread can queue an island
+            // update on the UI thread. A fresh profile opens a normal window.
+            if start_windowed {
+                window::enter_window_mode(&island, saved_rect)?;
+            } else {
+                island.set_ignore_cursor_events(true)?;
+                window::show_without_activation(&island)?;
+            }
             let drop_app = app.handle().clone();
             let drop_ctx = background.clone();
             window::spawn_click_through(island.clone(), rect.clone(), origin, scale, move || {
@@ -572,13 +581,6 @@ fn main() {
                 let (app, ctx) = (drop_app.clone(), drop_ctx.clone());
                 tauri::async_runtime::spawn(async move { bridge::handle_drop(&app, &ctx) });
             });
-            bridge::spawn_bridge(app.handle().clone(), bus.clone());
-            tauri::async_runtime::spawn(emotions.run());
-            if start_windowed {
-                window::enter_window_mode(&island, saved_rect)?;
-            } else {
-                window::show_without_activation(&island)?;
-            }
             track_window(app.handle().clone(), &island, background.clone());
             take_dropped_files(app.handle().clone(), &island, background.clone());
             if avatar_on_desktop {

@@ -1738,7 +1738,7 @@ export async function install(scenario: string) {
           };
         case 'get_update_info':
           return {
-            current: '1.0.0-rc.1',
+            current: '1.0.0-rc.2',
             manifest_url: params.has('own_update') ? 'https://example.com/mika-update.json' : '',
             default_url: '',
             automatic_checks_allowed: false,
@@ -1850,7 +1850,7 @@ export async function install(scenario: string) {
           ];
         case 'get_general_settings':
           return {
-            version: '1.0.0-rc.1',
+            version: '1.0.0-rc.2',
             autostart: false,
             shortcut: 'Ctrl+Alt+M',
             selection_shortcut: 'Ctrl+Alt+X',
@@ -2314,7 +2314,7 @@ export async function install(scenario: string) {
         case 'test_microphone':
           return 'какая сегодня погода';
         case 'problem_report':
-          return 'Mika 1.0.0-rc.1\nProvider: openai · https://routerai.ru/api/v1 · mistralai/mistral-nemo\n\n--- log ---\n[INFO] Mika starting';
+          return 'Mika 1.0.0-rc.2\nProvider: openai · https://routerai.ru/api/v1 · mistralai/mistral-nemo\n\n--- log ---\n[INFO] Mika starting';
         case 'load_picture':
           return 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="#51308f"/><circle cx="160" cy="100" r="60" fill="#ff7eb6"/></svg>');
         case 'hotkeys_get':

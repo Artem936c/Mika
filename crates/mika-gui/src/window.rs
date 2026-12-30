@@ -433,6 +433,106 @@ struct Placement {
     scale: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputRoute {
+    Window,
+    Through,
+    Island,
+    // The desktop can deny GetCursorPos, e.g. during a remote session.
+    // Limit the clickable canvas to the island until the cursor returns.
+    Clipped([i32; 4]),
+}
+
+impl InputRoute {
+    fn applies_to(self, windowed: bool) -> bool {
+        matches!(self, Self::Window) == windowed
+    }
+}
+
+fn island_input(
+    cursor: Option<(i32, i32)>,
+    placement: Placement,
+    rect: IslandRect,
+    now: Instant,
+    passing: Passing,
+) -> InputRoute {
+    let Placement { origin, scale } = placement;
+    if let Some(cursor) = cursor {
+        return if island_hit(cursor, origin, scale, rect) && !passes_through(cursor, now, passing) {
+            InputRoute::Island
+        } else {
+            InputRoute::Through
+        };
+    }
+    if rect.w <= 0.0 || rect.h <= 0.0 || passing.is_some_and(|(until, _)| now < until) {
+        return InputRoute::Through;
+    }
+    // Window-relative physical pixels. Like island_hit, include the low
+    // edge and exclude the high one, also at a fractional display scale.
+    let px = |value: f64| (value * scale).ceil() as i32;
+    InputRoute::Clipped([
+        px(rect.x - HIT_PAD),
+        px(rect.y - HIT_PAD),
+        px(rect.x + rect.w + HIT_PAD),
+        px(rect.y + rect.h + HIT_PAD),
+    ])
+}
+
+fn set_input_region(window: &WebviewWindow, route: InputRoute) -> tauri::Result<()> {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+
+    let hwnd = window.hwnd()?.0;
+    let region = if let InputRoute::Clipped([left, top, right, bottom]) = route {
+        // SAFETY: CreateRectRgn takes four physical coordinates by value.
+        let region = unsafe { CreateRectRgn(left, top, right, bottom) };
+        if region.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        region
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: the UI thread owns this live window. A null region restores
+    // its full extent. Windows owns a non-null region only on success.
+    if unsafe { SetWindowRgn(hwnd, region, 1) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if !region.is_null() {
+            // SAFETY: the region was created above and ownership did not transfer.
+            unsafe { DeleteObject(region) };
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+// Only the UI thread writes this cache for the single main window. Avoid
+// holding its lock across a Win32 call, which can dispatch window events.
+static APPLIED_INPUT: Mutex<Option<InputRoute>> = parking_lot::const_mutex(None);
+
+fn route_input(window: &WebviewWindow, next: InputRoute) -> tauri::Result<()> {
+    if *APPLIED_INPUT.lock() == Some(next) {
+        return Ok(());
+    }
+    let target = window.clone();
+    window.run_on_main_thread(move || {
+        // A worker update can arrive after the user switched modes.
+        let last = *APPLIED_INPUT.lock();
+        if !next.applies_to(WINDOWED.load(Ordering::Acquire)) || last == Some(next) {
+            return;
+        }
+        if matches!(next, InputRoute::Clipped(_)) || matches!(last, Some(InputRoute::Clipped(_))) {
+            if let Err(e) = set_input_region(&target, next) {
+                log::warn!("setting island region failed: {e}");
+                return;
+            }
+        }
+        match target.set_ignore_cursor_events(next == InputRoute::Through) {
+            Ok(()) => *APPLIED_INPUT.lock() = Some(next),
+            Err(e) => log::warn!("setting mouse input failed: {e}"),
+        }
+    })
+}
+
 /// Names of the connected monitors, for the settings page.
 pub fn monitor_names(window: &WebviewWindow) -> Vec<String> {
     window
@@ -493,8 +593,8 @@ pub fn rect_is_reachable(rect: [i32; 4], monitors: &[(i32, i32, u32, u32)]) -> b
 /// not on top. It keeps no Windows frame: the page draws its own header and edges.
 /// `saved` is where it was last time.
 pub fn enter_window_mode(window: &WebviewWindow, saved: Option<[i32; 4]>) -> tauri::Result<()> {
-    WINDOWED.store(true, Ordering::Relaxed);
-    window.set_ignore_cursor_events(false)?;
+    WINDOWED.store(true, Ordering::Release);
+    route_input(window, InputRoute::Window)?;
     window.set_always_on_top(false)?;
     window.set_skip_taskbar(false)?;
     window.set_resizable(true)?;
@@ -542,7 +642,8 @@ pub fn enter_island_mode(window: &WebviewWindow, monitor: Option<&str>) -> tauri
     window.set_always_on_top(true)?;
     window.set_skip_taskbar(true)?;
     place_on(window, monitor)?;
-    WINDOWED.store(false, Ordering::Relaxed);
+    WINDOWED.store(false, Ordering::Release);
+    route_input(window, InputRoute::Through)?;
     Ok(())
 }
 
@@ -1065,20 +1166,14 @@ pub fn spawn_click_through(
     std::thread::Builder::new()
         .name("island-hit-test".into())
         .spawn(move || {
-            let mut inside_prev: Option<bool> = None;
             let mut tick: u32 = 0;
             loop {
                 tick = tick.wrapping_add(1);
                 if drag_ended() {
                     on_drop();
                 }
-                if WINDOWED.load(Ordering::Relaxed) {
-                    // An ordinary window takes every click; start over when it is the island again.
-                    inside_prev = None;
-                    std::thread::sleep(Duration::from_millis(40));
-                    continue;
-                }
-                if tick.is_multiple_of(60) && window.is_visible().unwrap_or(false) {
+                let windowed = WINDOWED.load(Ordering::Acquire);
+                if !windowed && tick.is_multiple_of(60) && window.is_visible().unwrap_or(false) {
                     if let (Ok(p), Ok(s)) = (window.inner_position(), window.scale_factor()) {
                         *placement.lock() = Placement {
                             origin: (p.x, p.y),
@@ -1086,18 +1181,21 @@ pub fn spawn_click_through(
                         };
                     }
                 }
-                if let Some(cursor) = cursor_position() {
-                    let p = *placement.lock();
-                    let inside = island_hit(cursor, p.origin, p.scale, *rect.lock())
-                        && !passes_through(cursor, Instant::now(), *PASSING.lock());
-                    if inside_prev != Some(inside) {
-                        if let Err(e) = window.set_ignore_cursor_events(!inside) {
-                            log::warn!("set_ignore_cursor_events failed: {e}");
-                        }
-                        inside_prev = Some(inside);
-                    }
+                let next = if windowed {
+                    InputRoute::Window
+                } else {
+                    island_input(
+                        cursor_position(),
+                        *placement.lock(),
+                        *rect.lock(),
+                        Instant::now(),
+                        *PASSING.lock(),
+                    )
+                };
+                if let Err(e) = route_input(&window, next) {
+                    log::warn!("scheduling mouse input failed: {e}");
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                std::thread::sleep(Duration::from_millis(if windowed { 40 } else { 16 }));
             }
         })
         .expect("spawn hit-test thread");
@@ -1402,6 +1500,48 @@ mod tests {
         w: 236.0,
         h: 44.0,
     };
+
+    #[test]
+    fn input_route_rejects_an_island_update_queued_before_opening_the_window() {
+        for route in [
+            InputRoute::Through,
+            InputRoute::Island,
+            InputRoute::Clipped([10, 12, 100, 64]),
+        ] {
+            assert!(!route.applies_to(true));
+            assert!(route.applies_to(false));
+        }
+        assert!(InputRoute::Window.applies_to(true));
+        assert!(!InputRoute::Window.applies_to(false));
+    }
+
+    #[test]
+    fn input_route_keeps_only_the_visible_island_clickable_without_cursor_access() {
+        let p = Placement {
+            origin: (-1460, 0),
+            scale: 1.25,
+        };
+        let now = Instant::now();
+        let route = |cursor, rect, passing| island_input(cursor, p, rect, now, passing);
+        assert_eq!(
+            route(None, IslandRect::default(), None),
+            InputRoute::Through
+        );
+        assert_eq!(
+            route(None, IDLE, None),
+            InputRoute::Clipped([473, 13, 778, 78])
+        );
+        assert_eq!(route(Some((-835, 40)), IDLE, None), InputRoute::Island);
+        assert_eq!(route(Some((-1400, 40)), IDLE, None), InputRoute::Through);
+        let target = [-840, 30, 20, 20];
+        let active = Some((now + PASS_HOLD, target));
+        assert_eq!(route(None, IDLE, active), InputRoute::Through);
+        assert_eq!(route(Some((-835, 40)), IDLE, active), InputRoute::Through);
+        assert_eq!(
+            route(None, IDLE, Some((now, target))),
+            route(None, IDLE, None)
+        );
+    }
 
     #[test]
     fn hit_inside_island() {

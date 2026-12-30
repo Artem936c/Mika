@@ -92,6 +92,10 @@ jobs:
           python -B dev/verify_nsis.py "$portable/mika-gui.exe" "$folder/mika-gui.exe"
           if ($LASTEXITCODE) { throw 'Installed payload mismatch' }
           if ((Get-FileHash "$folder/licenses/Mika.txt").Hash -ne (Get-FileHash LICENSE).Hash) { throw 'License mismatch' }
+          pwsh -NoProfile -NonInteractive -File dev/verify_window.ps1 -Exe "$folder/mika-gui.exe" -Mode window
+          if ($LASTEXITCODE) { throw 'Installed window input test failed' }
+          pwsh -NoProfile -NonInteractive -File dev/verify_window.ps1 -Exe "$portable/mika-gui.exe" -Mode pinned
+          if ($LASTEXITCODE) { throw 'Portable island input test failed' }
           $uninstall = Start-Process -FilePath "$folder/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Test-Path "$folder/mika-gui.exe")) { throw 'Uninstall failed' }
           Write-Host 'Installation, binary comparison, license and uninstall passed'
