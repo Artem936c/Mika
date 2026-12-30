@@ -10,6 +10,18 @@ use crate::window;
 
 pub const UI_CHANNEL: &str = "mika://ui";
 
+/// Save window geometry before Tauri tears down the webview. RunEvent::Exit
+/// handles pending recordings, job cleanup, media volume and journal flush.
+pub fn quit(app: &AppHandle) {
+    if let Some(ctx) = app.try_state::<std::sync::Arc<crate::app::Ctx>>() {
+        ctx.session.stop();
+        if let Err(error) = ctx.save_config() {
+            log::warn!("could not save window settings before exit: {error}");
+        }
+    }
+    app.exit(0);
+}
+
 /// The chat hotkey that was registered, or a note that none was free.
 pub fn shortcut_label() -> String {
     crate::hotkeys::label("chat")
@@ -48,11 +60,11 @@ pub(crate) fn show_window(app: &AppHandle) {
 pub fn install(app: &AppHandle, name: &str) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", tr("tray.open"), true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", tr("tray.hide"), true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", tr("tray.quit"), true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", tr("tray.quit"), true, None::<&str>)?;
     // Greyed out until a screen recording runs: `set_recording` turns it on.
     let rec_stop = MenuItem::with_id(app, "rec_stop", tr("tray.rec_stop"), false, None::<&str>)?;
     let _ = REC_STOP.set(rec_stop.clone());
-    let menu = Menu::with_items(app, &[&open, &toggle, &rec_stop, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &toggle, &rec_stop, &quit_item])?;
     let toggle_item = toggle.clone();
 
     let mut builder = TrayIconBuilder::with_id("mika")
@@ -85,13 +97,7 @@ pub fn install(app: &AppHandle, name: &str) -> tauri::Result<()> {
                     }
                 }
             }
-            "quit" => {
-                // The place of the ordinary window is kept in memory while it moves.
-                if let Some(ctx) = app.try_state::<std::sync::Arc<crate::app::Ctx>>() {
-                    let _ = ctx.save_config();
-                }
-                app.exit(0)
-            }
+            "quit" => quit(app),
             "rec_stop" => stop_recording(app),
             _ => {}
         })
@@ -118,7 +124,7 @@ pub fn install(app: &AppHandle, name: &str) -> tauri::Result<()> {
     app.manage(TrayTexts {
         open,
         toggle,
-        quit,
+        quit: quit_item,
         rec_stop,
     });
     Ok(())

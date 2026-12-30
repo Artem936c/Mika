@@ -144,30 +144,25 @@ fn spawn_notifier(app: tauri::AppHandle, bus: EventBus, ctx: Arc<app::Ctx>) {
     });
 }
 
-/// Remembers where the ordinary window is, and makes its close button bring
-/// the island back instead of quitting.
+/// The main webview also hosts the island. A native close (including
+/// Alt+F4) quits from either presentation. Pinning is an explicit action.
 fn track_window(app: tauri::AppHandle, window: &tauri::WebviewWindow, ctx: Arc<app::Ctx>) {
     use std::sync::atomic::Ordering;
     use tauri::WindowEvent;
     let tracked = window.clone();
-    window.on_window_event(move |event| {
-        if !window::WINDOWED.load(Ordering::Relaxed) {
-            return;
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            tray::quit(&app);
         }
-        match event {
-            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
-                if let Some(rect) = window::window_rect(&tracked) {
-                    ctx.config.lock().window.rect = Some(rect);
-                }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_)
+            if window::WINDOWED.load(Ordering::Relaxed) =>
+        {
+            if let Some(rect) = window::window_rect(&tracked) {
+                ctx.config.lock().window.rect = Some(rect);
             }
-            WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                if let Err(e) = bridge::apply_window_mode(&app, &ctx, false) {
-                    log::warn!("cannot return to the island: {e}");
-                }
-            }
-            _ => {}
         }
+        _ => {}
     });
 }
 

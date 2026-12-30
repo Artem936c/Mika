@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QuitButton from './QuitButton.svelte';
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import Avatar from './Avatar.svelte';
@@ -84,7 +85,7 @@
   </aside>
 
   <section class="page">
-    <h3 use:dragRegion title={t('chat.drag_title')}>{t(`settings.page.${page}`)}</h3>
+    <header class="page-title" use:dragRegion title={t('chat.drag_title')}><h3>{t(`settings.page.${page}`)}</h3><QuitButton /></header>
     <p class="lead">{t(current.lead)}</p>
     {#key `${page}:${changes}`}
       <div class="body">
@@ -189,8 +190,20 @@
     overflow-y: auto;
     padding: 22px 26px 24px;
   }
+  .page-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    position: sticky;
+    top: -22px;
+    z-index: 2;
+    background: var(--panel);
+    margin: -13px -12px 0 0;
+    padding: 6px 0 3px;
+  }
   h3 {
-    margin: 0 0 4px;
+    margin: 0;
     font-size: 19px;
     font-weight: 800;
   }

@@ -49,7 +49,7 @@ public static class MikaInput {
     [DllImport("user32")] public static extern void mouse_event(int flags, int x, int y, int data, UIntPtr extra);
 }
 '@
-function Find-WelcomeButton {
+function Find-MikaButton([string[]]$Labels) {
     $scope = [System.Windows.Automation.TreeScope]::Descendants
     $elem = [System.Windows.Automation.AutomationElement]
     $button = [System.Windows.Automation.PropertyCondition]::new(
@@ -66,7 +66,7 @@ function Find-WelcomeButton {
         $root = $elem::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $app.Id) { throw 'Unexpected window owner' }
         foreach ($b in $root.FindAll($scope, $button)) {
-            if ($b.Current.Name -in @('Начать без ключа','Start without a key') -and $b.Current.IsEnabled) {
+            if ($b.Current.Name -in $Labels -and $b.Current.IsEnabled) {
                 $r = $b.Current.BoundingRectangle
                 if ($r.Width -gt 0 -and $r.Height -gt 0) {
                     # The island animates while the welcome panel opens.
@@ -77,7 +77,7 @@ function Find-WelcomeButton {
             }
         }
     } while ([DateTime]::UtcNow -lt $until)
-    throw 'No clickable welcome button'
+    throw "No clickable button for $($Labels -join ' / ')"
 }
 
 function Test-MikaHit([MikaInput+Point]$Point) {
@@ -85,7 +85,8 @@ function Test-MikaHit([MikaInput+Point]$Point) {
     return ($target -ne [IntPtr]::Zero -and [MikaInput]::GetAncestor($target, 2) -eq [MikaInput]::ForProcess($app.Id))
 }
 
-function Invoke-WelcomeClick([MikaInput+Point]$Point) {
+function Invoke-MikaButton([string[]]$Labels) {
+    $Point = Find-MikaButton $Labels
     $cursor = [MikaInput+Point]::new()
     $interactive = [MikaInput]::GetCursorPos([ref]$cursor)
     if ($interactive -and $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
@@ -110,7 +111,7 @@ function Invoke-WelcomeClick([MikaInput+Point]$Point) {
         throw ('Windows passed the click through Mika ({0}, style 0x{1:x})' -f $Mode,$style)
     }
     if ($interactive) {
-        $center = Find-WelcomeButton
+        $center = Find-MikaButton $Labels
         if (!$center.Equals($Point)) {
             $Point = $center
             if (![MikaInput]::SetCursorPos($Point.X, $Point.Y)) { throw 'Button moved' }
@@ -151,11 +152,21 @@ if ($Mode -eq 'pinned') { @('[window]', 'mode = "pinned"') | Set-Content -Encodi
 [void][MikaInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $app = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe) -WindowStyle Hidden -PassThru
 try {
-    $button = Find-WelcomeButton
-    Invoke-WelcomeClick $button
+    Invoke-MikaButton @('Начать без ключа','Start without a key')
     for ($i=0; $i -lt 60; $i++) {
-        if ((Test-Path $config) -and (Select-String -Quiet -LiteralPath $config -Pattern '^onboarded = true$')) {
+        try {
+            $ready = (Test-Path $config) -and ([IO.File]::ReadAllText($config) -match '(?m)^onboarded = true\r?$')
+        } catch [IO.IOException] {
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        if ($ready) {
             Write-Host "Passed $Mode onboarding"
+            Start-Sleep -Milliseconds 900
+            Invoke-MikaButton @('Закрыть Мику','Quit Mika')
+            if (!$app.WaitForExit(20000)) { throw "The $Mode close button left Mika running" }
+            if ($app.ExitCode -ne 0) { throw "Mika quit with code $($app.ExitCode)" }
+            Write-Host "Passed $Mode quit by X, process exit 0"
             return
         }
         Start-Sleep -Milliseconds 100

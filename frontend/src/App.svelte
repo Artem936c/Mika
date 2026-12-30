@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QuitButton from './lib/QuitButton.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -586,6 +587,7 @@
 {#snippet permissionLayer()}
   {#if pending}
     <div class="access-layer" role="dialog" aria-modal="true" aria-label={pending.assessment.summary}>
+      <div class="access-exit"><QuitButton /></div>
       <div class="access-sheet">
         <ConfirmCard {pending} onanswer={answer} compact />
       </div>
@@ -779,6 +781,7 @@
     background: rgb(2 3 10 / 67%);
     backdrop-filter: blur(4px);
   }
+  .access-exit { position: absolute; right: 13px; top: 10px; z-index: 1; }
   .access-sheet { width: min(100%, 490px); min-width: 0; }
   /* Each form keeps its final size while the island springs to it. */
   /* Ordinary window: the chat or the settings fill it. The window itself is

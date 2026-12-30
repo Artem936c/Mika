@@ -83,7 +83,7 @@ def check_requests(browser, url):
     local.click()
     page.locator(".cbar").wait_for()
     assert "тише" in page.locator(".setup").inner_text()
-    page.locator(".cbar > .ib:last-child").click()
+    page.locator("[data-chat-collapse]").click()
     page.locator(".iw").click()
     page.locator(".cbar").wait_for()
     page.goto(url + "?mock=settings&page=permissions&grant")

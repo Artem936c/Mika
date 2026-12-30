@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QuitButton from './QuitButton.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { talkingNow } from './model/voice.svelte';
@@ -322,10 +323,11 @@
       >
         <Icon name="out" />
       </button>
-      <button class="ib" title={t('chat.settings')} aria-label={t('chat.settings')} onclick={onsettings}><Icon name="set" /></button>
+      <button class="ib" data-chat-settings title={t('chat.settings')} aria-label={t('chat.settings')} onclick={onsettings}><Icon name="set" /></button>
       {#if !windowed}
-        <button class="ib" title={t('chat.close_title')} aria-label={t('chat.close')} onclick={onclose}><Icon name="x" /></button>
+        <button class="ib" data-chat-collapse title={t('chat.close_title')} aria-label={t('chat.close')} onclick={onclose}><Icon name="chevron-down" /></button>
       {/if}
+      <QuitButton />
     </header>
 
     {#if automatic}
@@ -636,15 +638,11 @@
     border-bottom: 1px solid var(--line);
   }
   @container dialogue (max-width: 586px) {
-    .cbar { gap: 5px; padding-inline: 10px; }
-    .cbar .tg { padding-inline: 8px; }
-  }
-  @container dialogue (max-width: 532px) {
     .cbar { gap: 4px; padding-inline: 8px; }
     .cbar .tg { width: 30px; justify-content: center; padding: 0; }
     .cbar .tg span { display: none; }
   }
-  @container dialogue (max-width: 354px) {
+  @container dialogue (max-width: 390px) {
     .cbar { gap: 3px; padding-inline: 6px; }
     .cbar > span:first-child { display: none; }
   }

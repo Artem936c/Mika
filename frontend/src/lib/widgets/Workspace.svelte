@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QuitButton from '../QuitButton.svelte';
   import { onMount, tick, type Snippet } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -193,6 +194,7 @@
           <button class="tiny" title={t('chat.pin_title')} aria-label={t('home.collapse')} onclick={pin}><Icon name="picture-in-picture-2" size={17}/></button>
           <button class="tiny" title={t('home.minimize')} aria-label={t('home.minimize')} onclick={()=>getCurrentWindow().minimize().catch(()=>{})}><Icon name="minus" size={16}/></button>
           <button class="tiny" title={t('home.maximize')} aria-label={t('home.maximize')} onclick={toggleMaximize}><Icon name="maximize-2" size={15}/></button>
+          {#if !disabled}<QuitButton />{/if}
         </div>
       </div>
       {#if !desk.masked&&!disabled}<Clarify {go}/>{/if}

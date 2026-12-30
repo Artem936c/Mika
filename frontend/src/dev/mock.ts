@@ -78,7 +78,7 @@ import {mockCounters} from './load';
 import {mockPlayers} from './player';
 import {demoReferences} from './reference';
 import {demoPlaces} from './places';
-import { mockIPC } from '@tauri-apps/api/mocks';
+import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { clock } from '../lib/chat';
 
@@ -1420,6 +1420,7 @@ export async function install(scenario: string) {
   }
   const savedRecipes:import('../lib/selection').Recipe[]=[];
   let spellings: { heard: string; written: string }[] = [];
+  mockWindows('island');
   mockIPC(
     (cmd, args) => {
       const a = (args ?? {}) as Record<string, unknown>;
@@ -3286,9 +3287,7 @@ export async function install(scenario: string) {
         await wait(500);
         // `&notice`: the chat stays, with the notice of a run that was cut short.
         if (scenario === 'journal' && params.has('notice')) break;
-        // The settings button: the last one of an ordinary window, the one before «close» in the island.
-        // Children of the header only: the character menu holds a button of its own.
-        click(windowed ? '.cbar > .ib:last-child' : '.cbar > .ib:nth-last-child(2)');
+        click('[data-chat-settings]');
         await wait(500);
         const page =scenario === 'journal' ? 'journal' : params.get('page');
         if (page) {

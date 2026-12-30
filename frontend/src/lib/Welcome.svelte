@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QuitButton from './QuitButton.svelte';
   // First run: the provider, then what she may use. Everything that listens,
   // looks or goes online stays off until the user turns it on here or later.
   import { invoke } from '@tauri-apps/api/core';
@@ -93,13 +94,13 @@
 
   <section class="page">
     {#if restoring}
-      <h3 use:dragRegion>{t('backup.title')}</h3>
+      <header class="page-title" use:dragRegion><h3>{t('backup.title')}</h3><QuitButton /></header>
       <Backup {name} mode="import" />
       <div class="nav">
         <button class="link" onclick={() => (restoring = false)}>{t('backup.welcome_back')}</button>
       </div>
     {:else if step === 0}
-      <h3 use:dragRegion>{t('welcome.step_provider')}</h3>
+      <header class="page-title" use:dragRegion><h3>{t('welcome.step_provider')}</h3><QuitButton /></header>
       <div class="local">
         <button class="bt pri" onclick={startLocal}>{t('welcome.local')}</button>
         <span>{t('welcome.local_hint', { name })}</span>
@@ -110,7 +111,7 @@
         <Providers />
       </details>
     {:else}
-      <h3 use:dragRegion>{t('welcome.step_privacy')}</h3>
+      <header class="page-title" use:dragRegion><h3>{t('welcome.step_privacy')}</h3><QuitButton /></header>
       <p class="lead">{t('welcome.privacy_lead')}</p>
       <div class="stack">
         <Switch checked={web} title={t('tools.web')} sub={t('tools.web_sub')} onchange={setWeb} />
@@ -190,8 +191,20 @@
     display: flex;
     flex-direction: column;
   }
+  .page-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    position: sticky;
+    top: -22px;
+    z-index: 2;
+    background: var(--panel);
+    margin: -13px -12px 0 0;
+    padding: 6px 0 3px;
+  }
   h3 {
-    margin: 0 0 4px;
+    margin: 0;
     font-size: 19px;
     font-weight: 800;
   }

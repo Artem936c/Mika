@@ -86,6 +86,8 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 **[Mika 1.0.0-rc.5](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.5)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
 
+**Quit Mika** with the × button at the top right, Alt+F4 or Quit in the tray menu. Pinning the island keeps the app running.
+
 Settings → Permissions defaults to **Minimum prompts**. Check the addresses on the first card and select **Trust services** to remember them across chats. Mika asks before sending messages, running high-risk actions and accessing new private data. Choose **Step by step** for separate prompts.
 
 **Allow all** requires an explicit choice on this PC and survives a restart. It allows local requests to run high-risk actions, message people and send data to providers without further prompts. Explicit blocks still apply. To turn it off, click **Allow all is on** in chat and choose **Minimum prompts**. Press Esc twice to stop desktop control.
