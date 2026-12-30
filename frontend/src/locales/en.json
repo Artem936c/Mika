@@ -2062,6 +2062,7 @@
   "core.quick.date": "Today is {weekday}, {month} {day}.",
   "core.quick.months": "January,February,March,April,May,June,July,August,September,October,November,December",
   "core.quick.weekdays": "Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday",
+  "core.quick.timerUnits": "I heard a clock time, so I didn’t set a timer. Say the duration with units, for example “Set a timer for five minutes.”",
   "core.quick.scrollRepeat": "I didn’t scroll. Give one area and direction together, for example “scroll area two up”.",
   "core.quick.timer": "Timer for {span}.",
   "core.quick.timer_text": "Timer",

@@ -726,6 +726,30 @@ fn after_any<'a>(words: &'a [&'a str], prefixes: &[&str]) -> Option<&'a [&'a str
         .min_by_key(|rest| rest.len())
 }
 
+/// Speech recognizers sometimes turn a duration into a clock reading. Never
+/// infer hours or minutes from that punctuation. Leave questions, dictation,
+/// reminders and explicit durations to their normal handlers.
+pub(crate) fn spoken_timer_needs_units(text: &str, names: &[&str]) -> bool {
+    let Some((before, after)) = text.rsplit_once(':') else {
+        return false;
+    };
+    if !before.trim_end().ends_with(|c: char| c.is_ascii_digit())
+        || !after.trim_start().starts_with(|c: char| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let words = trimmed(text, names);
+    let parts: Vec<_> = words.iter().map(String::as_str).collect();
+    after_any(&parts, RU.timer)
+        .or_else(|| after_any(&parts, EN.timer))
+        .is_some_and(|tail| {
+            matches!(tail.len(), 2 | 3)
+                && tail
+                    .iter()
+                    .all(|word| word.bytes().all(|c| c.is_ascii_digit()))
+        })
+}
+
 /// A level 0–100, maybe followed by a word of percent, and nothing else.
 fn percent(rest: &[&str], lang: Lang, percent: &[&str]) -> Option<u8> {
     let (n, used) = number(rest, lang)?;
@@ -1285,6 +1309,37 @@ mod tests {
 
     fn en(text: &str) -> Option<QuickAction> {
         match_quick(text, Lang::En, NAMES)
+    }
+
+    #[test]
+    fn clock_like_speech_is_not_a_duration() {
+        for text in [
+            "Поставь таймер на 2:50.",
+            "Эй, Мика, засеки на 02 : 50, пожалуйста.",
+            "Set a timer for 02:50, please.",
+            "Timer for 1:02:30",
+        ] {
+            assert!(spoken_timer_needs_units(text, NAMES), "{text}");
+        }
+        for text in [
+            "Таймер на 25 минут",
+            "Мика, поставь таймер на два часа пятьдесят минут",
+            "Сколько осталось на таймере в 2:50?",
+            "Напомни позвонить в 2:50",
+            "Диктовка, поставь таймер на 2:50.",
+            "How do I set a timer for 2:50?",
+            "Set a timer for 2 minutes and 50 seconds",
+        ] {
+            assert!(!spoken_timer_needs_units(text, NAMES), "{text}");
+        }
+        assert_eq!(
+            ru("Поставь таймер на двадцать пять минут."),
+            Some(Timer { seconds: 1500 })
+        );
+        assert_eq!(
+            en("Set a timer for 2 minutes and 50 seconds."),
+            Some(Timer { seconds: 170 })
+        );
     }
 
     #[test]

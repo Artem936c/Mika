@@ -856,18 +856,26 @@ impl Session {
         self.submit_checked(text, None, attachments, Origin::Local, None)
     }
 
-    fn local_hint(&self, text: &str) -> bool {
+    fn local_hint(&self, text: &str, origin: Origin) -> bool {
         let source = self.quick.lock().clone();
         let setup = source.map(|f| f()).unwrap_or_default();
         let names = setup.names.iter().map(String::as_str).collect::<Vec<_>>();
-        if crate::dispatch_once::needs_voice_details(text, &names) {
-            self.bus.publish(Event::UserText { text: text.into() });
-            self.bus.publish(Event::AssistantText {
-                text: crate::i18n::tr(if setup.enabled {
+        let hint =
+            if origin == Origin::Voice && crate::quick::spoken_timer_needs_units(text, &names) {
+                Some("core.quick.timerUnits")
+            } else if crate::dispatch_once::needs_voice_details(text, &names) {
+                Some(if setup.enabled {
                     "core.quick.memoRepeat"
                 } else {
                     "core.quick.memoDisabled"
-                }),
+                })
+            } else {
+                None
+            };
+        if let Some(key) = hint {
+            self.bus.publish(Event::UserText { text: text.into() });
+            self.bus.publish(Event::AssistantText {
+                text: crate::i18n::tr(key),
                 spoken: None,
             });
             return true;
@@ -976,7 +984,9 @@ impl Session {
                 return Submitted::Asleep;
             }
             Some(action) => return self.start_quick(action, text, origin, token),
-            None if attachments.is_empty() && self.local_hint(text) => return Submitted::Hinted,
+            None if attachments.is_empty() && self.local_hint(text, origin) => {
+                return Submitted::Hinted
+            }
             None => {}
         }
         let shown = text.to_string();
@@ -1021,7 +1031,7 @@ impl Session {
                     self.orders.queue(&self.cancel.lock()),
                 ))
             }
-            None if self.local_hint(text) => return Some(Submitted::Hinted),
+            None if self.local_hint(text, origin) => return Some(Submitted::Hinted),
             None => {}
         }
         let token = self.orders.queue(&self.cancel.lock());
@@ -2359,7 +2369,7 @@ mod tests {
                 "Отправь Ивану текст «Как записать голосовое?»",
                 "Какое голосовое сообщение мне пришло?",
             ] {
-                assert!(!s.local_hint(ordinary), "{ordinary}");
+                assert!(!s.local_hint(ordinary, Origin::Local), "{ordinary}");
             }
         }
     }
@@ -2384,6 +2394,39 @@ mod tests {
         assert!(drain(&mut rx)
             .iter()
             .all(|e| !matches!(e, Event::ToolStarted { .. })));
+    }
+
+    #[tokio::test]
+    async fn voice_timer_with_a_clock_reading_needs_units_before_any_action() {
+        // A recording of "двадцать пять минут" can become "2:50". Neither
+        // a local timer nor a model should guess which unit was intended.
+        for enabled in [true, false] {
+            let (s, bus, _, calls) = quick_session(enabled, Arc::new(NoModel));
+            let mut rx = bus.subscribe();
+            let ru = "Мика, поставь таймер на 2:50.";
+            let en = "Set a timer for 2:50, please.";
+            assert!(!s.local_hint(ru, Origin::Local));
+            assert!(!s.local_hint(en, Origin::Telegram));
+            assert_eq!(s.capture_voice().submit(ru), Submitted::Hinted);
+            assert_eq!(
+                s.submit_new_from(en, Origin::Voice),
+                Some(Submitted::Hinted)
+            );
+            let events = drain(&mut rx);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, Event::AssistantText { .. }))
+                    .count(),
+                2
+            );
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, Event::ToolStarted { .. })));
+            assert!(calls.lock().is_empty());
+            assert!(s.confirms.pending().is_none());
+            assert!(s.orders.active().is_empty());
+        }
     }
 
     #[tokio::test]
