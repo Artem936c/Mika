@@ -143,6 +143,7 @@
 </div>
 
 <style>
+  .mp { container-type: inline-size; }
   .row {
     display: flex;
     gap: 8px;
@@ -277,5 +278,15 @@
   .card .bt {
     align-self: flex-start;
     margin-top: 4px;
+  }
+  @container (max-width: 345px) {
+    .row { flex-direction: column; }
+    .row .fld { flex: none; }
+    .row .bt { justify-content: center; }
+  }
+  @container (max-width: 440px) {
+    .cols { grid-template-columns: minmax(0, 1fr); }
+    .card { overflow-wrap: anywhere; }
+    ul { max-height: 170px; }
   }
 </style>

@@ -51,12 +51,12 @@
 <div class="prov">
   <div class="ico"><Icon name="mon" size={19} /></div>
   <div class="what"><b>{t('providers.vision')}</b><small>{t('providers.vision_sub')}</small></div>
-  <span class="lat">{vision.trim() || t('providers.same_model')}</span>
+  <span class="lat" title={vision.trim() || undefined}>{vision.trim() || t('providers.same_model')}</span>
 </div>
 <div class="prov">
   <div class="ico"><Icon name="star" size={19} /></div>
   <div class="what"><b>{t('providers.image')}</b><small>{t('providers.image_sub')}</small></div>
-  <span class="lat" class:ok={!!imageModel.trim()}>{imageModel.trim() || t('providers.off')}</span>
+  <span class="lat" class:ok={!!imageModel.trim()} title={imageModel.trim() || undefined}>{imageModel.trim() || t('providers.off')}</span>
 </div>
 
 <div class="form">
@@ -85,6 +85,7 @@
 <style>
   .prov {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 14px;
     padding: 14px 16px;
@@ -105,6 +106,8 @@
   }
   .what {
     min-width: 0;
+    flex: 1 1 145px;
+    overflow-wrap: anywhere;
   }
   .what b {
     display: block;
@@ -118,7 +121,8 @@
   .lat {
     margin-left: auto;
     flex: none;
-    max-width: 220px;
+    box-sizing: border-box;
+    max-width: min(250px, 100%);
     overflow: hidden;
     text-overflow: ellipsis;
     font-size: 12px;

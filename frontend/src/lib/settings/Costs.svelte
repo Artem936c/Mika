@@ -340,6 +340,7 @@
   }
   .rows {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 4px;
   }
   .model {
@@ -401,6 +402,12 @@
     gap: 1px;
     text-align: right;
     white-space: normal;
+  }
+  @container (max-width: 540px) {
+    .row { flex-wrap: wrap; gap: 5px 12px; }
+    .row .who { flex-basis: 100%; }
+    .row .units, .row .money { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+    .row .money, .row .small { margin-left: auto; }
   }
   .notes {
     display: flex;

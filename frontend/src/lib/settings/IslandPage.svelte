@@ -178,8 +178,11 @@
   }
   .themes {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
+  }
+  @container (max-width: 405px) {
+    .themes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .tile {
     all: unset;

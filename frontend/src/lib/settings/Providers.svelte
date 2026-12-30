@@ -210,9 +210,7 @@
     display: block;
     color: var(--mute);
     font-size: 12.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .lat {
     margin-left: auto;
@@ -238,6 +236,16 @@
     padding: 16px;
     border-radius: 16px;
     border: 1px solid var(--line);
+    container-type: inline-size;
+  }
+  .seg { max-width: 100%; box-sizing: border-box; flex-wrap: wrap; }
+  .seg button { flex: 1 0 auto; text-align: center; }
+  @container (max-width: 335px) {
+    .seg { display: flex; }
+    .seg button { padding-inline: 7px; }
+  }
+  @container (max-width: 285px) {
+    .seg button:first-child { flex-basis: 100%; box-sizing: border-box; }
   }
   label,
   .lab {
@@ -263,6 +271,7 @@
     font-size: 12.5px;
     color: var(--mute);
     user-select: text;
+    overflow-wrap: anywhere;
   }
   .status.ok {
     color: var(--ok);

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import Icon from './Icon.svelte';
   import { isMessageKey, t } from './i18n';
@@ -71,8 +71,21 @@
   let cloud = $state<CloudView | null>(null);
   let changing = $state(false);
   let reviewAll = $state(false);
+  let modeChoice = $state<HTMLButtonElement>();
+  let warning = $state<HTMLDivElement>();
   const automatic = $derived(cloud?.mode === 'allow_all');
   let revision = 0;
+
+  async function review(enabled: boolean) {
+    reviewAll = enabled && !automatic;
+    await tick();
+    if (reviewAll) {
+      warning?.scrollIntoView({ block: 'nearest' });
+    } else {
+      modeChoice?.focus({ preventScroll: true });
+      modeChoice?.scrollIntoView({ block: 'nearest' });
+    }
+  }
 
   async function refreshCloud() {
     const stamp = ++revision;
@@ -164,19 +177,19 @@
           onclick={() => setMode('minimum')}>{t('permissions.fewer')}</button>
         <button class:on={cloud.mode === 'step_by_step'} aria-pressed={cloud.mode === 'step_by_step'} disabled={changing}
           onclick={() => setMode('step_by_step')}>{t('permissions.each')}</button>
-        <button class="all" class:on={automatic} aria-pressed={automatic} disabled={changing}
+        <button class="all" bind:this={modeChoice} class:on={automatic} aria-pressed={automatic} disabled={changing}
           aria-expanded={reviewAll}
-          onclick={() => (reviewAll = !reviewAll && !automatic)}>{t('permissions.all')}</button>
+          onclick={() => review(!reviewAll)}>{t('permissions.all')}</button>
       </div>
     </header>
     {#if reviewAll || automatic}
-      <div class="warning" role="status" data-mode-warning>
+      <div class="warning" bind:this={warning} role="status" data-mode-warning>
         <strong><Icon name="shield" size={16} />{t(automatic ? 'permissions.active_all' : 'permissions.all_title')}</strong>
         <p>{t('permissions.all_hint')}</p>
         <div class="mode-limit">{t('permissions.all_limits')}</div>
         {#if reviewAll}
           <div class="choices">
-            <button class="bt" disabled={changing} onclick={() => (reviewAll = false)}>{t('permissions.cancel_all')}</button>
+            <button class="bt" disabled={changing} onclick={() => review(false)}>{t('permissions.cancel_all')}</button>
             <button class="bt enable" disabled={changing} onclick={() => setMode('allow_all')}>{t('permissions.enable_all')}</button>
           </div>
         {/if}
@@ -322,7 +335,7 @@
   .prompt-mode .seg { max-width: 100%; }
   .prompt-mode .all.on, .enable { background: color-mix(in srgb, var(--warn) 14%, var(--island)); color: var(--warn); }
   .enable, .prompt-mode.automatic { border-color: color-mix(in srgb, var(--warn) 48%, transparent); }
-  .warning { margin-top: 15px; }
+  .warning { margin-top: 15px; scroll-margin-block: 12px; }
   .warning strong { display: flex; gap: 7px; align-items: center; color: var(--warn); }
   .warning p { margin-top: 7px; }
   .choices { flex-wrap: wrap; }
@@ -434,6 +447,22 @@
   .by {
     flex: none;
     color: var(--dim);
+  }
+  @container (max-width: 670px) {
+    .perm, li {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 5px 12px;
+    }
+    .perm .seg { grid-area: 1 / 2 / 3 / 3; }
+    .perm .tool, li .tool, .d { overflow-wrap: anywhere; }
+    .perm .named, .perm code, li code {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    li .tool, li code { grid-column: 1 / -1; }
+    li .rk, li .by { justify-self: end; }
+    .inbox-access .grant { flex-wrap: wrap; }
   }
   .err {
     margin: 10px 0 0;

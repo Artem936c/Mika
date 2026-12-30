@@ -725,6 +725,7 @@
   }
   .rate {
     width: 100%;
+    margin-inline: 0;
     accent-color: var(--v);
   }
   .acts {

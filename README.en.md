@@ -84,7 +84,7 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ## Installation
 
-**[Mika 1.0.0-rc.5](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.5)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
+**[Mika 1.0.0-rc.6](docs/releases/1.0.0-rc.6.md)** for Windows x64 improves first-run setup and settings on small windows. It installs as Mika Dev with a profile shared by release candidates. Automatic updates are disabled. [Published builds](https://github.com/Artem936c/Mika/releases). Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
 
 **Quit Mika** with the × button at the top right, Alt+F4 or Quit in the tray menu. Pinning the island keeps the app running.
 

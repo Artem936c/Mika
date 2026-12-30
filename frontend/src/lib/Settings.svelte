@@ -50,6 +50,11 @@
 
   // svelte-ignore state_referenced_locally
   let page = $state<Page>(start);
+  let panel: HTMLElement;
+  function selectPage(next: Page) {
+    page = next;
+    panel.scrollTo(0, 0);
+  }
   const current = $derived(PAGES.find((p) => p.id === page) ?? PAGES[0]);
   // A setting changed by conversation: the open page is drawn anew with it (decision 0046).
   let changes = $state(0);
@@ -77,14 +82,14 @@
     </div>
     <nav>
       {#each PAGES as p (p.id)}
-        <button class:on={page === p.id} aria-current={page === p.id ? 'page' : undefined} onclick={() => (page = p.id)}>
+        <button class:on={page === p.id} aria-current={page === p.id ? 'page' : undefined} onclick={() => selectPage(p.id)}>
           <Icon name={p.icon} />{t(`settings.page.${p.id}`)}
         </button>
       {/each}
     </nav>
   </aside>
 
-  <section class="page">
+  <section class="page" bind:this={panel}>
     <header class="page-title" use:dragRegion title={t('chat.drag_title')}><h3>{t(`settings.page.${page}`)}</h3><QuitButton /></header>
     <p class="lead">{t(current.lead)}</p>
     {#key `${page}:${changes}`}
@@ -188,6 +193,7 @@
     min-width: 0;
     min-height: 0;
     overflow-y: auto;
+    scroll-padding-top: 54px;
     padding: 22px 26px 24px;
   }
   .page-title {

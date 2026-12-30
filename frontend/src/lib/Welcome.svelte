@@ -13,9 +13,16 @@
 
   let { name, ondone }: { name: string; ondone: () => void } = $props();
 
-  let step = $state(0);
-  // «I have a copy from another PC»: the restore block instead of the steps.
-  let restoring = $state(false);
+  let width = $state(0);
+  let height = $state(0);
+  const wide = $derived(width >= 900 && height >= 590);
+  type Step = 'provider' | 'privacy' | 'restore';
+  let step = $state<Step>('provider');
+  let panel: HTMLElement;
+  function show(next: Step) {
+    step = next;
+    panel.scrollTo(0, 0);
+  }
   let web = $state(false);
   let screen = $state(false);
   let mic = $state(false);
@@ -80,27 +87,34 @@
   }
 </script>
 
-<div class="wel">
+<div class="wel" class:wide bind:clientWidth={width} bind:clientHeight={height}>
+  <div class="exit" use:dragRegion><QuitButton /></div>
   <aside class="side">
-    <div class="who" use:dragRegion><Avatar view="head" emotion="joy" size={56} /></div>
+    <div class="who" use:dragRegion>
+      {#if wide}
+        <div class="portrait"><Avatar view="full" emotion="joy" /></div>
+      {:else}
+        <Avatar view="head" emotion="joy" size={56} />
+      {/if}
+    </div>
     <b>{t('welcome.hello', { name })}</b>
     <p>{t('welcome.lead')}</p>
     <ol>
-      <li class:on={step === 0}>{t('welcome.step_provider')}</li>
-      <li class:on={step === 1}>{t('welcome.step_privacy')}</li>
+      <li class:on={step === 'provider'}>{t('welcome.step_provider')}</li>
+      <li class:on={step === 'privacy'}>{t('welcome.step_privacy')}</li>
     </ol>
     <LanguagePicker {name} compact />
   </aside>
 
-  <section class="page">
-    {#if restoring}
-      <header class="page-title" use:dragRegion><h3>{t('backup.title')}</h3><QuitButton /></header>
+  <section class="page" bind:this={panel}>
+    {#if step === 'restore'}
+      <header class="page-title" use:dragRegion><h3>{t('backup.title')}</h3></header>
       <Backup {name} mode="import" />
       <div class="nav">
-        <button class="link" onclick={() => (restoring = false)}>{t('backup.welcome_back')}</button>
+        <button class="link" onclick={() => show('provider')}>{t('backup.welcome_back')}</button>
       </div>
-    {:else if step === 0}
-      <header class="page-title" use:dragRegion><h3>{t('welcome.step_provider')}</h3><QuitButton /></header>
+    {:else if step === 'provider'}
+      <header class="page-title" use:dragRegion><h3>{t('welcome.step_provider')}</h3></header>
       <div class="local">
         <button class="bt pri" onclick={startLocal}>{t('welcome.local')}</button>
         <span>{t('welcome.local_hint', { name })}</span>
@@ -111,7 +125,7 @@
         <Providers />
       </details>
     {:else}
-      <header class="page-title" use:dragRegion><h3>{t('welcome.step_privacy')}</h3><QuitButton /></header>
+      <header class="page-title" use:dragRegion><h3>{t('welcome.step_privacy')}</h3></header>
       <p class="lead">{t('welcome.privacy_lead')}</p>
       <div class="stack">
         <Switch checked={web} title={t('tools.web')} sub={t('tools.web_sub')} onchange={setWeb} />
@@ -126,14 +140,14 @@
         {/if}
       </div>
     {/if}
-    {#if !restoring}
+    {#if step !== 'restore'}
       {#if note}<p class="err">{note}</p>{/if}
       <div class="nav">
-        {#if step > 0}<button class="bt" onclick={() => (step -= 1)}>{t('welcome.back')}</button>{/if}
-        {#if step === 0}<button class="link" onclick={() => (restoring = true)}>{t('backup.welcome_link')}</button>{/if}
+        {#if step === 'privacy'}<button class="bt" onclick={() => show('provider')}>{t('welcome.back')}</button>{/if}
+        {#if step === 'provider'}<button class="link" onclick={() => show('restore')}>{t('backup.welcome_link')}</button>{/if}
         <span class="grow"></span>
-        {#if step === 0}
-          <button class="bt pri" onclick={() => (step = 1)}>{t('welcome.next')}</button>
+        {#if step === 'provider'}
+          <button class="bt pri" onclick={() => show('privacy')}>{t('welcome.next')}</button>
         {:else}
           <button class="bt pri" onclick={finish}>{t('welcome.done')}</button>
         {/if}
@@ -144,15 +158,24 @@
 
 <style>
   .wel {
+    position: relative;
     display: grid;
-    grid-template-columns: 240px 1fr;
+    grid-template-columns: 208px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     width: 100%;
     height: 100%;
     text-align: left;
     background: var(--panel);
   }
+  .exit {
+    position: absolute;
+    z-index: 3;
+    right: 14px;
+    top: 10px;
+  }
   .side {
-    padding: 22px 20px;
+    padding: 18px 15px;
+    overflow-y: auto;
     border-right: 1px solid var(--line);
     background: linear-gradient(180deg, var(--deep-a), var(--deep-b));
   }
@@ -187,21 +210,22 @@
     min-width: 0;
     min-height: 0;
     overflow-y: auto;
-    padding: 22px 26px 18px;
+    padding: 0 18px 18px;
+    scroll-padding-top: 62px;
     display: flex;
     flex-direction: column;
   }
+  .page > * { flex: none; }
   .page-title {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     position: sticky;
-    top: -22px;
+    top: 0;
     z-index: 2;
     background: var(--panel);
-    margin: -13px -12px 0 0;
-    padding: 6px 0 3px;
+    padding: 14px 40px 10px 0;
   }
   h3 {
     margin: 0;
@@ -264,8 +288,7 @@
     user-select: text;
   }
   .nav {
-    margin-top: auto;
-    padding-top: 16px;
+    padding-top: 20px;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -282,4 +305,47 @@
   .link:hover {
     color: #fff;
   }
+  .wel.wide {
+    grid-template-columns: clamp(300px, 33%, 510px) minmax(0, 1fr);
+  }
+  .wide .side {
+    --inset: clamp(26px, 3vw, 50px);
+    padding: 0 var(--inset) 24px;
+  }
+  .wide .who {
+    position: relative;
+    overflow: clip;
+    margin: 0 calc(-1 * var(--inset)) 22px;
+    height: clamp(220px, 47%, 510px);
+    background: var(--deep-a) url('../assets/home/studio.png') center / cover;
+    mask-image: linear-gradient(black 77%, transparent);
+  }
+  .portrait {
+    position: absolute;
+    top: 7%;
+    left: 50%;
+    translate: -50% 0;
+    width: min(86%, 35vh, 380px);
+  }
+  .wide .side b { font-size: clamp(23px, 2.1vw, 34px); line-height: 1.2; }
+  .wide .side p { margin: 12px 0 24px; font-size: 14px; }
+  .wide ol { font-size: 14px; }
+  .wide .page {
+    padding: 0 max(44px, (100% - 680px) / 2) 28px;
+    scroll-padding-top: 84px;
+  }
+  .wide .page-title { margin-top: auto; padding: 22px 12px 16px 0; }
+  .wide .nav { margin-bottom: auto; padding-top: 26px; }
+  .wide h3 { font-size: clamp(25px, 2.3vw, 34px); line-height: 1.25; }
+  .wide .local {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 14px;
+    padding: 22px;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .wide .local span { flex: none; }
+  .wide .local .bt { height: 42px; padding-inline: 20px; font-size: 14px; }
+  .wide summary { padding: 20px 4px; }
 </style>

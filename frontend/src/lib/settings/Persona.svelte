@@ -266,7 +266,7 @@
   /* The preview stays in sight while the long right column scrolls: a slot chosen there is shown here. */
   .left {
     position: sticky;
-    top: 0;
+    top: 32px;
     align-self: start;
   }
   .prev {
@@ -361,6 +361,21 @@
   /* A long own text is cut with an ellipsis; without this the column would grow to fit it. */
   .right {
     min-width: 0;
+  }
+  @container (max-width: 510px) {
+    .pers { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+    .left {
+      position: static;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(150px, 1fr);
+      grid-template-rows: auto 1fr;
+      gap: 8px 14px;
+    }
+    .left .prev { grid-row: 1 / 3; height: 220px; margin: 0; }
+    .left .lbl { margin: 0; }
+    .left .emos { grid-template-columns: repeat(auto-fit, minmax(36px, 1fr)); align-content: start; }
+    .left .plate { display: grid; gap: 1px; }
+    .left .plate b { overflow: hidden; text-overflow: ellipsis; }
   }
   .chips button.own {
     border-style: dashed;
