@@ -508,13 +508,7 @@ impl Ctx {
         let rules = RuleStore::new(db.clone());
         let audit = AuditLog::new(db.clone());
         let confirms = Confirmations::new(bus.clone(), state.clone());
-        confirms.set_simplified(!config.privacy.confirm_each_step);
-        let gate: Arc<dyn Gate> = Arc::new(PolicyGate::new(
-            rules.clone(),
-            audit.clone(),
-            confirms.clone(),
-        ));
-
+        confirms.set_mode(config.privacy.confirmation_mode);
         let web_enabled = Arc::new(AtomicBool::new(config.tools.web_enabled));
         let screen_enabled = Arc::new(AtomicBool::new(config.privacy.screen_enabled));
         let news_feed = Arc::new(RwLock::new(config.tools.news_feed.clone()));
@@ -564,6 +558,11 @@ impl Ctx {
                     .with_trust_store(db.clone()),
             )
             .with_speech_cache(speech_cache.clone());
+        let gate: Arc<dyn Gate> = Arc::new(
+            PolicyGate::new(rules.clone(), audit.clone(), confirms.clone())
+                .with_disclosure(live.disclosure().clone()),
+        );
+
         let speech = live.clone();
         let voice_state = state.clone();
         let memory = Memory::new(db.clone(), Some(Arc::new(live.clone())));

@@ -27,7 +27,8 @@
   const scope = $derived(pending.assessment.permission);
   const trust = $derived(scope === 'cloud' && pending.tool === 'chat_trust' && pending.allowAlways);
   const sending = $derived(level === 'high' && ['messenger_send', 'telegram_scroll'].includes(pending.tool));
-  const allow = $derived(sending ? 'confirm.sendOnce' : scope === 'cloud' ? 'confirm.conversation' : scope ? 'confirm.task' : 'confirm.once');
+  const sharingRead = $derived(scope === 'cloud' && ['list_windows', 'ui_read'].includes(pending.tool));
+  const allow = $derived(sharingRead ? 'confirm.readOnce' : sending ? 'confirm.sendOnce' : scope === 'cloud' ? 'confirm.conversation' : scope ? 'confirm.task' : 'confirm.once');
   // A target written in lines is shown whole, as far as the card has room: on the
   // island `confirmShape` makes that room, in the chat the card is as tall as it needs.
   const listed = $derived(pending.assessment.target.includes('\n'));

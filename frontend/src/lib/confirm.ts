@@ -2,6 +2,8 @@
 
 import type { MessageKey } from './i18n';
 
+export type ConfirmationMode = 'minimum' | 'step_by_step' | 'allow_all';
+
 export type RiskLevel = 'low' | 'medium' | 'high';
 
 export interface Assessment {

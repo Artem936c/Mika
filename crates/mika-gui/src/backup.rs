@@ -835,8 +835,10 @@ fn restore_pending(
 /// the screen question, which land off, lose their keys at once. The cost
 /// tracker and the budget pause follow through `reload_provider`.
 fn install_config(ctx: &Arc<Ctx>, app: &AppHandle, new: Config) -> Result<(), String> {
+    ctx.session.confirms.set_mode(new.privacy.confirmation_mode);
+    let trust = ctx.disclosure().forget_trust();
     *ctx.config.lock() = new.clone();
-    let saved = ctx.save_config();
+    let saved = ctx.save_config().and(trust);
     ctx.web_enabled
         .store(new.tools.web_enabled, Ordering::Relaxed);
     ctx.screen_enabled

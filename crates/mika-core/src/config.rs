@@ -1141,8 +1141,29 @@ impl TelegramConfig {
 pub struct PrivacyConfig {
     pub microphone_enabled: bool,
     pub screen_enabled: bool,
-    /// Detailed prompts are available for users who want per-step decisions.
-    pub confirm_each_step: bool,
+    #[serde(
+        alias = "confirm_each_step",
+        deserialize_with = "read_confirmation_mode"
+    )]
+    pub confirmation_mode: crate::confirm::ConfirmationMode,
+}
+
+// RC.4 wrote a boolean. Only an explicit new choice may enable AllowAll.
+fn read_confirmation_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<crate::confirm::ConfirmationMode, D::Error> {
+    use crate::confirm::ConfirmationMode;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Legacy(bool),
+        Mode(ConfirmationMode),
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Legacy(true) => ConfirmationMode::StepByStep,
+        Saved::Legacy(false) => ConfirmationMode::Minimum,
+        Saved::Mode(mode) => mode,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1505,6 +1526,29 @@ mod tests {
         }
         let text = on.join(",");
         assert!(!text.contains("secret") && !text.contains("embed-model"));
+    }
+
+    #[test]
+    fn minimum_is_default_and_rc4_preferences_upgrade_without_granting_everything() {
+        use crate::confirm::ConfirmationMode::*;
+        assert_eq!(Config::default().privacy.confirmation_mode, Minimum);
+        for (old, expected) in [
+            ("", Minimum),
+            ("confirm_each_step = false", Minimum),
+            ("confirm_each_step = true", StepByStep),
+        ] {
+            let cfg: Config = toml::from_str(&format!("[privacy]\n{old}")).unwrap();
+            assert_eq!(cfg.privacy.confirmation_mode, expected);
+        }
+        for mode in [Minimum, StepByStep, AllowAll] {
+            let cfg = PrivacyConfig {
+                confirmation_mode: mode,
+                ..PrivacyConfig::default()
+            };
+            let saved = toml::to_string(&cfg).unwrap();
+            assert_eq!(toml::from_str::<PrivacyConfig>(&saved).unwrap(), cfg);
+        }
+        assert!(toml::from_str::<PrivacyConfig>(r#"confirmation_mode = "unknown""#).is_err());
     }
 
     #[test]

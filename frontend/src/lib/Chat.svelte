@@ -35,6 +35,8 @@
   import { AVATAR_COLUMN, stateLabel, type AssistantState } from './island';
 
   let {
+    automatic = false,
+    onpermissions,
     items,
     draft = $bindable(''),
     status,
@@ -74,6 +76,8 @@
     onscreenaskclose = () => {},
     onskill = () => {},
   }: {
+    automatic?: boolean;
+    onpermissions: () => void;
     items: ChatItem[];
     status: AssistantState;
     name: string;
@@ -324,6 +328,11 @@
       {/if}
     </header>
 
+    {#if automatic}
+      <button class="auto-access" title={t('permissions.frequency')} onclick={onpermissions} data-auto-access>
+        <Icon name="shield" size={14}/>{t('permissions.active_all')}<Icon name="chevron-down" size={12}/>
+      </button>
+    {/if}
     {#if needsSetup}
       <div class="setup">
         <span>{t('chat.setup', { name })}</span>
@@ -602,6 +611,21 @@
     min-width: 0;
     min-height: 0;
   }
+  .auto-access {
+    display: flex;
+    gap: 7px;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 12px;
+    flex: none;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 8%, transparent);
+    border: none;
+    cursor: pointer;
+  }
+  .auto-access:hover { background: color-mix(in srgb, var(--warn) 14%, transparent); }
   .cbar {
     height: 54px;
     flex: none;

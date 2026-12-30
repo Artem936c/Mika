@@ -15,7 +15,7 @@ legacy => {
     const raw = await invoke(name, args);
     if (!name.startsWith('backup_import_') || !raw) return raw;
     const result = structuredClone(raw);
-    const version = legacy ? '0.6.3' : '1.0.0-rc.4';
+    const version = legacy ? '0.6.3' : '1.0.0-rc.5';
     if (name === 'backup_import_pick') result.app_version = version;
     if (name === 'backup_import_preview') {
       result.file.app_version = version;

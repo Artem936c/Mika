@@ -406,7 +406,7 @@ impl Tool for CoachTool {
         approval: Approval,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
-        if !approval.explicit_once() {
+        if !approval.single_use() {
             return Err(ToolError::Cancelled);
         }
         let (ctx, req) = request(&args)?;

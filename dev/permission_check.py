@@ -49,6 +49,11 @@ def check_permissions(browser, url):
         mode = page.locator("[data-prompt-mode]")
         saved = page.locator("[data-trusted]")
         saved.wait_for(timeout=90000)
+        minimum = mode.get_by_role("button", name="Минимум вопросов" if ru else "Minimum prompts", exact=True)
+        everything = mode.get_by_role("button", name="Разрешать всё" if ru else "Allow all", exact=True)
+        enable = mode.get_by_role("button", name="Включить без подтверждений" if ru else "Enable without prompts")
+        assert minimum.get_attribute("aria-pressed") == "true"
+        assert everything.get_attribute("aria-pressed") == "false"
         assert "model.test" in saved.inner_text() and "voice.test" in saved.inner_text()
         page.screenshot(path=OUTPUT / f"permissions-{lang}.png", animations="disabled")
         page.get_by_role("button", name="Забыть доверие" if ru else "Forget trust").click()
@@ -59,11 +64,51 @@ def check_permissions(browser, url):
         page.locator('[data-prompt-mode] button:nth-child(2)[aria-pressed="true"]').wait_for()
         assert not saved.count()
         page.get_by_role("button", name="Снова спрашивать" if ru else "Ask again").wait_for()
-        mode.get_by_role("button", name="Меньше вопросов" if ru else "Fewer prompts").click()
+        minimum.click()
+        page.locator('[data-prompt-mode] button:first-child[aria-pressed="true"]').wait_for()
+        page.evaluate("""() => {
+            const api=window.__TAURI_INTERNALS__, invoke=api.invoke.bind(api);
+            window.policies = [];
+            api.invoke=(cmd,args)=>{
+                if(cmd==='set_confirmation_mode') window.policies.push(args);
+                return invoke(cmd,args);
+            };
+        }""")
+        everything.click()
+        enable.wait_for()
+        assert minimum.get_attribute("aria-pressed") == "true"
+        assert page.evaluate("window.policies") == []
+        page.screenshot(path=OUTPUT / f"permissions-warn-{lang}.png", animations="disabled")
+        mode.get_by_role("button", name="Отмена" if ru else "Cancel", exact=True).click()
+        enable.wait_for(state="detached")
+        assert page.evaluate("window.policies") == []
+        everything.click()
+        enable.click()
+        page.locator('[data-prompt-mode] button.all[aria-pressed="true"]').wait_for()
+        assert page.evaluate("window.policies") == [{"mode":"allow_all","acknowledged":True}]
+        page.get_by_role("button", name="Снять блокировку передачи" if ru else "Unblock transfers").wait_for()
+        assert not saved.count()
+        page.screenshot(path=OUTPUT / f"permissions-all-{lang}.png", animations="disabled")
+        minimum.click()
+        page.locator('[data-prompt-mode] button:first-child[aria-pressed="true"]').wait_for()
+        assert page.evaluate("window.policies.at(-1)") == {"mode":"minimum","acknowledged":False}
+        assert not page.locator('[data-mode-warning]').count()
+        for view in ("home&window", "idle", "chat"):
+            page.goto(url + f"?mock={view}&allowAll&lang={lang}")
+            badge = page.locator({
+                "home&window": ".presence [data-auto-access]",
+                "idle": ".layer > [data-auto-access]",
+                "chat": "button[data-auto-access]",
+            }[view])
+            badge.wait_for(timeout=60000)
+            page.screenshot(path=OUTPUT / f"permissions-{view.split('&')[0]}-{lang}.png", animations="disabled")
+        badge.click()
+        page.locator('[data-prompt-mode] button.all[aria-pressed="true"]').wait_for()
+        minimum.click()
         page.locator('[data-prompt-mode] button:first-child[aria-pressed="true"]').wait_for()
         assert not errors, errors
         page.close()
-    print("Trust, revocation, strict mode, single send and both window sizes passed in RU/EN.")
+    print("All three modes, local opt-in, cancellation, indicators, revocation, single send and both window sizes passed in RU/EN.")
 
 
 if __name__ == "__main__":

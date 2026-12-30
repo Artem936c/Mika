@@ -79,7 +79,9 @@ impl Disclosure {
         let Some(confirms) = self.confirms.as_ref() else {
             return;
         };
-        if !confirms.simplified() || !needs.contains(&Need::text(Source::Conversation)) {
+        if confirms.mode() != crate::confirm::ConfirmationMode::Minimum
+            || !needs.contains(&Need::text(Source::Conversation))
+        {
             return;
         }
         let Some(routes) = self.routes.as_ref().and_then(|resolve| resolve()) else {

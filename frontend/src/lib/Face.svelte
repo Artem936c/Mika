@@ -12,6 +12,7 @@
   import { dateLocale } from './locale.svelte';
 
   let {
+    automatic = false,
     status,
     name,
     reply,
@@ -27,6 +28,7 @@
     sleeping = false,
     onspeak,
   }: {
+    automatic?: boolean;
     status: AssistantState;
     name: string;
     /** Reply text so far. */
@@ -72,6 +74,11 @@
   const words = $derived(speakWords(reply, 110));
 </script>
 
+{#if automatic}
+  <span class="auto-access" role="img" title={t('permissions.active_all')} aria-label={t('permissions.active_all')} data-auto-access>
+    <Icon name="shield" size={12}/>
+  </span>
+{/if}
 {#if status === 'idle' && paused}
   <div class="rowl">
     <Avatar view="head" {emotion} size={30} />
@@ -134,6 +141,18 @@
 {/if}
 
 <style>
+  .auto-access {
+    position: absolute;
+    top: 6px;
+    left: 30px;
+    border-radius: 50%;
+    padding: 2px;
+    background: var(--island);
+    color: var(--warn);
+    display: grid;
+    z-index: 1;
+    pointer-events: none;
+  }
   .rowl {
     width: 100%;
     height: 100%;

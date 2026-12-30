@@ -633,6 +633,8 @@ struct Log {
     held: Option<Vec<ChatMessage>>,
 }
 
+const DECLINED_STATUS: &str = "Действие отклонено. Не повторяй запрос.";
+
 /// How one call ended.
 struct Done {
     ok: bool,
@@ -649,9 +651,16 @@ impl Done {
     /// The full diagnostic stays on the local card. Do not send a window,
     /// a recipient, a file name or an arbitrary error as an acknowledgment.
     fn public_status(&self, tool: &str) -> Option<&'static str> {
+        // Refusing an action reads nothing. Never request disclosure of the
+        // rejected source just to relay a refusal or forward its diagnostics.
+        if self.denied {
+            return Some(DECLINED_STATUS);
+        }
         if !matches!(
             tool,
             "messenger_send"
+                | "open_app"
+                | "settings_set"
                 | "media_control"
                 | "avatar_gesture"
                 | "task_plan"
@@ -662,9 +671,7 @@ impl Done {
         ) {
             return None;
         }
-        Some(if self.denied {
-            "Действие отклонено. Не повторяй запрос."
-        } else if tool == "messenger_send" {
+        Some(if tool == "messenger_send" {
             if self.ok {
                 "Нажата отправка в проверенном чате. Доставка не подтверждена. Не повторяй отправку."
             } else {
@@ -674,7 +681,12 @@ impl Done {
             "Действие не выполнено. Подробности показаны локально."
         } else if matches!(
             tool,
-            "media_control" | "avatar_gesture" | "task_plan" | "task_step"
+            "media_control"
+                | "avatar_gesture"
+                | "task_plan"
+                | "task_step"
+                | "settings_set"
+                | "open_app"
         ) {
             "Действие выполнено."
         } else {
@@ -702,6 +714,12 @@ fn routine_status_cannot_contain_a_window_caption_or_messenger_error() {
         let status = result.public_status("messenger_send").unwrap();
         assert!(!status.contains("sample-private-data"));
         assert!(status.contains("Не повторяй"));
+        for tool in ["open_app", "settings_set"] {
+            assert!(!result
+                .public_status(tool)
+                .unwrap()
+                .contains("sample-private-data"));
+        }
         for name in [
             "ui_read",
             "clipboard",
@@ -709,7 +727,14 @@ fn routine_status_cannot_contain_a_window_caption_or_messenger_error() {
             "list_windows",
             "now_playing",
         ] {
-            assert!(result.public_status(name).is_none());
+            if denied {
+                assert_eq!(
+                    result.public_status(name),
+                    Some("Действие отклонено. Не повторяй запрос.")
+                );
+            } else {
+                assert!(result.public_status(name).is_none());
+            }
         }
     }
 }
@@ -1360,6 +1385,9 @@ impl Agent {
         // A tool of this message sent its work to the background: «скажу,
         // когда закончится» is then the right answer, not a stalled turn.
         let mut backgrounded = false;
+        // The planner sometimes sends the exact same request with a new call
+        // ID. A refusal applies for this turn, including subsequent steps.
+        let mut refused = Vec::new();
         while step < self.step_limit() {
             if marked {
                 // The next step finds its marks anew: so must the speaker.
@@ -1440,7 +1468,7 @@ impl Agent {
                 } else {
                     crate::document_scope::collect_proofs(with_sources(
                         tool_sources(&call.name, &call.arguments),
-                        self.execute(&call, &revision, marked),
+                        self.execute(&call, &revision, marked, &mut refused),
                     ))
                     .await
                 };
@@ -1803,9 +1831,22 @@ impl Agent {
         call: &ToolCall,
         cancel: &CancellationToken,
         marked: bool,
+        refused: &mut Vec<(String, Value)>,
     ) -> (String, bool) {
+        let simple = crate::work_order::current().is_some_and(|ctx| ctx.orders.simplified());
+        if simple
+            && refused
+                .iter()
+                .any(|(tool, args)| *tool == call.name && *args == call.arguments)
+        {
+            log::info!("duplicate of a rejected action suppressed for this turn");
+            return (DECLINED_STATUS.into(), true);
+        }
         let done = self.run_call(call, cancel, marked, false).await;
-        if crate::work_order::current().is_some_and(|ctx| ctx.orders.simplified()) {
+        if simple {
+            if done.denied {
+                refused.push((call.name.clone(), call.arguments.clone()));
+            }
             if let Some(status) = done.public_status(&call.name) {
                 return (status.into(), true);
             }
@@ -2782,6 +2823,58 @@ Actually, I'll call generate_image.
         async fn check(&self, _: &str, _: &Value, _: &crate::tools::Assessment) -> GateDecision {
             GateDecision::Denied("пользователь отклонил".into())
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_refusals_are_silent_only_for_the_same_turn_and_arguments() {
+        use crate::confirm::{ConfirmationMode, Confirmations};
+        use crate::work_order::{Goal, OrderContext, Scope, WorkOrders};
+        let provider = FakeProvider::new(vec![
+            Some(vec![call("a", "get_time", json!({}))]),
+            Some(vec![
+                call("b", "get_time", json!({})),
+                call("c", "get_time", json!({"other":true})),
+            ]),
+            Some(vec![text("Поняла")]),
+            Some(vec![call("d", "get_time", json!({}))]),
+            Some(vec![text("Хорошо")]),
+        ]);
+        let bus = EventBus::new(128);
+        let mut events = bus.subscribe();
+        let state = StateHandle::new(bus.clone());
+        let confirms = Confirmations::new(bus.clone(), state.clone());
+        confirms.set_mode(ConfirmationMode::Minimum);
+        let orders = WorkOrders::new(bus.clone()).with_confirmations(confirms);
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(TimeTool));
+        let agent = Agent::new(
+            provider.clone(),
+            Arc::new(reg),
+            Arc::new(DenyAll),
+            bus,
+            state,
+            "s".into(),
+        );
+        for (n, count) in [(1, 2), (2, 1)] {
+            let task = orders.begin(Goal::new("test"), Scope::default());
+            let ctx = OrderContext {
+                orders: orders.clone(),
+                stamp: orders.stamp(task).unwrap(),
+            };
+            ctx.during(agent.handle("test", CancellationToken::new()))
+                .await
+                .unwrap();
+            let started = drain(&mut events)
+                .iter()
+                .filter(|e| matches!(e, Event::ToolStarted { .. }))
+                .count();
+            assert_eq!(started, count, "turn {n}");
+            orders.cancel_order(task);
+        }
+        let requests = provider.requests.lock();
+        let results = tool_results(&requests[2]);
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|result| result == DECLINED_STATUS));
     }
 
     #[tokio::test]

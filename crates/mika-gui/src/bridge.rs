@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mika_core::{AssistantState, EventBus, StateHandle};
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::window::IslandRect;
@@ -373,23 +373,35 @@ pub fn cloud_status(ctx: CtxState<'_>) -> mika_core::disclosure::CloudView {
     ctx.disclosure().status()
 }
 
-/// Local preference only. Changing modes cancels prior chat grants without
-/// re-enabling cloud transfers that were explicitly blocked.
+/// The owner selects the mode in the main webview. An ordinary answer, a
+/// remote message or a settings tool cannot opt in to automatic actions.
 #[tauri::command]
 pub fn set_confirmation_mode(
+    window: tauri::WebviewWindow,
     ctx: CtxState<'_>,
-    simplified: bool,
+    mode: mika_core::confirm::ConfirmationMode,
+    acknowledged: bool,
 ) -> Result<mika_core::disclosure::CloudView, String> {
-    let previous = ctx.session.confirms.simplified();
-    if previous != simplified {
+    use mika_core::confirm::ConfirmationMode;
+    static CHANGING: Mutex<()> = Mutex::new(());
+    let _change = CHANGING.lock();
+    if window.label() != "island" || (mode == ConfirmationMode::AllowAll && !acknowledged) {
+        return Err(mika_core::i18n::tr("permissions.local_only"));
+    }
+    let previous = ctx.session.confirms.mode();
+    if previous != mode {
+        // A pending question and its input leases are never promoted to the
+        // new policy. Keep any explicit block on cloud transfers in force.
+        ctx.stop_for_switch();
         ctx.disclosure().forget_trust()?;
-        ctx.config.lock().privacy.confirm_each_step = !simplified;
+        ctx.config.lock().privacy.confirmation_mode = mode;
         if let Err(error) = ctx.save_config() {
-            ctx.config.lock().privacy.confirm_each_step = !previous;
+            ctx.config.lock().privacy.confirmation_mode = previous;
             return Err(error);
         }
-        ctx.session.confirms.set_simplified(simplified);
+        ctx.session.confirms.set_mode(mode);
         ctx.disclosure().end_conversation();
+        settings_changed(window.app_handle());
     }
     Ok(ctx.disclosure().status())
 }
@@ -424,6 +436,7 @@ pub async fn test_provider(ctx: tauri::State<'_, Arc<crate::app::Ctx>>) -> Resul
 
 #[derive(serde::Serialize)]
 pub struct UiSettings {
+    confirmation_mode: mika_core::confirm::ConfirmationMode,
     web_enabled: bool,
     name: String,
     speak_replies: bool,
@@ -442,6 +455,7 @@ pub struct UiSettings {
 pub fn get_ui_settings(ctx: CtxState<'_>) -> UiSettings {
     let c = ctx.config.lock();
     UiSettings {
+        confirmation_mode: ctx.session.confirms.mode(),
         web_enabled: c.tools.web_enabled,
         name: c.assistant.name.clone(),
         speak_replies: c.voice.speak_replies,

@@ -94,7 +94,7 @@ async fn simple_telegram_preview_is_bound_to_one_window_and_the_full_payload() {
     let tool = reg.get("messenger_send").unwrap();
     let bus = env.shared.bus.clone();
     let confirms = Confirmations::new(bus.clone(), StateHandle::new(bus.clone()));
-    confirms.set_simplified(true);
+    confirms.set_mode(mika_core::confirm::ConfirmationMode::Minimum);
     let orders = WorkOrders::new(bus).with_confirmations(confirms.clone());
     let id = orders.begin(Goal::new("Отправь сообщение"), Scope::default());
     let ctx = OrderContext {
@@ -119,7 +119,7 @@ async fn simple_telegram_preview_is_bound_to_one_window_and_the_full_payload() {
         assert!(tool.assess(&args).is_err());
         f.windows.lock().clear();
         assert!(tool.assess(&args).is_err());
-        confirms.set_simplified(false);
+        confirms.set_mode(mika_core::confirm::ConfirmationMode::StepByStep);
         assert!(tool.assess(&args).unwrap().window.is_none());
     })
     .await;

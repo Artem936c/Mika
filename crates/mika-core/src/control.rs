@@ -162,7 +162,7 @@ impl WorkOrders {
         if !crate::gate::permits_source(&source) {
             return Err(Admission::Stale);
         }
-        let revision = {
+        let (revision, unattended) = {
             let state = self.state.lock();
             let e = state
                 .entries
@@ -172,7 +172,7 @@ impl WorkOrders {
             if e.scope.sources.contains(&source) {
                 return Ok(());
             }
-            e.revision.clone()
+            (e.revision.clone(), e.goal.unattended)
         };
         let ask = Assessment::new(
             RiskLevel::Medium,
@@ -182,15 +182,20 @@ impl WorkOrders {
         )
         .temporary(Permission::Window);
         let confirms = self.confirmations.as_ref().ok_or(Admission::Scope)?;
-        let (answer, by) = tokio::select! {
-            biased;
-            _=revision.cancelled()=>return Err(Admission::Stale),
-            result=confirms.ask("desktop_window",&ask,CONFIRM_TIMEOUT)=>result,
-        };
-        if answer != Answer::Once
-            || !matches!(by, DecidedBy::Button | DecidedBy::Voice | DecidedBy::Chat)
-        {
-            return Err(Admission::Scope);
+        if unattended || !confirms.automatic() {
+            let (answer, by) = tokio::select! {
+                biased;
+                _=revision.cancelled()=>return Err(Admission::Stale),
+                result=confirms.ask("desktop_window",&ask,CONFIRM_TIMEOUT)=>result,
+            };
+            if answer != Answer::Once
+                || !matches!(by, DecidedBy::Button | DecidedBy::Voice | DecidedBy::Chat)
+            {
+                return Err(Admission::Scope);
+            }
+        }
+        if revision.is_cancelled() {
+            return Err(Admission::Stale);
         }
         if self
             .probe()
@@ -213,7 +218,7 @@ impl WorkOrders {
         use crate::confirm::{Answer, CONFIRM_TIMEOUT};
         use crate::tools::{Assessment, RiskLevel};
 
-        let (source, revision) = {
+        let (source, revision, unattended) = {
             let mut state = self.state.lock();
             let e = state
                 .entries
@@ -237,7 +242,7 @@ impl WorkOrders {
                 return Err(Admission::Focus);
             }
             e.scope.focus_asked = true;
-            (source, e.revision.clone())
+            (source, e.revision.clone(), e.goal.unattended)
         };
         let confirms = self.confirmations.as_ref().ok_or(Admission::Focus)?;
         let ask = Assessment::new(
@@ -248,13 +253,18 @@ impl WorkOrders {
         )
         .temporary(crate::tools::Permission::Focus)
         .with_spoken("Разрешить управление до конца поручения");
-        let (answer, _) = tokio::select! {
-            biased;
-            _ = revision.cancelled() => return Err(Admission::Stale),
-            result = confirms.ask("desktop_focus", &ask, CONFIRM_TIMEOUT) => result,
-        };
-        if answer != Answer::Once {
-            return Err(Admission::Focus);
+        if unattended || !confirms.automatic() {
+            let (answer, _) = tokio::select! {
+                biased;
+                _ = revision.cancelled() => return Err(Admission::Stale),
+                result = confirms.ask("desktop_focus", &ask, CONFIRM_TIMEOUT) => result,
+            };
+            if answer != Answer::Once {
+                return Err(Admission::Focus);
+            }
+        }
+        if revision.is_cancelled() {
+            return Err(Admission::Stale);
         }
         if self.source(stamp, target.handle) != Some(source) || !self.allow_focus(stamp) {
             return Err(Admission::Stale);
@@ -561,6 +571,44 @@ mod tests {
         assert!(c.allow_window(stamp, window()));
         assert!(c.allow_focus(stamp));
         stamp
+    }
+
+    #[tokio::test]
+    async fn automatic_input_still_checks_target_pauses_on_input_and_expires_on_stop() {
+        use crate::confirm::{ConfirmationMode, Confirmations};
+        use crate::work_order::{OrderContext, WindowSource};
+        let bus = EventBus::new(64);
+        let confirms = Confirmations::new(bus.clone(), crate::StateHandle::new(bus.clone()));
+        confirms.set_mode(ConfirmationMode::AllowAll);
+        let orders = Control::new(bus).with_confirmations(confirms.clone());
+        let id = orders.begin(Goal::new("test"), Scope::default());
+        let stamp = orders.stamp(id).unwrap();
+        let ctx = OrderContext {
+            stamp,
+            orders: orders.clone(),
+        };
+        let source = WindowSource {
+            id: window(),
+            title: "Test".into(),
+            process: "example.exe".into(),
+            display: [0, 0, 480, 360],
+        };
+        ctx.during(async {
+            assert_eq!(
+                orders.request_focus(stamp, window(), "test").await,
+                Err(Admission::Scope)
+            );
+            orders.request_window(stamp, source.clone()).await.unwrap();
+            orders.request_focus(stamp, window(), "test").await.unwrap();
+            assert!(confirms.pending().is_none());
+            let _lease = orders.share(stamp, window()).unwrap();
+            assert_eq!(orders.human_input(), 1);
+            assert!(orders.share(stamp, window()).is_err());
+            assert!(orders.request_window(stamp, source).await.is_err());
+        })
+        .await;
+        orders.stop_all();
+        assert!(orders.active().is_empty());
     }
 
     #[tokio::test]

@@ -84,9 +84,11 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ## Installation
 
-**[Mika 1.0.0-rc.4](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.4)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
+**[Mika 1.0.0-rc.5](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.5)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
 
-Settings → Permissions defaults to **Fewer prompts**. Review the services on the first card and select **Trust services** to remember them across chats or **This chat only** for temporary access. Select **Step by step** to go back to separate requests.
+Settings → Permissions defaults to **Minimum prompts**. Check the addresses on the first card and select **Trust services** to remember them across chats. Mika asks before sending messages, running high-risk actions and accessing new private data. Choose **Step by step** for separate prompts.
+
+**Allow all** requires an explicit choice on this PC and survives a restart. It allows local requests to run high-risk actions, message people and send data to providers without further prompts. Explicit blocks still apply. To turn it off, click **Allow all is on** in chat and choose **Minimum prompts**. Press Esc twice to stop desktop control.
 
 Both packages include [TinyASR](dev/tinyasr/README.md). In Settings → Voice, enable the microphone and select TinyASR for offline speech recognition in Russian, English or Ukrainian. Recognition requires no API key.
 

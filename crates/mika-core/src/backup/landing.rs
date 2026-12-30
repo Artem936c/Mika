@@ -109,6 +109,19 @@ pub(crate) fn land(incoming: Config, here: &Config, version_change: bool) -> Lan
     let mut config = incoming;
     // Work areas, pinned documents and the current call are local to this PC.
     config.places = here.places.clone();
+    // Importing another profile or its destinations is never an opt-in to
+    // unattended actions. Keep the stricter choice from either profile.
+    use crate::confirm::ConfirmationMode::{Minimum, StepByStep};
+    config.privacy.confirmation_mode = if [
+        here.privacy.confirmation_mode,
+        config.privacy.confirmation_mode,
+    ]
+    .contains(&StepByStep)
+    {
+        StepByStep
+    } else {
+        Minimum
+    };
     config.voice.on_call = here.voice.on_call;
     let mut switched_off = Vec::new();
 
@@ -277,6 +290,30 @@ mod tests {
             args: vec!["-y".into(), "server".into()],
             enabled,
             url: String::new(),
+        }
+    }
+
+    #[test]
+    fn importing_a_profile_never_enables_allow_all() {
+        use crate::confirm::ConfirmationMode::*;
+        for local in [Minimum, StepByStep, AllowAll] {
+            for incoming in [Minimum, StepByStep, AllowAll] {
+                let mut here = Config::default();
+                here.privacy.confirmation_mode = local;
+                let mut file = Config::default();
+                file.privacy.confirmation_mode = incoming;
+                let expected = if [local, incoming].contains(&StepByStep) {
+                    StepByStep
+                } else {
+                    Minimum
+                };
+                for restored in [
+                    land_config(file.clone(), &here),
+                    land_for_upgrade(file.clone(), &here),
+                ] {
+                    assert_eq!(restored.config.privacy.confirmation_mode, expected);
+                }
+            }
         }
     }
 

@@ -12,6 +12,7 @@ use crate::confirm::{Answer, Confirmations, DecidedBy, CONFIRM_TIMEOUT};
 use crate::tools::{Assessment, Permission, RiskLevel};
 use crate::work_order::{current, OrderContext, WindowSource};
 
+mod read;
 mod trust;
 
 /// One microphone turn within a conversation. Only the current turn may
@@ -235,6 +236,14 @@ tokio::task_local! {
 pub(crate) struct Conversation {
     owner: std::sync::Weak<Mutex<State>>,
     generation: u64,
+    local: bool,
+}
+
+/// Do not promote a queued action just because it runs without the parent
+/// task on its worker. A new conversation is independently checked in ticket().
+pub(crate) fn job_allows_automatic() -> bool {
+    JOB.try_with(|j| j.as_ref().is_some_and(|c| c.local))
+        .unwrap_or(true)
 }
 
 pub(crate) async fn in_job<T>(
@@ -381,7 +390,7 @@ pub struct GrantView {
 #[derive(Clone, Debug, Serialize)]
 pub struct CloudView {
     pub blocked: bool,
-    pub simplified: bool,
+    pub mode: crate::confirm::ConfirmationMode,
     pub trusted: Option<ChatRoutes>,
     pub grants: Vec<GrantView>,
     pub declined: usize,
@@ -509,7 +518,10 @@ impl Disclosure {
     /// individual, exact (destination, category, source) pairs.
     fn chat_offer(&self, provider: &str, need: &Need) -> Vec<(String, Need)> {
         if *need != Need::text(Source::Conversation)
-            || !self.confirms.as_ref().is_some_and(|c| c.simplified())
+            || !self
+                .confirms
+                .as_ref()
+                .is_some_and(|c| c.mode() == crate::confirm::ConfirmationMode::Minimum)
         {
             return Vec::new();
         }
@@ -545,10 +557,13 @@ impl Disclosure {
     }
 
     pub(crate) fn conversation(&self) -> Option<Conversation> {
+        let local = current().is_some_and(|ctx| ctx.goal().is_some_and(|g| !g.unattended))
+            && job_allows_automatic();
         let state = self.state.lock();
         self.same_conversation(&state).then(|| Conversation {
             owner: Arc::downgrade(&self.state),
             generation: state.conversation,
+            local,
         })
     }
 
@@ -556,8 +571,15 @@ impl Disclosure {
         let s = self.state.lock();
         // A profile can contain a saved decision from a previous launch.
         // In detailed mode every live grant must be displayed as temporary.
-        let simplified = self.confirms.as_ref().is_some_and(|c| c.simplified());
-        let trusted = s.trusted.as_ref().filter(|_| simplified);
+        use crate::confirm::ConfirmationMode;
+        let mode = self
+            .confirms
+            .as_ref()
+            .map_or(ConfirmationMode::StepByStep, |c| c.mode());
+        let trusted = s
+            .trusted
+            .as_ref()
+            .filter(|_| mode == ConfirmationMode::Minimum);
         let remembered = trusted
             .map(|routes| {
                 let mut sources = routes.extras();
@@ -567,7 +589,7 @@ impl Disclosure {
             .unwrap_or_default();
         CloudView {
             blocked: s.blocked,
-            simplified,
+            mode,
             trusted: trusted.cloned(),
             grants: s
                 .grants
@@ -618,9 +640,18 @@ impl Disclosure {
     }
 
     pub fn authorized(&self, provider: &str, needs: Vec<Need>) -> Result<Ticket, String> {
+        self.ticket(provider, needs, false)
+    }
+
+    // Automatic approvals never enter the conversation's grants. A speculative
+    // request, another order or a later mode cannot reuse the decision.
+    fn ticket(&self, provider: &str, needs: Vec<Need>, automatic: bool) -> Result<Ticket, String> {
         let state = self.state.lock();
+        // Settings changes revoke outstanding tickets under this same lock.
+        // Recheck here so a delayed request cannot use the new generation.
         if !self.same_conversation(&state)
             || state.blocked
+            || (automatic && !self.confirms.as_ref().is_some_and(|c| c.automatic()))
             || needs.is_empty()
             || provider.trim().is_empty()
         {
@@ -634,12 +665,29 @@ impl Disclosure {
                 need,
                 order: current(),
             };
-            let grant = state
-                .grants
-                .iter()
-                .find(|g| permit_cloud(g, &req))
-                .ok_or(BLOCKED)?;
-            pairs.push((grant.clone(), req));
+            let grant = if automatic {
+                if state
+                    .denied
+                    .contains(&(req.provider.clone(), req.need.clone()))
+                    || !req.need.active(req.order.as_ref())
+                {
+                    return Err(BLOCKED.into());
+                }
+                CloudGrant {
+                    conversation: req.conversation,
+                    provider: req.provider.clone(),
+                    need: req.need.clone(),
+                    revoked: state.revoked.clone(),
+                }
+            } else {
+                state
+                    .grants
+                    .iter()
+                    .find(|g| permit_cloud(g, &req))
+                    .cloned()
+                    .ok_or(BLOCKED)?
+            };
+            pairs.push((grant, req));
         }
         Ok(Ticket {
             pairs,
@@ -659,6 +707,9 @@ impl Disclosure {
             return Err(BLOCKED.into());
         }
         let confirms = self.confirms.as_ref().ok_or(BLOCKED)?;
+        if confirms.automatic() {
+            return self.ticket(provider, needs, true);
+        }
         let (generation, revoked) = {
             let state = self.state.lock();
             if !self.same_conversation(&state) || state.blocked {
@@ -1045,6 +1096,86 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn allow_all_never_persists_private_grants_and_respects_cloud_block() {
+        use crate::confirm::ConfirmationMode::*;
+        let (access, prompts) = fixture();
+        prompts.set_mode(AllowAll);
+        let needs = vec![
+            Need::text(Source::Conversation),
+            Need::audio(Source::Microphone),
+            Need::image(Source::Screen),
+            Need::text(Source::Document("private.txt".into())),
+        ];
+        let issued = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            access.authorize("service", needs.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(issued.check().is_ok());
+        assert!(prompts.pending().is_none());
+        assert!(access.authorized("service", needs.clone()).is_err());
+        assert!(access.status().trusted.is_none());
+        assert!(access.status().grants.is_empty());
+        assert!(without_prompt(access.authorize("service", needs.clone()))
+            .await
+            .is_err());
+        let win = Need::text(Source::Window(WindowSource {
+            id: crate::work_order::WindowId {
+                handle: 2,
+                pid: 7,
+                started: 77,
+            },
+            title: "A".into(),
+            process: "demo.exe".into(),
+            display: [0, 0, 20, 20],
+        }));
+        assert!(access.authorize("service", vec![win]).await.is_err());
+        access.revoke().unwrap();
+        assert!(issued.check().is_err());
+        assert!(access.authorize("service", needs.clone()).await.is_err());
+        prompts.set_mode(Minimum);
+        access.forget_trust().unwrap();
+        assert!(access.status().blocked);
+        access.ask_again().unwrap();
+        assert!(access.ticket("service", needs.clone(), true).is_err());
+        assert!(access.authorized("service", needs).is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_work_cannot_acquire_a_new_local_origin_or_outlive_its_chat() {
+        let (access, prompts) = fixture();
+        prompts.set_mode(crate::confirm::ConfirmationMode::AllowAll);
+        let orders = WorkOrders::new(EventBus::new(16));
+        let local = orders.begin(Goal::new("local"), Scope::default());
+        let ctx = OrderContext {
+            orders: orders.clone(),
+            stamp: orders.stamp(local).unwrap(),
+        };
+        let mut remote = Goal::new("remote");
+        remote.unattended = true;
+        let other = orders.begin(remote, Scope::default());
+        let external = OrderContext {
+            orders: orders.clone(),
+            stamp: orders.stamp(other).unwrap(),
+        };
+        let job = external.during(async { access.conversation() }).await;
+        assert!(!in_job(job, async { prompts.automatic() }).await);
+        let job = ctx.during(async { access.conversation() }).await;
+        assert!(in_job(job, async { prompts.automatic() }).await);
+        let prior = ctx.during(async { access.conversation() }).await;
+        access.end_conversation();
+        assert!(in_job(
+            prior,
+            access.authorize("example", vec![Need::text(Source::Recording)])
+        )
+        .await
+        .is_err());
+        assert!(prompts.pending().is_none());
+    }
+
+    #[tokio::test]
     async fn passive_lookup_never_opens_a_question() {
         let (access, prompts) = fixture();
         let ask = access.authorize("test", vec![Need::text(Source::Memory)]);
@@ -1093,7 +1224,7 @@ mod tests {
         let db = Arc::new(crate::storage::Db::open_in_memory().unwrap());
         let open = |chat: &'static str, speech: &'static str| {
             let (access, prompts) = fixture();
-            prompts.set_simplified(true);
+            prompts.set_mode(crate::confirm::ConfirmationMode::Minimum);
             let access = access
                 .with_trust_store(db.clone())
                 .with_chat_routes(move || {
@@ -1171,7 +1302,7 @@ mod tests {
                 .is_err());
         }
         let (strict, c) = open("one", "voice");
-        c.set_simplified(false);
+        c.set_mode(crate::confirm::ConfirmationMode::StepByStep);
         approved(&strict, &c, "one", chat.clone()).await;
         assert!(strict.status().trusted.is_none());
         assert_eq!(strict.status().grants.len(), 1);
@@ -1186,7 +1317,7 @@ mod tests {
     async fn changing_destinations_or_revoking_an_open_offer_cannot_save_trust() {
         let db = Arc::new(crate::storage::Db::open_in_memory().unwrap());
         let (access, prompts) = fixture();
-        prompts.set_simplified(true);
+        prompts.set_mode(crate::confirm::ConfirmationMode::Minimum);
         let destination = Arc::new(Mutex::new("voice-one"));
         let voice = destination.clone();
         let access = access
@@ -1233,7 +1364,7 @@ mod tests {
     #[tokio::test]
     async fn simple_chat_names_all_destinations_and_grants_only_those_text_sources() {
         let (access, prompts) = fixture();
-        prompts.set_simplified(true);
+        prompts.set_mode(crate::confirm::ConfirmationMode::Minimum);
         let access = access.with_chat_routes(|| {
             Some(ChatRoutes {
                 chat: "chat.example".into(),
@@ -1294,7 +1425,7 @@ mod tests {
         access.end_conversation();
         assert!(ticket.check().is_err());
         assert!(access.status().grants.is_empty());
-        prompts.set_simplified(false);
+        prompts.set_mode(crate::confirm::ConfirmationMode::StepByStep);
         approved(&access, &prompts, "chat.example", chat).await;
         assert_eq!(access.status().grants.len(), 1);
     }
@@ -1302,7 +1433,7 @@ mod tests {
     #[tokio::test]
     async fn simple_chat_never_launders_a_rejected_speech_request() {
         let (access, prompts) = fixture();
-        prompts.set_simplified(true);
+        prompts.set_mode(crate::confirm::ConfirmationMode::Minimum);
         let access = access.with_chat_routes(|| {
             Some(ChatRoutes {
                 chat: "one".into(),

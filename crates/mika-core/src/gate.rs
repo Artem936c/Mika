@@ -119,8 +119,9 @@ impl Approval {
 
     /// A permanent rule or an approval cached for another capability
     /// cannot select a new private data source.
-    pub(crate) fn explicit_once(&self) -> bool {
-        self.how == "asked_yes" || (cfg!(any(test, feature = "testing")) && self.how == "test")
+    pub(crate) fn single_use(&self) -> bool {
+        matches!(self.how, "asked_yes" | "automatic")
+            || (cfg!(any(test, feature = "testing")) && self.how == "test")
     }
 
     /// Lets tool crates unit-test `run` without a gate.

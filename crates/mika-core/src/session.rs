@@ -471,7 +471,9 @@ impl Session {
                 this.orders
                     .start_goal(crate::work_order::Goal::local_telegram(&shown), &token)
             } else {
-                this.orders.start_turn(&shown, &token)
+                let mut goal = crate::work_order::Goal::new(&shown);
+                goal.unattended = origin == Origin::Telegram;
+                this.orders.start_goal(goal, &token)
             };
             let mut completed = false;
             let work = this.agent.handle_quick(
@@ -760,7 +762,9 @@ impl Session {
                     .count()
             );
         }
-        let run = self.orders.start_turn(&shown, &token);
+        let mut goal = crate::work_order::Goal::new(&shown);
+        goal.unattended = !matches!(source, Source::Window | Source::Voice);
+        let run = self.orders.start_goal(goal, &token);
         let work = self
             .agent
             .handle_with(&shown, &text, attachments, run.token());

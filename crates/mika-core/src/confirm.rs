@@ -1,11 +1,10 @@
 //! Open confirmation requests. One at a time: tools run one after another.
 
 use ring::rand::{SecureRandom, SystemRandom};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -17,6 +16,16 @@ use crate::tools::Assessment;
 use crate::tools::RiskLevel;
 
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// This is a local preference, never an answer to a tool's question.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmationMode {
+    #[default]
+    Minimum,
+    StepByStep,
+    AllowAll,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +44,7 @@ pub enum DecidedBy {
     Chat,
     Timeout,
     Policy,
+    Automatic,
     Telegram,
     Voice,
 }
@@ -47,6 +57,7 @@ impl DecidedBy {
             DecidedBy::Chat => "chat",
             DecidedBy::Timeout => "timeout",
             DecidedBy::Policy => "policy",
+            DecidedBy::Automatic => "automatic",
             DecidedBy::Telegram => "telegram",
             DecidedBy::Voice => "voice",
         }
@@ -79,7 +90,7 @@ pub struct Confirmations {
     bus: EventBus,
     state: StateHandle,
     pending: Mutex<Option<Pending>>,
-    simplified: AtomicBool,
+    mode: RwLock<ConfirmationMode>,
     last_input_approval: Mutex<Option<std::time::Instant>>,
 }
 
@@ -117,19 +128,35 @@ impl Confirmations {
             bus,
             state,
             pending: Mutex::new(None),
-            simplified: AtomicBool::new(false),
+            // Headless callers have no local mode selector. The desktop loads its profile.
+            mode: RwLock::new(ConfirmationMode::StepByStep),
             last_input_approval: Mutex::new(None),
         })
     }
 
     /// Only the local settings surface changes the mode. A tool argument,
     /// prompt answer, or restored chat cannot grant permissions.
-    pub fn set_simplified(&self, enabled: bool) {
-        self.simplified.store(enabled, Ordering::Release);
+    pub fn set_mode(&self, mode: ConfirmationMode) {
+        let previous = std::mem::replace(&mut *self.mode.write(), mode);
+        if previous != mode {
+            self.deny_pending(DecidedBy::Policy);
+        }
+    }
+
+    pub fn mode(&self) -> ConfirmationMode {
+        *self.mode.read()
     }
 
     pub fn simplified(&self) -> bool {
-        self.simplified.load(Ordering::Acquire)
+        self.mode() != ConfirmationMode::StepByStep
+    }
+
+    /// Remote and scheduled turns never inherit the local hands-free switch.
+    pub(crate) fn automatic(&self) -> bool {
+        self.mode() == ConfirmationMode::AllowAll
+            && crate::disclosure::job_allows_automatic()
+            && crate::work_order::current()
+                .is_none_or(|ctx| ctx.goal().is_some_and(|goal| !goal.unattended))
     }
 
     /// Let the user finish the confirming click before borrowing the

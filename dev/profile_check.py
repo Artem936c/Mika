@@ -12,14 +12,14 @@ def check_profile(browser, url):
         address = page.get_by_placeholder("https://…/mika-update.json")
         address.wait_for(timeout=90000)  # cold Vite transforms on Windows
         panel = address.locator("..")
-        assert "1.0.0-rc.4" in panel.inner_text() and "Mika Dev" in panel.inner_text()
+        assert "1.0.0-rc.5" in panel.inner_text() and "Mika Dev" in panel.inner_text()
         assert "github.com" not in panel.inner_text() and address.input_value() == ""
         check = panel.get_by_role("button", name="Проверить" if locale == "ru" else "Check", exact=True)
         startup = panel.get_by_role("checkbox")
         assert check.is_disabled() and startup.is_disabled() and not startup.is_checked()
         panel.screenshot(path=OUTPUT / f"profile-{locale}.png")
         test_url = "https://example.org/test-manifest.json"
-        heading = panel.get_by_text("1.0.0-rc.4", exact=False)
+        heading = panel.get_by_text("1.0.0-rc.5", exact=False)
         address.fill(test_url)
         heading.first.click()
         assert check.is_enabled() and startup.is_disabled() and not startup.is_checked()

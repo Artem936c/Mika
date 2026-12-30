@@ -24,7 +24,7 @@
   import { assignments } from './lib/parallel/tasks.svelte';
   import { listJobs, recordingOf, reduceJobsSeen, reduceRecording, type JobsSeen } from './lib/bgjobs';
   import { addJobs, fromHistory, reduceChat, refreshJobs, takeOffer, type ChatItem } from './lib/chat';
-  import { reducePending, showsWhole, untranslated, type Pending } from './lib/confirm';
+  import { reducePending, showsWhole, untranslated, type Pending, type ConfirmationMode } from './lib/confirm';
   import { selectionFrom, type Selection, type Rewrite } from './lib/selection';
   import {
     dictationFrom,
@@ -66,6 +66,7 @@
   const ORDER: AssistantState[] = ['idle', 'listening', 'thinking', 'speaking', 'awaiting_confirm'];
 
   interface UiSettings {
+    confirmation_mode: ConfirmationMode;
     name: string;
     speak_replies: boolean;
     screen_enabled: boolean;
@@ -90,6 +91,7 @@
   let current = $state<AssistantState>('idle');
   /** The pause after a full stop: she starts nothing until called (decision 0045). */
   let paused = $state(false);
+  let automatic = $state(false);
   /** She sleeps: the pause she was asked for (decision 0050). */
   let sleeping = $state(false);
   let view = $state<View>('island');
@@ -321,6 +323,7 @@
   async function loadUi() {
     const s = await invoke<UiSettings>('get_ui_settings');
     name = s.name;
+    automatic = s.confirmation_mode === 'allow_all';
     speak = s.speak_replies;
     screen = s.screen_enabled;
     mic = s.microphone_enabled;
@@ -625,6 +628,8 @@
 
 {#snippet chatPanel()}
   <Chat
+    {automatic}
+    onpermissions={() => settings('permissions')}
     {items}
     bind:draft
     status={current}
@@ -705,7 +710,7 @@
       {@render settingsPanel()}
     {:else if shell}
       <div class="shell" inert={!!pending && page!=='chat'}>
-        <Workspace bind:page bind:draft selection={$jobFeed.ready&&!$jobFeed.masked?selection:null} {settings} {name} {mic} {emotion} {task} status={current} paused={paused||sleeping}
+        <Workspace {automatic} bind:page bind:draft selection={$jobFeed.ready&&!$jobFeed.masked?selection:null} {settings} {name} {mic} {emotion} {task} status={current} paused={paused||sleeping}
           disabled={!!pending} chat={chatPanel} send={text=>invoke<boolean>('send_message',{text})}
           hideTask={()=>task=null} pin={()=>setWindowed(false)} stop={()=>invoke('stop')}/>
       </div>
@@ -740,6 +745,7 @@
     {#key faceState}
       <div class="layer" style={size(ISLAND_SHAPES[faceState])} in:layerIn out:layerOut>
         <Face
+          {automatic}
           status={faceState}
           {name}
           reply={noticing ? notice : reply}

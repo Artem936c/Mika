@@ -4,6 +4,7 @@
   import { listen } from '@tauri-apps/api/event';
   import Icon from './Icon.svelte';
   import { isMessageKey, t } from './i18n';
+  import type { ConfirmationMode } from './confirm';
   import { ruleLabel } from './rules';
 
 
@@ -62,13 +63,15 @@
 
   interface CloudView {
     blocked: boolean;
-    simplified: boolean;
+    mode: ConfirmationMode;
     trusted: { chat: string; speech: string | null } | null;
     declined: number;
     grants: { provider: string; source: string; kind: 'text' | 'image' | 'audio' }[];
   }
   let cloud = $state<CloudView | null>(null);
   let changing = $state(false);
+  let reviewAll = $state(false);
+  const automatic = $derived(cloud?.mode === 'allow_all');
   let revision = 0;
 
   async function refreshCloud() {
@@ -81,13 +84,14 @@
     }
   }
 
-  async function changeAccess(command: 'set_cloud_access' | 'set_confirmation_mode', args: Record<string, boolean>) {
+  async function changeAccess(command: 'set_cloud_access' | 'set_confirmation_mode', args: Record<string, boolean | ConfirmationMode>) {
     if (changing) return;
     changing = true;
     error = '';
     ++revision;
     try {
       cloud = await invoke<CloudView>(command, args);
+      reviewAll = false;
     } catch (e) {
       error = String(e);
     } finally {
@@ -96,7 +100,18 @@
   }
 
   const setCloud = (ask: boolean) => changeAccess('set_cloud_access', { ask });
-  const setMode = (simplified: boolean) => changeAccess('set_confirmation_mode', { simplified });
+  function setMode(mode: ConfirmationMode) {
+    if (changing) return;
+    if (mode === 'allow_all' && !automatic && !reviewAll) {
+      reviewAll = true;
+      return;
+    }
+    if (mode === cloud?.mode) {
+      reviewAll = false;
+      return;
+    }
+    void changeAccess('set_confirmation_mode', { mode, acknowledged: mode === 'allow_all' && reviewAll });
+  }
 
   let rules = $state<Rule[]>([]);
   let audit = $state<AuditEntry[]>([]);
@@ -141,18 +156,37 @@
 </script>
 
 {#if cloud}
-  <section class="prompt-mode" data-prompt-mode>
+  <section class="prompt-mode" class:automatic data-prompt-mode>
     <header>
       <strong>{t('permissions.frequency')}</strong>
       <div class="seg" role="group" aria-label={t('permissions.frequency')}>
-        <button class:on={cloud.simplified} aria-pressed={cloud.simplified} disabled={changing}
-          onclick={() => !cloud?.simplified && setMode(true)}>{t('permissions.fewer')}</button>
-        <button class:on={!cloud.simplified} aria-pressed={!cloud.simplified} disabled={changing}
-          onclick={() => cloud?.simplified && setMode(false)}>{t('permissions.each')}</button>
+        <button class:on={cloud.mode === 'minimum'} aria-pressed={cloud.mode === 'minimum'} disabled={changing}
+          onclick={() => setMode('minimum')}>{t('permissions.fewer')}</button>
+        <button class:on={cloud.mode === 'step_by_step'} aria-pressed={cloud.mode === 'step_by_step'} disabled={changing}
+          onclick={() => setMode('step_by_step')}>{t('permissions.each')}</button>
+        <button class="all" class:on={automatic} aria-pressed={automatic} disabled={changing}
+          aria-expanded={reviewAll}
+          onclick={() => (reviewAll = !reviewAll && !automatic)}>{t('permissions.all')}</button>
       </div>
     </header>
-    <p>{t(cloud.simplified ? 'permissions.fewer_hint' : 'permissions.each_hint')}</p>
-    <div class="mode-limit">{t('permissions.protected')}</div>
+    {#if reviewAll || automatic}
+      <div class="warning" role="status" data-mode-warning>
+        <strong><Icon name="shield" size={16} />{t(automatic ? 'permissions.active_all' : 'permissions.all_title')}</strong>
+        <p>{t('permissions.all_hint')}</p>
+        <div class="mode-limit">{t('permissions.all_limits')}</div>
+        {#if reviewAll}
+          <div class="choices">
+            <button class="bt" disabled={changing} onclick={() => (reviewAll = false)}>{t('permissions.cancel_all')}</button>
+            <button class="bt enable" disabled={changing} onclick={() => setMode('allow_all')}>{t('permissions.enable_all')}</button>
+          </div>
+        {/if}
+      </div>
+    {:else}
+      <p>{t(cloud.mode === 'minimum' ? 'permissions.fewer_hint' : 'permissions.each_hint')}</p>
+      <div class="mode-limit">{t('permissions.protected')}</div>
+    {/if}
+    <div class="mode-note">{t('permissions.change')}</div>
+    {#if error}<p class="err" role="alert">{error}</p>{/if}
   </section>
   <section class="cloud-access">
     <header>
@@ -170,7 +204,7 @@
       </div>
     {/if}
     {#if !cloud.trusted || cloud.grants.length > 0}
-      <p>{t(cloud.blocked ? 'permissions.blocked_hint' : 'permissions.limit')}</p>
+      <p>{t(cloud.blocked ? 'permissions.blocked_hint' : automatic ? 'permissions.all_transfers' : 'permissions.limit')}</p>
     {/if}
     {#each cloud.grants as grant}
       <div class="grant">
@@ -182,7 +216,7 @@
       </div>
     {/each}
     <div class="choices">
-      {#if cloud.grants.length === 0 && !cloud.trusted}
+      {#if cloud.grants.length === 0 && !cloud.trusted && (!automatic || cloud.blocked)}
         <span>{t(cloud.blocked ? 'permissions.blocked' : 'permissions.empty')}</span>
       {/if}
       {#if cloud.declined > 0}
@@ -195,7 +229,7 @@
       {/if}
       {#if cloud.blocked || cloud.declined > 0 || cloud.trusted}
         <button class="bt" disabled={changing} onclick={() => setCloud(true)}>
-          {t(cloud.blocked ? 'permissions.reset' : cloud.trusted ? 'permissions.forget' : 'permissions.reset_all')}
+          {t(cloud.blocked ? (automatic ? 'permissions.resume_all' : 'permissions.reset') : cloud.trusted ? 'permissions.forget' : 'permissions.reset_all')}
         </button>
       {/if}
     </div>
@@ -265,7 +299,7 @@
     {/each}
   </ul>
 {/if}
-{#if error}<p class="err">{error}</p>{/if}
+{#if error && !cloud}<p class="err">{error}</p>{/if}
 
 <style>
   .inbox-access .grant { flex-wrap: wrap; }
@@ -284,6 +318,14 @@
   .prompt-mode p { margin: 12px 0 6px; line-height: 1.5; }
   .prompt-mode .seg { margin: 0; flex-wrap: wrap; }
   .mode-limit { color: var(--ink2); line-height: 1.5; }
+  .mode-note { color: var(--mute); margin-top: 10px; line-height: 1.5; font-size: 12px; }
+  .prompt-mode .seg { max-width: 100%; }
+  .prompt-mode .all.on, .enable { background: color-mix(in srgb, var(--warn) 14%, var(--island)); color: var(--warn); }
+  .enable, .prompt-mode.automatic { border-color: color-mix(in srgb, var(--warn) 48%, transparent); }
+  .warning { margin-top: 15px; }
+  .warning strong { display: flex; gap: 7px; align-items: center; color: var(--warn); }
+  .warning p { margin-top: 7px; }
+  .choices { flex-wrap: wrap; }
   header, .choices, .grant {
     display: flex;
     align-items: center;

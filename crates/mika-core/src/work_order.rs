@@ -60,6 +60,7 @@ pub struct Goal {
     pub title: String,
     pub no_search: bool,
     pub background_only: bool,
+    pub(crate) unattended: bool,
     pub chat_target: Option<String>,
     scroll_only: bool,
     pub(crate) coach: Option<crate::coaching::Request>,
@@ -87,6 +88,7 @@ impl Goal {
             && (chat_target.is_some() || text.contains("телеграм") || text.contains("telegram"));
         Self {
             title: shown.trim().chars().take(96).collect(),
+            unattended: false,
             background_only: [
                 "только в фоне",
                 "только в фоновом режиме",

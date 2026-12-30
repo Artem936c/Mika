@@ -36,7 +36,8 @@
   import stamp from '../../../package.json';
 
   let {page=$bindable(),draft=$bindable(),chat,name,mic,emotion,status,paused,task,selection,
-    settings,send,hideTask,pin,stop,disabled=false}:{
+    settings,send,hideTask,pin,stop,disabled=false,automatic=false}:{
+    automatic?:boolean;
     page:Page;draft:string;chat:Snippet;name:string;mic:boolean;emotion:Emotion;
     status:AssistantState;paused:boolean;selection:import('../selection').Selection|null;task:TaskView|null;settings:(tab:Tab)=>void;
     send:(text:string)=>Promise<boolean>;hideTask:()=>void;pin:()=>void;stop:()=>void;disabled?:boolean
@@ -72,9 +73,9 @@
   let seq=0;
   async function cloudState() {
     const n=++seq;
-    const value=await invoke<{blocked:boolean;grants:unknown[]}>('cloud_status').catch(()=>null);
+    const value=await invoke<{blocked:boolean;grants:unknown[];trusted?:unknown;mode?:string}>('cloud_status').catch(()=>null);
     if(n!==seq)return;
-    cloud=value?.blocked?'home.localOnly':value?.grants?.length?'home.canUseCloud':value?'home.askCloud':'home.offline';
+    cloud=value?.blocked?'home.localOnly':(value?.mode==='allow_all'||value?.trusted||value?.grants?.length)?'home.canUseCloud':value?'home.askCloud':'home.offline';
   }
   onMount(()=>{
     void cloudState();
@@ -176,11 +177,16 @@
     {:else}
       <div class="top" use:dragRegion={{ondouble:toggleMaximize}}>
         <div class="name">{pageTitle(page)}<small>{stamp.version}</small></div>
-        <button class="presence" title={t('home.privacy')} onclick={()=>settings('permissions')}>
+        <button class="presence" class:automatic title={t('home.privacy')} onclick={()=>settings('permissions')}>
           <span class="sound" class:playing={status==='listening'||status==='speaking'} aria-hidden="true">
             {#each [4,10,15,8,13,18,11,7,12,5] as h,i}<i style:height={h+'px'} style:animation-delay={-i*90+'ms'}></i>{/each}
           </span>
-          {activity}<span class="scope"><i></i>{t(desk.quiet?'board.call':cloud)}</span>
+          {#if automatic}
+            <span data-auto-access>{t('permissions.active_all')}</span>
+            <span class="scope">{activity}</span>
+          {:else}
+            {activity}<span class="scope"><i></i>{t(desk.quiet?'board.call':cloud)}</span>
+          {/if}
         </button>
         <div class="windowtools">
           <button class="tiny shield" title={t('home.privacy')} aria-label={t('home.privacy')} onclick={()=>settings('permissions')}><Icon name="shield-check" size={17}/></button>
@@ -365,6 +371,7 @@
   .presence{position:absolute;left:50%;translate:-50% 0;padding:0 15px;border:1px solid var(--line2);height:37px;
     border-radius:30px;font-size:12px;font-weight:605;color:var(--ink2);gap:9px;background:var(--island);white-space:nowrap}
   .presence:hover{border-color:var(--accent)}
+  .presence.automatic{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 52%,transparent)}
   .sound{gap:1.4px}
   .sound i{width:1.6px;background:var(--accent);border-radius:2px}
   .playing i{animation:pulse .56s ease-in-out infinite alternate}

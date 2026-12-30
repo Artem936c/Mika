@@ -46,7 +46,7 @@ pub async fn request_inbox_source(
     )
     .temporary(crate::tools::Permission::Inbox);
     match gate.check("inbox_read", &Value::Null, &prompt).await {
-        GateDecision::Approved(a) if a.explicit_once() => ctx
+        GateDecision::Approved(a) if a.single_use() => ctx
             .orders
             .bind_widget(ctx.stamp, source)
             .ok_or_else(|| "Поручение изменилось.".into()),
@@ -70,6 +70,7 @@ pub struct PolicyGate {
     audit: AuditLog,
     confirms: Arc<Confirmations>,
     timeout: Duration,
+    disclosure: Option<crate::disclosure::Disclosure>,
 }
 
 impl PolicyGate {
@@ -79,7 +80,13 @@ impl PolicyGate {
             audit,
             confirms,
             timeout: CONFIRM_TIMEOUT,
+            disclosure: None,
         }
+    }
+
+    pub fn with_disclosure(mut self, disclosure: crate::disclosure::Disclosure) -> Self {
+        self.disclosure = Some(disclosure);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -100,7 +107,7 @@ impl PolicyGate {
 
 #[async_trait]
 impl Gate for PolicyGate {
-    async fn check(&self, tool: &str, _args: &Value, a: &Assessment) -> GateDecision {
+    async fn check(&self, tool: &str, args: &Value, a: &Assessment) -> GateDecision {
         let risk = a.level.as_str();
         let read_failed = |e: super::PolicyError| {
             log::error!("cannot read rules, the action is asked about: tool={tool} error={e}");
@@ -108,11 +115,14 @@ impl Gate for PolicyGate {
         };
         let lookup = self.rules.find(tool, &a.scope);
         let no_rule = matches!(lookup, Ok(None));
+        let mut rules_read = lookup.is_ok();
         let mut rule = lookup.unwrap_or_else(read_failed);
         // The rule of the call's class answers when the call has none of its own.
         let mut class = "none";
         if let (None, Some(c)) = (rule, a.rule_class) {
-            rule = self.rules.find_class(tool, c).unwrap_or_else(read_failed);
+            let lookup = self.rules.find_class(tool, c);
+            rules_read &= lookup.is_ok();
+            rule = lookup.unwrap_or_else(read_failed);
             if rule.is_some() {
                 class = c.as_str();
             }
@@ -123,7 +133,7 @@ impl Gate for PolicyGate {
                 self.log(tool, a, "deny", DecidedBy::Rule);
                 return GateDecision::Denied("запрещено правилом пользователя".into());
             }
-            // High risk always asks, even if a rule slipped in.
+            // A saved rule alone never permits high risk.
             Some(RuleDecision::Allow) if a.level != RiskLevel::High && !a.ephemeral => {
                 // The record of the call itself says `decision=rule`.
                 log::debug!("action allowed by a rule: tool={tool} risk={risk} class={class}");
@@ -133,12 +143,31 @@ impl Gate for PolicyGate {
             _ => {}
         }
 
+        let automatic = rules_read && self.confirms.automatic();
         // These built-ins only read simple settings, update this chat's
         // plan or operate reversible local controls.
         // Low risk on its own is insufficient (clipboard, files, tabs, etc.).
         let routine = match tool {
             "get_time" | "settings_get" | "task_plan" | "task_step" | "media_control"
             | "avatar_gesture" => a.scope == "*",
+            "settings_set" => matches!(
+                a.scope.as_str(),
+                "voice.volume"
+                    | "voice.rate"
+                    | "voice.tone_by_mood"
+                    | "voice.duck_media"
+                    | "avatar.in_island"
+                    | "avatar.on_desktop"
+                    | "ui.theme"
+                    | "island.hide_in_games"
+            ),
+            // Exact built-in aliases only. No Start menu links or shell commands.
+            "open_app" => matches!(
+                (a.scope.as_str(), a.target.as_str()),
+                ("калькулятор" | "calculator", "calc.exe")
+                    | ("блокнот" | "notepad", "notepad.exe")
+                    | ("пейнт" | "paint", "mspaint.exe")
+            ),
             "volume" => matches!(
                 a.scope.as_str(),
                 "get" | "set" | "up" | "down" | "mute" | "unmute"
@@ -152,7 +181,7 @@ impl Gate for PolicyGate {
             && !a.local_only()
             && a.rule_class.is_none()
         {
-            self.log(tool, a, "allow", DecidedBy::Policy);
+            self.log(tool, a, "allow_routine", DecidedBy::Automatic);
             return GateDecision::Approved(Approval::given("routine"));
         }
         let folder = if let Some(path) = &a.document_folder {
@@ -174,7 +203,8 @@ impl Gate for PolicyGate {
             && a.level == RiskLevel::High
             && a.window.is_some()
             && a.ephemeral;
-        let mut approval = Approval::given("asked_yes").for_folder(a.document_folder.as_ref());
+        let mut approval = Approval::given(if automatic { "automatic" } else { "asked_yes" })
+            .for_folder(a.document_folder.as_ref());
         let grant = if let Some(source) = &a.window {
             let Some(ctx) = crate::work_order::current().filter(|c| c.claim_control()) else {
                 return GateDecision::Denied("нет активного поручения".into());
@@ -212,8 +242,22 @@ impl Gate for PolicyGate {
         } else {
             None
         };
+        let read = self.disclosure.as_ref().and_then(|access| {
+            access
+                .offer_read(tool, args, a, &mut question)
+                .map(|offer| (access, offer))
+        });
         let asked = Instant::now();
-        let (answer, by) = self.confirms.ask(tool, &question, self.timeout).await;
+        let (answer, by) = if automatic {
+            // A fresh, single-call approval after rule, scope and target checks.
+            // Do not manufacture a click, create a rule or open a prompt.
+            if !self.confirms.automatic() {
+                return GateDecision::Denied("Режим подтверждений изменился.".into());
+            }
+            (Answer::Once, DecidedBy::Automatic)
+        } else {
+            self.confirms.ask(tool, &question, self.timeout).await
+        };
         if answer == Answer::Once {
             if let Some((ctx, path)) = folder {
                 if !ctx.allow_document_folder(path) {
@@ -224,7 +268,10 @@ impl Gate for PolicyGate {
             if let Some((ctx, source)) = grant {
                 if combine_send {
                     if !self.confirms.simplified()
-                        || !matches!(by, DecidedBy::Button | DecidedBy::Voice | DecidedBy::Chat)
+                        || !(matches!(by, DecidedBy::Button | DecidedBy::Voice | DecidedBy::Chat)
+                            || (automatic
+                                && by == DecidedBy::Automatic
+                                && self.confirms.automatic()))
                         || !ctx.orders.may_offer_focus(ctx.stamp)
                         || ctx
                             .orders
@@ -243,6 +290,14 @@ impl Gate for PolicyGate {
                     return GateDecision::Denied("поручение изменилось".into());
                 }
             }
+            if let Some((access, offer)) = read {
+                if !matches!(by, DecidedBy::Button | DecidedBy::Voice | DecidedBy::Chat)
+                    || !access.accept_read(offer)
+                {
+                    self.log(tool, a, "deny", by);
+                    return GateDecision::Denied(crate::i18n::tr("confirm.readChanged"));
+                }
+            }
         }
         log::info!(
             "question answered: tool={tool} risk={risk} answer={} by={} waited_ms={}",
@@ -252,7 +307,16 @@ impl Gate for PolicyGate {
         );
         match answer {
             Answer::Once => {
-                self.log(tool, a, "allow_once", by);
+                self.log(
+                    tool,
+                    a,
+                    if automatic {
+                        "allow_auto"
+                    } else {
+                        "allow_once"
+                    },
+                    by,
+                );
                 GateDecision::Approved(approval)
             }
             Answer::Always if a.ephemeral => {
@@ -335,7 +399,8 @@ mod tests {
     #[tokio::test]
     async fn simple_mode_allows_only_reviewed_reads_and_keeps_explicit_denials() {
         let f = fixture(Duration::from_millis(4));
-        f.confirms.set_simplified(true);
+        f.confirms
+            .set_mode(crate::confirm::ConfirmationMode::Minimum);
         for name in [
             "get_time",
             "settings_get",
@@ -355,7 +420,8 @@ mod tests {
             assert!(matches!(denied, GateDecision::Denied(_)));
         }
         let f = fixture(Duration::from_millis(4));
-        f.confirms.set_simplified(true);
+        f.confirms
+            .set_mode(crate::confirm::ConfirmationMode::Minimum);
         for (tool, question) in [
             ("messenger_send", a(RiskLevel::High, "telegram")),
             ("settings_get", a(RiskLevel::Medium, "*")),
@@ -380,13 +446,102 @@ mod tests {
                 "{tool}"
             );
         }
-        f.confirms.set_simplified(false);
+        f.confirms
+            .set_mode(crate::confirm::ConfirmationMode::StepByStep);
         assert!(matches!(
             f.gate
                 .check("get_time", &Value::Null, &a(RiskLevel::Low, "*"))
                 .await,
             GateDecision::Denied(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn minimum_keeps_local_settings_and_app_allowlist_narrow() {
+        let f = fixture(Duration::from_millis(4));
+        f.confirms
+            .set_mode(crate::confirm::ConfirmationMode::Minimum);
+        for (tool, scope, target, ok) in [
+            ("settings_set", "voice.volume", "50", true),
+            ("settings_set", "ui.theme", "night", true),
+            ("settings_set", "privacy.screen:on", "yes", false),
+            ("settings_set", "notifications.read_aloud", "yes", false),
+            ("open_app", "calculator", "calc.exe", true),
+            ("open_app", "блокнот", "notepad.exe", true),
+            ("open_app", "calculator", "calc.lnk", false),
+            ("open_app", "cmd", "cmd.exe", false),
+        ] {
+            let mut assessment = a(RiskLevel::Low, scope);
+            assessment.target = target.into();
+            let result = f.gate.check(tool, &Value::Null, &assessment).await;
+            assert_eq!(
+                matches!(result, GateDecision::Approved(_)),
+                ok,
+                "{tool} {scope}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_all_is_per_call_keeps_denials_and_never_promotes_a_remote_task() {
+        use crate::confirm::ConfirmationMode::*;
+        use crate::work_order::{Goal, OrderContext, Scope, WorkOrders};
+        let f = fixture(Duration::from_millis(6));
+        f.confirms.set_mode(AllowAll);
+        let action = a(RiskLevel::High, "telegram");
+        f.rules
+            .add("blocked", "*", RuleDecision::Deny, RiskLevel::High)
+            .unwrap();
+        for scope in [RiskLevel::Low, RiskLevel::Medium, RiskLevel::High] {
+            let result = f
+                .gate
+                .check("example", &Value::Null, &a(scope, "action"))
+                .await;
+            assert!(
+                matches!(result,GateDecision::Approved(p) if p.how()=="automatic" && p.single_use())
+            );
+            let latest = &f.audit.recent(1)[0];
+            assert_eq!(latest.decision, "allow_auto");
+            assert_eq!(latest.decided_by, "automatic");
+            assert!(f.confirms.pending().is_none());
+        }
+        assert!(matches!(
+            f.gate.check("blocked", &Value::Null, &action).await,
+            GateDecision::Denied(_)
+        ));
+        assert_eq!(f.rules.list().unwrap().len(), 1);
+        let mut goal = Goal::new("external");
+        goal.unattended = true;
+        let orders = WorkOrders::new(f.bus.clone()).with_confirmations(f.confirms.clone());
+        let task = orders.begin(goal, Scope::default());
+        let ctx = OrderContext {
+            stamp: orders.stamp(task).unwrap(),
+            orders,
+        };
+        let run = ctx.during(f.gate.check("example", &Value::Null, &action));
+        assert!(matches!(run.await, GateDecision::Denied(_)));
+        f.confirms.set_mode(Minimum);
+        assert!(matches!(
+            f.gate.check("example", &Value::Null, &action).await,
+            GateDecision::Denied(_)
+        ));
+        assert_eq!(f.rules.list().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn enabling_automatic_mode_cancels_instead_of_answering_an_open_prompt() {
+        let f = fixture(Duration::from_secs(1));
+        let action = a(RiskLevel::High, "telegram");
+        let check = f.gate.check("example", &Value::Null, &action);
+        let change = async {
+            tokio::task::yield_now().await;
+            assert!(f.confirms.pending().is_some());
+            f.confirms
+                .set_mode(crate::confirm::ConfirmationMode::AllowAll);
+        };
+        let (decision, ()) = tokio::join!(check, change);
+        assert!(matches!(decision, GateDecision::Denied(_)));
+        assert!(f.confirms.pending().is_none());
     }
 
     /// Runs a check and answers the question with `answer` once it appears.
@@ -468,7 +623,8 @@ mod tests {
     async fn telegram_combined_approval_is_local_and_cannot_be_reused_for_other_input() {
         use crate::work_order::{Goal, OrderContext, Scope, WindowId, WindowSource, WorkOrders};
         let f = fixture(Duration::from_secs(1));
-        f.confirms.set_simplified(true);
+        f.confirms
+            .set_mode(crate::confirm::ConfirmationMode::Minimum);
         let orders = WorkOrders::new(f.bus.clone()).with_confirmations(f.confirms.clone());
         let task = orders.begin(Goal::new("Отправь сообщение"), Scope::default());
         let stamp = orders.stamp(task).unwrap();
