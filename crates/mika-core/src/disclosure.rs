@@ -554,9 +554,11 @@ impl Disclosure {
 
     pub fn status(&self) -> CloudView {
         let s = self.state.lock();
-        let remembered = s
-            .trusted
-            .as_ref()
+        // A profile can contain a saved decision from a previous launch.
+        // In detailed mode every live grant must be displayed as temporary.
+        let simplified = self.confirms.as_ref().is_some_and(|c| c.simplified());
+        let trusted = s.trusted.as_ref().filter(|_| simplified);
+        let remembered = trusted
             .map(|routes| {
                 let mut sources = routes.extras();
                 sources.push((routes.chat.clone(), Need::text(Source::Conversation)));
@@ -565,8 +567,8 @@ impl Disclosure {
             .unwrap_or_default();
         CloudView {
             blocked: s.blocked,
-            simplified: self.confirms.as_ref().is_some_and(|c| c.simplified()),
-            trusted: s.trusted.clone(),
+            simplified,
+            trusted: trusted.cloned(),
             grants: s
                 .grants
                 .iter()
@@ -1140,6 +1142,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(p.pending().is_none());
+        assert!(fresh.status().trusted.is_some());
+        assert!(fresh.status().grants.is_empty());
         assert!(fresh
             .authorized("voice", vec![Need::text(Source::Speech)])
             .is_ok());
@@ -1169,6 +1173,7 @@ mod tests {
         let (strict, c) = open("one", "voice");
         c.set_simplified(false);
         approved(&strict, &c, "one", chat.clone()).await;
+        assert!(strict.status().trusted.is_none());
         assert_eq!(strict.status().grants.len(), 1);
         fresh.revoke().unwrap();
         assert!(ticket.check().is_err());
