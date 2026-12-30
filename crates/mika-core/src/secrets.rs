@@ -5,7 +5,7 @@ use std::fmt;
 
 use parking_lot::Mutex;
 
-pub const SERVICE: &str = "Mika";
+pub const SERVICE: &str = crate::paths::PROFILE_NAME;
 
 /// A secret value. `Debug` prints `Secret(***)`; there is no `Display` or `Serialize`.
 #[derive(Clone, PartialEq, Eq)]
@@ -73,7 +73,7 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
-/// Windows Credential Manager, service `Mika`.
+/// Windows Credential Manager, scoped to the current build profile.
 pub struct KeyringSecretStore;
 
 impl KeyringSecretStore {

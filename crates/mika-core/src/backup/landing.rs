@@ -14,6 +14,9 @@ use crate::config::Config;
 #[serde(tag = "id", rename_all = "snake_case")]
 pub enum SwitchedOff {
     Microphone,
+    AutomaticListening,
+    ProviderSpeech,
+    HistoryCleanup,
     Screen,
     Notifications,
     AppTime,
@@ -92,8 +95,40 @@ fn landed_name(incoming: &str, here: &str) -> String {
 /// file never turns it on. What names a program or a place of this machine
 /// is not taken from a file at all.
 pub fn land_config(incoming: Config, here: &Config) -> Landing {
+    land(incoming, here, false)
+}
+
+/// Prepare settings from a private copy of an older profile. Deserializing
+/// a TOML file alone does not revoke the previous computer's choices.
+pub fn land_for_upgrade(incoming: Config, here: &Config) -> Landing {
+    land(incoming, here, true)
+}
+
+/// Apply the stricter boundary before a migrated configuration is installed.
+pub(crate) fn land(incoming: Config, here: &Config, version_change: bool) -> Landing {
     let mut config = incoming;
+    // Work areas, pinned documents and the current call are local to this PC.
+    config.places = here.places.clone();
+    config.voice.on_call = here.voice.on_call;
     let mut switched_off = Vec::new();
+
+    if version_change {
+        if config.voice.wake_enabled || config.voice.follow_up || config.voice.continuous {
+            switched_off.push(SwitchedOff::AutomaticListening);
+        }
+        config.voice.wake_enabled = false;
+        config.voice.follow_up = false;
+        config.voice.continuous = false;
+        if config.voice.speak_replies && config.voice.tts == crate::config::TtsEngine::Provider {
+            switched_off.push(SwitchedOff::ProviderSpeech);
+            config.voice.speak_replies = false;
+        }
+        // Opening the imported history must not immediately prune it.
+        if config.history.keep_days != 0 {
+            switched_off.push(SwitchedOff::HistoryCleanup);
+            config.history.keep_days = 0;
+        }
+    }
 
     if config.privacy.microphone_enabled {
         switched_off.push(SwitchedOff::Microphone);
@@ -125,19 +160,19 @@ pub fn land_config(incoming: Config, here: &Config) -> Landing {
     if config.telegram.voice_in || config.telegram.voice_reply {
         switched_off.push(SwitchedOff::TelegramVoice);
     }
-    if config.tools.web_enabled && !here.tools.web_enabled {
+    if config.tools.web_enabled && (version_change || !here.tools.web_enabled) {
         switched_off.push(SwitchedOff::Web);
     }
-    if config.calendar.enabled && !here.calendar.enabled {
+    if config.calendar.enabled && (version_change || !here.calendar.enabled) {
         switched_off.push(SwitchedOff::Calendar);
     }
-    if config.briefing.enabled && !here.briefing.enabled {
+    if config.briefing.enabled && (version_change || !here.briefing.enabled) {
         switched_off.push(SwitchedOff::Briefing);
     }
-    if config.briefing.evening_enabled && !here.briefing.evening_enabled {
+    if config.briefing.evening_enabled && (version_change || !here.briefing.evening_enabled) {
         switched_off.push(SwitchedOff::Evening);
     }
-    if config.events.enabled && !here.events.enabled {
+    if config.events.enabled && (version_change || !here.events.enabled) {
         switched_off.push(SwitchedOff::Events);
     }
     let servers = config.mcp.servers.iter().filter(|s| s.enabled).count();
@@ -183,12 +218,12 @@ pub fn land_config(incoming: Config, here: &Config) -> Landing {
     config.log.content = false;
 
     // A file never turns these on: the user did that on this PC or did not.
-    config.tools.web_enabled &= here.tools.web_enabled;
-    config.calendar.enabled &= here.calendar.enabled;
-    config.briefing.enabled &= here.briefing.enabled;
-    config.briefing.evening_enabled &= here.briefing.evening_enabled;
+    config.tools.web_enabled &= !version_change && here.tools.web_enabled;
+    config.calendar.enabled &= !version_change && here.calendar.enabled;
+    config.briefing.enabled &= !version_change && here.briefing.enabled;
+    config.briefing.evening_enabled &= !version_change && here.briefing.evening_enabled;
     // Scenarios paused on this PC stay paused: every run is a paid request.
-    config.events.enabled &= here.events.enabled;
+    config.events.enabled &= !version_change && here.events.enabled;
     // Adult mode is turned on by the person at this PC, after «Тебе есть 18?».
     config.assistant.adult &= here.assistant.adult;
     // And a file never lifts the pause that a reached budget puts on the
@@ -775,6 +810,39 @@ mod tests {
         );
         let longest = "я".repeat(MAX_LANDED_NAME);
         assert_eq!(land(&longest, "Юки"), (longest.clone(), "Юки".to_string()));
+    }
+
+    #[test]
+    fn a_restored_personal_widget_keeps_only_the_design() {
+        use crate::widget_spec::personal::{Design, Profile};
+        let mut incoming = loud();
+        let d = Design::new("region", "Экспорт").unwrap();
+        let b = &mut incoming.personal_widgets;
+        b.save(0, None, Profile::Work, d.clone()).unwrap();
+        let id = b
+            .save(1, None, Profile::Call, d.renamed("Звонок").unwrap())
+            .unwrap();
+        b.remove(2, id).unwrap();
+        let c = land_config(incoming, &Config::default()).config;
+        let b = c.personal_widgets;
+        assert_eq!(b.active("region", Profile::Work).unwrap().design, d);
+        assert!(b.active("region", Profile::Call).is_none());
+        assert!(!c.privacy.screen_enabled);
+        let encoded = toml::to_string(&b).unwrap();
+        for secret in [
+            "token",
+            "title",
+            "account",
+            "screen_id",
+            "window_id",
+            "anchor",
+            "pixels",
+            "incoming",
+            "message",
+            "Звонок",
+        ] {
+            assert!(!encoded.contains(secret));
+        }
     }
 
     #[test]

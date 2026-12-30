@@ -42,6 +42,48 @@ fn save(c: &Config) -> Result<(), String> {
 }
 
 /// A runtime and the provider client for one-shot speech commands.
+/// One-shot commands have no chat loop. Only an explicit answer from
+/// the local terminal authorizes this process to transmit the named data.
+fn prompt_for_cloud(rt: &tokio::runtime::Runtime) -> mika_core::disclosure::Disclosure {
+    use mika_core::{
+        confirm::{Answer, Confirmations, DecidedBy},
+        state::StateHandle,
+        Event, EventBus,
+    };
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Default::default();
+    }
+    let bus = EventBus::new(16);
+    let mut rx = bus.subscribe();
+    let prompts = Confirmations::new(bus.clone(), StateHandle::new(bus));
+    let access = mika_core::disclosure::Disclosure::new(prompts.clone());
+    rt.spawn(async move {
+        while let Ok(event) = rx.recv().await {
+            if let Event::ConfirmRequested { id, assessment, .. } = event {
+                eprintln!(
+                    "{}\n{}\nДо конца этой команды? [да/нет]",
+                    assessment.summary, assessment.target
+                );
+                // A terminal read may outlive the prompt. A detached reader
+                // cannot hold up the runtime's shutdown or answer a new id.
+                let prompts = prompts.clone();
+                std::thread::spawn(move || {
+                    let mut reply = String::new();
+                    let yes = std::io::stdin().read_line(&mut reply).is_ok()
+                        && matches!(reply.trim().to_lowercase().as_str(), "да" | "yes");
+                    let _ = prompts.answer(
+                        id,
+                        if yes { Answer::Once } else { Answer::Deny },
+                        DecidedBy::Chat,
+                    );
+                });
+            }
+        }
+    });
+    access
+}
+
 fn speech_runtime(
     config: Config,
 ) -> Result<(Arc<tokio::runtime::Runtime>, mika_providers::live::Live), String> {
@@ -52,7 +94,8 @@ fn speech_runtime(
     let live = mika_providers::live::Live::new(
         Arc::new(parking_lot::Mutex::new(config)),
         Arc::new(KeyringSecretStore::new()),
-    );
+    )
+    .with_disclosure(prompt_for_cloud(&rt));
     Ok((Arc::new(rt), live))
 }
 
@@ -225,12 +268,16 @@ pub fn run(args: &[String]) -> Option<Result<String, String>> {
         })(),
         ["probe"] => (|| {
             let c = load()?;
-            let provider = mika_providers::build_provider(&c.llm, &KeyringSecretStore::new())
-                .map_err(|e| e.to_string())?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
+            let provider = mika_providers::build_provider_with(
+                &c.llm,
+                &KeyringSecretStore::new(),
+                prompt_for_cloud(&rt),
+            )
+            .map_err(|e| e.to_string())?;
             let d = rt
                 .block_on(mika_providers::probe(provider.as_ref()))
                 .map_err(|e| e.to_string())?;

@@ -14,7 +14,8 @@
 //!
 //! A file may be somebody else's. What would act without a question once it
 //! is restored ("always allow" rules, scheduled tasks) comes in only by a
-//! tick of its own, and only the entries the preview listed. Scenarios by
+//! tick of its own within the exact same app version. Only entries from
+//! the preview are eligible. Scenarios by
 //! event are listed too and come in switched off. Settings that switch on a
 //! sensor, the network or a program do not come from a file (`landing`).
 //!
@@ -38,7 +39,7 @@ use crate::storage::Db;
 
 pub use crypto::check_password;
 pub use format::{Header, Limits};
-pub use landing::{land_config, Landing, SwitchedOff};
+pub use landing::{land_config, land_for_upgrade, Landing, SwitchedOff};
 pub use secrets::{fixed_secret_keys, known_secrets, SecretKind, SecretRef};
 pub use tables::{Category, TableSpec, EXPORTED, SKIPPED};
 
@@ -177,8 +178,7 @@ pub struct RulePreview {
     pub pattern: String,
 }
 
-/// A scheduled task of the file: a text the assistant gets as a message
-/// when the time comes.
+/// The text of a scheduled local suggestion for the owner to review.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TaskPreview {
     pub text: String,
@@ -271,6 +271,8 @@ pub struct TelegramPreview {
 /// anything.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Preview {
+    /// A different or unrecognised source version cannot transfer authority.
+    pub version_change: bool,
     /// Always all of them, in `Category::ALL` order.
     pub categories: Vec<CategoryPreview>,
     /// The first `MAX_RULES_SHOWN` of them: the ones a restore would write.
@@ -301,6 +303,7 @@ pub struct Preview {
 /// What a restore did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestoreReport {
+    pub version_change: bool,
     /// Categories that were replaced and how much went in. Settings count 1,
     /// secrets count the keys written.
     pub restored: Vec<(Category, u64)>,
@@ -711,6 +714,10 @@ fn telegram_owner(
     })
 }
 
+fn automatic(category: Category) -> bool {
+    matches!(category, Category::RulesAllow | Category::Tasks)
+}
+
 /// Reads a whole file, checks every chunk and every row, and says what a
 /// restore would do. Changes nothing. `body` is the reader right after the
 /// header.
@@ -724,6 +731,7 @@ pub fn preview(
     here: &Stores<'_>,
     limits: &Limits,
 ) -> Result<Preview, BackupError> {
+    let version_change = !header.same_version;
     let (schema, counts_here, schema_here) = here.db.with_conn(|c| {
         let mut counts = Vec::with_capacity(Category::ALL.len());
         for category in Category::ALL {
@@ -746,7 +754,7 @@ pub fn preview(
                 Category::Secrets => (scan.secrets.len() as u64, keys_here),
                 table => (scan.valid.get(&table).copied().unwrap_or(0), rows_here),
             };
-            let available = in_file > 0;
+            let available = in_file > 0 && !(version_change && automatic(id));
             CategoryPreview {
                 id,
                 in_file,
@@ -754,7 +762,9 @@ pub fn preview(
                 available,
                 // What acts without a question comes back only by the
                 // user's own tick.
-                selected: available && !matches!(id, Category::RulesAllow | Category::Tasks),
+                selected: available
+                    && !automatic(id)
+                    && !(version_change && id == Category::Secrets),
             }
         })
         .collect();
@@ -762,10 +772,11 @@ pub fn preview(
     let landing = scan
         .config
         .as_ref()
-        .map(|file| land_config(file.clone(), here.config));
+        .map(|file| landing::land(file.clone(), here.config, version_change));
     let (switched_off, docs_folders) =
         landing.map_or_else(Default::default, |l| (l.switched_off, l.docs_folders));
     Ok(Preview {
+        version_change,
         categories,
         allow_rules_total: scan.valid.get(&Category::RulesAllow).copied().unwrap_or(0),
         allow_rules: scan.allow_rules,
@@ -817,13 +828,20 @@ pub fn restore(
     selected: &BTreeSet<Category>,
     limits: &Limits,
 ) -> Result<RestoreReport, BackupError> {
+    // Rebuild the effective selection here even if a caller submitted every
+    // category or bypassed the disabled controls of the preview.
+    let version_change = !header.same_version;
+    let mut selected = selected.clone();
+    if version_change {
+        selected.retain(|&id| !automatic(id));
+    }
     if selected.is_empty() {
         return Err(BackupError::NothingSelected);
     }
     let scan = here.db.with_conn(|c| {
         let tx = c.unchecked_transaction()?;
         let schema = Schema::read(&tx)?;
-        let scan = scan(body, header, access, limits, schema, Some((&tx, selected)))?;
+        let scan = scan(body, header, access, limits, schema, Some((&tx, &selected)))?;
         tx.commit()?;
         Ok::<_, BackupError>(scan)
     })?;
@@ -840,7 +858,7 @@ pub fn restore(
     let landing = scan
         .config
         .filter(|_| selected.contains(&Category::Settings))
-        .map(|file| land_config(file, here.config));
+        .map(|file| landing::land(file, here.config, version_change));
 
     let mut keys_written = 0;
     let mut keys_failed = Vec::new();
@@ -895,6 +913,7 @@ pub fn restore(
         });
     }
     Ok(RestoreReport {
+        version_change,
         restored,
         config,
         switched_off,
@@ -932,7 +951,7 @@ mod tests {
     ];
 
     const INFO: ExportInfo<'static> = ExportInfo {
-        app_version: "0.3.3",
+        app_version: env!("CARGO_PKG_VERSION"),
         created_at: "2026-11-14T15:30:00+05:00",
         device: "OLD-PC",
     };
@@ -1169,7 +1188,7 @@ mod tests {
         assert!(!header.encrypted);
         assert_eq!(header.secrets, 0);
         assert_eq!(header.device, "OLD-PC");
-        assert_eq!(header.app_version, "0.3.3");
+        assert_eq!(header.app_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(header.created_at, "2026-11-14T15:30:00+05:00");
         // No password is needed, and one is ignored.
         assert!(unlock(&header, None).is_ok());
@@ -2359,6 +2378,9 @@ mod tests {
                 pattern: "проводник".into()
             }]
         );
+        assert!(seen.version_change);
+        assert!(!category(&seen, Category::RulesAllow).available);
+        assert!(!category(&seen, Category::Secrets).selected);
         assert_eq!(seen.secrets[0].kind, SecretKind::Speech);
         assert_eq!((seen.dropped_rows, seen.skipped_unknown), (0, 0));
         assert!(!seen.schema_newer);
@@ -2371,16 +2393,17 @@ mod tests {
                 (Category::Memory, 1),
                 (Category::Notes, 1),
                 (Category::RulesDeny, 1),
-                (Category::RulesAllow, 1),
                 (Category::Secrets, 1),
             ]
         );
+        assert!(done.version_change);
+        assert!(rows_of(&new.db, "SELECT id FROM rules WHERE decision='allow'").is_empty());
         assert_eq!(done.config.unwrap().assistant.name, "Айри");
         assert!(new.has("speech.api_key", "sk-fixture-speech"));
         for sql in [
             "SELECT id, created_at, title, body FROM notes",
             "SELECT id, created_at, text FROM facts",
-            "SELECT tool, pattern, decision, created_at FROM rules ORDER BY tool",
+            "SELECT tool, pattern, decision, created_at FROM rules WHERE decision='deny' ORDER BY tool",
         ] {
             assert_eq!(rows_of(&new.db, sql), rows_of(&made_on.db, sql), "{sql}");
         }

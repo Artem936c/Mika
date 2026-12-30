@@ -126,30 +126,3 @@ export function idleGesture(r: number): Gesture {
 export function gesturePause(r: number): number {
   return 4500 + Math.floor(r * 5500);
 }
-
-/** A one-off body movement: Web Animations keyframes of `transform`, and length. */
-export interface Motion {
-  frames: { transform: string; offset?: number }[];
-  ms: number;
-}
-
-const t = (y: number, rot = 0, x = 0, s = 1) => `translate(${x}px, ${y}px) rotate(${rot}deg) scale(${s})`;
-
-/** How the body moves when an emotion begins. Neutral needs none. */
-export const MOTIONS: Partial<Record<Emotion, Motion>> = {
-  joy: { frames: [{ transform: t(0) }, { transform: t(-14, 0, 0, 1.01) }, { transform: t(0) }, { transform: t(-6) }, { transform: t(0) }], ms: 700 },
-  surprise: { frames: [{ transform: t(0) }, { transform: t(-10, 0, 0, 1.02) }, { transform: t(2) }, { transform: t(0) }], ms: 500 },
-  angry: { frames: [0, -6, 6, -5, 5, -3, 0].map((x) => ({ transform: t(0, 0, x) })), ms: 450 },
-  sad: { frames: [{ transform: t(0) }, { transform: t(8, -1.5) }, { transform: t(6, -1) }, { transform: t(0) }], ms: 1600 },
-  shy: { frames: [{ transform: t(0) }, { transform: t(2, -3, -4) }, { transform: t(2, -2.5, -3) }, { transform: t(0) }], ms: 1300 },
-  wink: { frames: [{ transform: t(0) }, { transform: t(-5, 2.5) }, { transform: t(0) }], ms: 500 },
-  think: { frames: [{ transform: t(0) }, { transform: t(0, 2.5, 2) }, { transform: t(0, 2, 2) }, { transform: t(0) }], ms: 1800 },
-  sleepy: { frames: [{ transform: t(0) }, { transform: t(6, 2) }, { transform: t(1, 0.5) }, { transform: t(7, 2.5) }, { transform: t(0) }], ms: 2400 },
-  worry: { frames: [0, -2, 2, -2, 2, 0].map((x) => ({ transform: t(0, 0, x) })), ms: 600 },
-};
-
-/** A hop when she is clicked. */
-export const POKE_MOTION: Motion = {
-  frames: [{ transform: t(0) }, { transform: t(4, 0, 0, 0.98) }, { transform: t(-12, 0, 0, 1.02) }, { transform: t(0) }],
-  ms: 450,
-};

@@ -187,6 +187,7 @@
   }
 
   function toggle(id: CategoryId) {
+    if (!preview?.categories.find((c) => c.id === id)?.available) return;
     selected = toggled(selected, id);
     sure = false;
   }
@@ -321,12 +322,24 @@
     <div class="step">
       <b>{t('backup.preview_title')}</b>
       <p class="sub">{t('backup.preview_sub')}</p>
+      {#if preview.version_change}
+        <p class="version-note" role="status">{t('backup.version_change')}</p>
+        {#if preview.secrets.length > 0}<p class="sub">{t('backup.choose_keys')}</p>{/if}
+      {/if}
       <div class="cats">
         {#each preview.categories as c (c.id)}
-          <label class="cat" class:none={!c.available}>
+          <label class="cat" class:none={!c.available && c.in_file === 0} class:skip={!c.available && c.in_file > 0}>
             <input type="checkbox" checked={has(c.id)} disabled={!c.available || busy} onchange={() => toggle(c.id)} />
             <span class="nm">{t(`backup.cat.${c.id}`)}</span>
-            <span class="ct">{c.available ? t('backup.count', { file: c.in_file, here: c.here }) : t('backup.cat_none')}</span>
+            <span class="ct" class:blocked={!c.available && c.in_file > 0}>
+              {#if c.available}
+                {t('backup.count', { file: c.in_file, here: c.here })}
+              {:else if c.in_file > 0}
+                {t('backup.not_transferred', { count: c.in_file })}
+              {:else}
+                {t('backup.cat_none')}
+              {/if}
+            </span>
           </label>
           {#if c.id === 'tasks' && c.available}
             <div class="under">
@@ -435,6 +448,7 @@
   {:else if step === 'done' && result}
     <div class="step">
       <b>{t('backup.done')}</b>
+      {#if result.version_change}<p class="version-note" role="status">{t('backup.skipped_actions')}</p>{/if}
       {#each result.restored as r (r.id)}
         <div class="line">{t(`backup.cat.${r.id}`)}: {r.count}</div>
       {/each}
@@ -553,6 +567,9 @@
   .cat:first-child {
     border-top: 0;
   }
+  .cat.skip {
+    cursor: default;
+  }
   .cat.none {
     color: var(--dim);
     cursor: default;
@@ -564,6 +581,19 @@
     font-size: 12px;
     color: var(--mute);
     white-space: nowrap;
+  }
+  .ct.blocked {
+    white-space: normal;
+    text-align: right;
+    max-width: 48%;
+    color: var(--ink2);
+  }
+  .version-note {
+    padding: 10px 12px;
+    border-left: 3px solid var(--v);
+    border-radius: 4px;
+    color: var(--ink);
+    background: rgba(var(--v-rgb), .08);
   }
   .under {
     margin: 0 0 8px 24px;

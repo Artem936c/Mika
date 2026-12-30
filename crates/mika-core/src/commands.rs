@@ -44,6 +44,16 @@ pub struct CommandStore {
     db: Arc<Db>,
 }
 
+pub(crate) fn row_is_valid(name: &str, key: &str, prompt: &str) -> bool {
+    !key.is_empty()
+        && key == clean(name)
+        && name == name.trim()
+        && name.chars().count() <= MAX_COMMAND_NAME
+        && !prompt.is_empty()
+        && prompt == prompt.trim()
+        && prompt.chars().count() <= MAX_COMMAND_PROMPT
+}
+
 impl CommandStore {
     pub fn new(db: Arc<Db>) -> Self {
         Self { db }

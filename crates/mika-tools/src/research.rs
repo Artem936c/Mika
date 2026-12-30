@@ -237,7 +237,7 @@ impl Source {
 pub fn report_folder(setting: &str, user_profile: &str) -> PathBuf {
     let setting = setting.trim();
     if setting.is_empty() {
-        PathBuf::from(user_profile).join(REPORTS_SUBDIR)
+        resolve_path(REPORTS_SUBDIR, user_profile)
     } else {
         resolve_path(setting, user_profile)
     }

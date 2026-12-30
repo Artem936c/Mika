@@ -39,6 +39,7 @@ pub struct VoskLib {
     recognizer_free: RecognizerFree,
     accept: AcceptShorts,
     result: ResultText,
+    final_result: ResultText,
     partial: ResultText,
     reset: Reset,
 }
@@ -100,6 +101,7 @@ impl VoskLib {
                     recognizer_free: symbol(module, c"vosk_recognizer_free")?,
                     accept: symbol(module, c"vosk_recognizer_accept_waveform_s")?,
                     result: symbol(module, c"vosk_recognizer_result")?,
+                    final_result: symbol(module, c"vosk_recognizer_final_result")?,
                     partial: symbol(module, c"vosk_recognizer_partial_result")?,
                     reset: symbol(module, c"vosk_recognizer_reset")?,
                 })
@@ -269,6 +271,19 @@ impl Recognizer {
                 Heard::Partial(answer_text(&text, "partial"))
             }
         }
+    }
+
+    /// Flush the recognizer when the microphone has already ended this turn.
+    pub fn finish(&mut self) -> String {
+        // SAFETY: the instance owns the recognizer and its module. Copy the
+        // result while both are live, before any subsequent decoder call.
+        let ptr = unsafe { (self.model.lib.final_result)(self.ptr) };
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: Vosk returns a NUL-terminated JSON result for this recognizer.
+        let json = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+        answer_text(&json, "text")
     }
 
     /// Forgets the sound given so far.

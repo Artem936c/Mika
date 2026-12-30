@@ -20,6 +20,15 @@ use windows::Win32::UI::Accessibility::*;
 
 use crate::sys::{Rect, TabInfo, Ui, UiNode};
 use crate::ui::MAX_NODES;
+use crate::widget_region::Indicator;
+use crate::word_wrap::{Operation as WrapOperation, Reading as WrapReading};
+use mika_core::target_grid::scroll::RegionInfo;
+mod hit;
+mod indicators;
+mod regions;
+mod replay;
+mod selection;
+mod wrapping;
 
 const MAX_DEPTH: u8 = 14;
 /// Elements visited in one window, listed or not.
@@ -55,24 +64,90 @@ type Reply<T> = mpsc::Sender<Result<T, String>>;
 
 enum Cmd {
     Tree(u64, Reply<Vec<UiNode>>),
+    Indicators(u64, Reply<Vec<Indicator>>),
+    Replay(
+        u64,
+        Box<crate::replay::Operation>,
+        Reply<crate::replay::Reply>,
+    ),
+    Wrap(u64, WrapOperation, Reply<WrapReading>),
+    Scroll(u64, u32, i32, Reply<bool>),
+    ScrollRegions(u64, Reply<Vec<RegionInfo>>),
+    MoveRegion(u64, RegionInfo, i8, Reply<()>),
     Rect(u64, u32, Reply<Rect>),
+    Hit(u64, crate::pointer::Hit, Reply<crate::pointer::Identity>),
     Invoke(u64, u32, Reply<Option<&'static str>>),
     SetText(u64, u32, String, Reply<bool>),
     Focus(u64, u32, Reply<()>),
     FocusedPassword(Reply<Option<bool>>),
+    Selection(u64, Option<u64>, Reply<(u64, String)>),
+    ConfirmPaste(u64, u64, String, Reply<bool>),
+    ListMetadata(u64, u32, Vec<u32>, Reply<crate::sys::ListMetadata>),
     /// The tabs and whether some were left out.
     Tabs(u64, Reply<(Vec<TabInfo>, bool)>),
     SelectTab(u64, usize, Reply<()>),
 }
 
+struct Pending {
+    cmd: Cmd,
+    guard: crate::desktop_route::QueuedAction,
+}
+
+impl Pending {
+    fn new(cmd: Cmd, timeout: Duration) -> Self {
+        let id = match &cmd {
+            Cmd::Indicators(id, _) => {
+                let guard = crate::desktop_route::QueuedAction::indicators(*id, timeout);
+                return Self { cmd, guard };
+            }
+            Cmd::Tree(id, _)
+            | Cmd::ScrollRegions(id, _)
+            | Cmd::MoveRegion(id, _, _, _)
+            | Cmd::Selection(id, _, _)
+            | Cmd::ConfirmPaste(id, _, _, _)
+            | Cmd::ListMetadata(id, _, _, _)
+            | Cmd::Replay(id, _, _)
+            | Cmd::Wrap(id, _, _)
+            | Cmd::Hit(id, _, _)
+            | Cmd::Rect(id, _, _)
+            | Cmd::Invoke(id, _, _)
+            | Cmd::Scroll(id, _, _, _)
+            | Cmd::SetText(id, _, _, _)
+            | Cmd::Focus(id, _, _)
+            | Cmd::Tabs(id, _)
+            | Cmd::SelectTab(id, _, _) => Some(*id),
+            Cmd::FocusedPassword(_) => None,
+        };
+        let guard = crate::desktop_route::QueuedAction::new(
+            id,
+            matches!(
+                cmd,
+                Cmd::Focus(..)
+                    | Cmd::Hit(..)
+                    | Cmd::Selection(_, Some(_), _)
+                    | Cmd::ConfirmPaste(..)
+                    | Cmd::Wrap(_, WrapOperation::Open, _)
+            ) || matches!(cmd, Cmd::Wrap(_, WrapOperation::Ensure(_), _))
+                && mika_core::work_order::current()
+                    .is_some_and(|ctx| ctx.orders.input_target(ctx.stamp).ok().flatten().is_some()),
+            timeout,
+        );
+        Self { cmd, guard }
+    }
+}
+
+fn verify(guard: &crate::desktop_route::QueuedAction) -> Result<(), String> {
+    guard.check(&super::wnd::WinWindows)
+}
+
 pub struct UiaUi {
     /// The window whose last list of tabs was cut short.
     tabs_cut: Mutex<Option<u64>>,
-    worker: Mutex<Option<mpsc::Sender<Cmd>>>,
+    worker: Mutex<Option<mpsc::Sender<Pending>>>,
     /// A worker of its own for the question about the password field: it is
     /// asked on the user's key press with a short wait, and must neither stand
     /// behind a long reading of a window nor throw that reading away.
-    probe: Mutex<Option<mpsc::Sender<Cmd>>>,
+    probe: Mutex<Option<mpsc::Sender<Pending>>>,
 }
 
 impl UiaUi {
@@ -84,12 +159,12 @@ impl UiaUi {
         }
     }
 
-    fn sender(&self) -> mpsc::Sender<Cmd> {
+    fn sender(&self) -> mpsc::Sender<Pending> {
         Self::sender_of(&self.worker, "ui-automation")
     }
 
     /// The worker behind `slot`, started when there is none.
-    fn sender_of(slot: &Mutex<Option<mpsc::Sender<Cmd>>>, name: &str) -> mpsc::Sender<Cmd> {
+    fn sender_of(slot: &Mutex<Option<mpsc::Sender<Pending>>>, name: &str) -> mpsc::Sender<Pending> {
         let mut slot = slot.lock();
         if let Some(tx) = slot.as_ref() {
             return tx.clone();
@@ -116,7 +191,7 @@ impl UiaUi {
         make: impl FnOnce(Reply<T>) -> Cmd,
     ) -> Option<Result<T, String>> {
         let (tx, rx) = mpsc::channel();
-        if self.sender().send(make(tx)).is_err() {
+        if self.sender().send(Pending::new(make(tx), wait)).is_err() {
             // The worker died; the next call starts a new one.
             *self.worker.lock() = None;
             return Some(Err("служба чтения окон остановилась, повтори".into()));
@@ -135,9 +210,41 @@ const NO_ANSWER: &str = "окно не ответило за 8 секунд";
 const TABS_NO_ANSWER: &str = "окно не ответило за 4 секунды";
 
 impl Ui for UiaUi {
+    fn replay(&self, op: crate::replay::Operation) -> Result<crate::replay::Reply, String> {
+        let writes = op.writes();
+        self.call(|reply| Cmd::Replay(op.window(), Box::new(op), reply))
+            .unwrap_or_else(|| {
+                if writes {
+                    Ok(crate::replay::Reply::Uncertain)
+                } else {
+                    Err(NO_ANSWER.into())
+                }
+            })
+    }
+    fn indicators(&self, window: u64) -> Result<Vec<Indicator>, String> {
+        self.call(|r| Cmd::Indicators(window, r))
+            .unwrap_or_else(|| Err(NO_ANSWER.into()))
+    }
+    fn notepad_wrap(&self, window: u64, intent: WrapOperation) -> Result<WrapReading, String> {
+        self.call(|reply| Cmd::Wrap(window, intent, reply))
+            .unwrap_or_else(|| {
+                Err("Блокнот не ответил вовремя. Проверь результат перед повтором.".into())
+            })
+    }
     fn tree(&self, window: u64) -> Result<Vec<UiNode>, String> {
         self.call(|r| Cmd::Tree(window, r))
             .unwrap_or_else(|| Err(NO_ANSWER.into()))
+    }
+
+    fn hit(
+        &self,
+        window: u64,
+        target: crate::pointer::Hit,
+    ) -> Result<crate::pointer::Identity, String> {
+        self.call_within(Duration::from_millis(450), |reply| {
+            Cmd::Hit(window, target, reply)
+        })
+        .unwrap_or_else(|| Err("Элемент под указателем вовремя не ответил. Ввод прерван.".into()))
     }
 
     fn rect(&self, window: u64, n: u32) -> Result<Rect, String> {
@@ -146,9 +253,26 @@ impl Ui for UiaUi {
     }
 
     fn invoke(&self, window: u64, n: u32) -> Result<Option<&'static str>, String> {
-        // No answer here usually means the press opened a modal dialog.
-        self.call(|r| Cmd::Invoke(window, n, r))
-            .unwrap_or(Ok(Some("Нажала, программа открыла окно и ждёт")))
+        // An unacknowledged press may already have had an effect. Never
+        // claim it succeeded or repeat it by clicking at the same coordinates.
+        self.call(|r| Cmd::Invoke(window, n, r)).unwrap_or_else(|| {
+            Err("Окно не подтвердило нажатие. Проверь результат перед повтором.".into())
+        })
+    }
+
+    fn scroll_regions(&self, window: u64) -> Result<Vec<RegionInfo>, String> {
+        self.call(|r| Cmd::ScrollRegions(window, r))
+            .unwrap_or_else(|| Err(NO_ANSWER.to_string()))
+    }
+
+    fn move_region(&self, window: u64, region: RegionInfo, lines: i8) -> Result<(), String> {
+        self.call(|r| Cmd::MoveRegion(window, region, lines, r))
+            .unwrap_or_else(|| Err(NO_ANSWER.to_string()))
+    }
+
+    fn scroll(&self, window: u64, n: u32, lines: i32) -> Result<bool, String> {
+        self.call(|r| Cmd::Scroll(window, n, lines, r))
+            .unwrap_or_else(|| Err(NO_ANSWER.into()))
     }
 
     fn set_text(&self, window: u64, n: u32, text: &str) -> Result<bool, String> {
@@ -185,10 +309,32 @@ impl Ui for UiaUi {
             .unwrap_or_else(|| Err(NO_ANSWER.into()))
     }
 
+    fn list_metadata(
+        &self,
+        window: u64,
+        list: u32,
+        rows: &[u32],
+    ) -> Result<crate::sys::ListMetadata, String> {
+        self.call(|r| Cmd::ListMetadata(window, list, rows.to_vec(), r))
+            .unwrap_or_else(|| Err(NO_ANSWER.into()))
+    }
+
+    fn selected_text(&self, window: u64, previous: Option<u64>) -> Result<(u64, String), String> {
+        self.call_within(TAB_TIMEOUT, |r| Cmd::Selection(window, previous, r))
+            .unwrap_or_else(|| Err("Не дождалась ответа о выделении.".into()))
+    }
+
+    fn confirms_paste(&self, window: u64, key: u64, expected: &str) -> bool {
+        self.call_within(TAB_TIMEOUT, |r| {
+            Cmd::ConfirmPaste(window, key, expected.to_owned(), r)
+        })
+        .is_some_and(|reply| matches!(reply, Ok(true)))
+    }
+
     fn focused_password(&self) -> Option<bool> {
         let (tx, rx) = mpsc::channel();
         let sent = Self::sender_of(&self.probe, "ui-automation-focus")
-            .send(Cmd::FocusedPassword(tx))
+            .send(Pending::new(Cmd::FocusedPassword(tx), FOCUS_TIMEOUT))
             .is_ok();
         // No answer in time, or no worker: nobody knows what the field is, and
         // the caller must not take that for "an ordinary field". A worker that
@@ -206,7 +352,9 @@ impl Ui for UiaUi {
 
 /// Elements of the last read window, by their numbers.
 struct Snapshot {
+    owner: Option<mika_core::work_order::Stamp>,
     window: u64,
+    names: Vec<String>,
     elements: Vec<IUIAutomationElement>,
 }
 
@@ -214,6 +362,7 @@ struct Snapshot {
 /// apart from `Snapshot`: listing tabs must not move the element numbers the
 /// model got from `ui_read`.
 struct TabSnapshot {
+    owner: Option<mika_core::work_order::Stamp>,
     window: u64,
     elements: Vec<IUIAutomationElement>,
     /// The program tells which tab is open (`open_tab_is_told`).
@@ -235,7 +384,7 @@ fn err(e: windows::core::Error) -> String {
     }
 }
 
-fn worker(rx: mpsc::Receiver<Cmd>) {
+fn worker(rx: mpsc::Receiver<Pending>) {
     // SAFETY: COM is initialised for this thread, which lives as long as the channel.
     let automation: Result<IUIAutomation, String> = unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -243,17 +392,33 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
     };
     let mut snapshot: Option<Snapshot> = None;
     let mut tab_snapshot: Option<TabSnapshot> = None;
-    while let Ok(cmd) = rx.recv() {
-        let uia = match &automation {
+    let mut replay = replay::Cache::default();
+    let mut selected = None;
+    while let Ok(Pending { cmd, guard }) = rx.recv() {
+        let ready = verify(&guard).and_then(|_| {
+            automation
+                .as_ref()
+                .map_err(|e| format!("UI Automation недоступна: {e}"))
+        });
+        let uia = match ready {
             Ok(a) => a,
-            Err(e) => {
-                let msg = format!("UI Automation недоступна: {e}");
+            Err(msg) => {
                 match cmd {
+                    Cmd::Indicators(_, r) => drop(r.send(Err(msg))),
                     Cmd::Tree(_, r) => drop(r.send(Err(msg))),
+                    Cmd::Replay(_, _, r) => drop(r.send(Err(msg))),
+                    Cmd::Wrap(_, _, r) => drop(r.send(Err(msg))),
+                    Cmd::Scroll(_, _, _, r) => drop(r.send(Err(msg))),
+                    Cmd::ScrollRegions(_, r) => drop(r.send(Err(msg))),
+                    Cmd::MoveRegion(_, _, _, r) => drop(r.send(Err(msg))),
+                    Cmd::Hit(_, _, r) => drop(r.send(Err(msg))),
                     Cmd::Rect(_, _, r) => drop(r.send(Err(msg))),
                     Cmd::Invoke(_, _, r) => drop(r.send(Err(msg))),
                     Cmd::SetText(_, _, _, r) => drop(r.send(Err(msg))),
                     Cmd::Focus(_, _, r) => drop(r.send(Err(msg))),
+                    Cmd::Selection(_, _, r) => drop(r.send(Err(msg))),
+                    Cmd::ConfirmPaste(_, _, _, r) => drop(r.send(Err(msg))),
+                    Cmd::ListMetadata(_, _, _, r) => drop(r.send(Err(msg))),
                     Cmd::FocusedPassword(r) => drop(r.send(Err(msg))),
                     Cmd::Tabs(_, r) => drop(r.send(Err(msg))),
                     Cmd::SelectTab(_, _, r) => drop(r.send(Err(msg))),
@@ -262,29 +427,131 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
             }
         };
         match cmd {
+            Cmd::Indicators(window, r) => {
+                let _ = r.send(indicators::read(uia, window, &guard));
+            }
+            Cmd::Replay(_, op, r) => {
+                let _ = r.send(replay::perform(uia, &guard, &mut replay, *op));
+            }
+            Cmd::Wrap(window, op, r) => {
+                let _ = r.send(wrapping::perform(uia, window, op, &guard));
+            }
             Cmd::Tree(window, r) => {
-                let out = read_tree(uia, window).map(|(nodes, elements)| {
-                    snapshot = Some(Snapshot { window, elements });
+                snapshot = None;
+                let out = read_tree(uia, window, &guard).map(|(nodes, elements)| {
+                    snapshot = Some(Snapshot {
+                        owner: guard.stamp(),
+                        window,
+                        names: nodes.iter().map(|n| n.name.clone()).collect(),
+                        elements,
+                    });
                     nodes
                 });
                 let _ = r.send(out);
             }
+            Cmd::Hit(window, target, r) => {
+                let _ = r.send(hit::read(uia, &snapshot, window, target, &guard));
+            }
             Cmd::Rect(window, n, r) => {
-                let _ = r.send(element(uia, &snapshot, window, n).and_then(|e| rect_of(&e)));
+                let _ =
+                    r.send(element(uia, &snapshot, window, n, &guard).and_then(|e| rect_of(&e)));
             }
             Cmd::Invoke(window, n, r) => {
-                let _ = r.send(element(uia, &snapshot, window, n).and_then(|e| invoke(&e)));
+                let _ = r.send(
+                    element(uia, &snapshot, window, n, &guard).and_then(|e| invoke(&e, &guard)),
+                );
+            }
+            Cmd::ScrollRegions(window, r) => {
+                let _ = r.send(regions::read(uia, window, &guard));
+            }
+            Cmd::MoveRegion(window, target, lines, r) => {
+                let _ = r.send(regions::shift(uia, window, &target, lines, &guard));
+            }
+            Cmd::Scroll(window, n, lines, r) => {
+                let _ = r.send(
+                    element(uia, &snapshot, window, n, &guard)
+                        .and_then(|e| scroll(&e, lines, &guard)),
+                );
             }
             Cmd::SetText(window, n, text, r) => {
-                let _ =
-                    r.send(element(uia, &snapshot, window, n).and_then(|e| set_text(&e, &text)));
+                let _ = r.send(
+                    element(uia, &snapshot, window, n, &guard)
+                        .and_then(|e| set_text(&e, &text, &guard)),
+                );
             }
             Cmd::Focus(window, n, r) => {
                 let _ = r.send(
-                    element(uia, &snapshot, window, n)
+                    element(uia, &snapshot, window, n, &guard)
                         // SAFETY: plain COM call on a live element.
-                        .and_then(|e| unsafe { e.SetFocus() }.map_err(err)),
+                        .and_then(|e| {
+                            verify(&guard)?;
+                            unsafe { e.SetFocus() }.map_err(err)
+                        }),
                 );
+            }
+            Cmd::ListMetadata(window, list, rows, r) => {
+                let read = || {
+                    use windows::core::Interface;
+                    let node = |n| element(uia, &snapshot, window, n, &guard);
+                    let owner = node(list)?;
+                    let mut types = Vec::new();
+                    let mut positions = Vec::new();
+                    // SAFETY: read-only COM calls on live elements from the
+                    // same guarded snapshot and apartment as the list.
+                    unsafe {
+                        for n in rows {
+                            verify(&guard)?;
+                            let row = node(n)?;
+                            types.push(
+                                row.CurrentItemType()
+                                    .map(|b| b.to_string())
+                                    .unwrap_or_default(),
+                            );
+                            let v4 = row.cast::<IUIAutomationElement4>().ok();
+                            positions.push(
+                                v4.and_then(|el| {
+                                    Some((
+                                        el.CurrentPositionInSet().ok()?,
+                                        el.CurrentSizeOfSet().ok()?,
+                                    ))
+                                })
+                                .unwrap_or_default(),
+                            );
+                        }
+                        let scroll = owner
+                            .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                            .ok()
+                            .and_then(|p| {
+                                Some((
+                                    p.CurrentVerticallyScrollable().ok()?.as_bool(),
+                                    p.CurrentVerticalScrollPercent().ok()?,
+                                    p.CurrentVerticalViewSize().ok()?,
+                                ))
+                            });
+                        verify(&guard)?;
+                        crate::sys::ListMetadata::from_uia(types, &positions, scroll)
+                    }
+                };
+                let _ = r.send(read());
+            }
+            Cmd::ConfirmPaste(window, key, expected, r) => {
+                let _ = r.send(selection::confirm(
+                    uia,
+                    window,
+                    key,
+                    &expected,
+                    &guard,
+                    &mut selected,
+                ));
+            }
+            Cmd::Selection(window, previous, r) => {
+                let _ = r.send(selection::read(
+                    uia,
+                    window,
+                    previous,
+                    &guard,
+                    &mut selected,
+                ));
             }
             Cmd::FocusedPassword(r) => {
                 let known = focused_password(uia).or_else(|| {
@@ -298,6 +565,7 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
                 tab_snapshot = None;
                 let out = read_tabs(uia, window).map(|read| {
                     tab_snapshot = Some(TabSnapshot {
+                        owner: guard.stamp(),
                         window,
                         elements: read.elements,
                         told: open_tab_is_told(&read.tabs),
@@ -309,10 +577,10 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
             Cmd::SelectTab(window, index, r) => {
                 let tab = tab_snapshot
                     .as_ref()
-                    .filter(|s| s.window == window)
+                    .filter(|s| s.window == window && s.owner == guard.stamp())
                     .and_then(|s| s.elements.get(index).map(|e| (e.clone(), s.told)))
                     .ok_or_else(|| STALE_TABS.to_string());
-                let _ = r.send(tab.and_then(|(e, told)| select_tab(&e, told)));
+                let _ = r.send(tab.and_then(|(e, told)| select_tab(&e, told, &guard)));
             }
         }
     }
@@ -335,22 +603,38 @@ fn element(
     snapshot: &Option<Snapshot>,
     window: u64,
     n: u32,
+    guard: &crate::desktop_route::QueuedAction,
 ) -> Result<IUIAutomationElement, String> {
     if n == 0 {
         // SAFETY: a stale handle makes the call fail, nothing more.
         return unsafe { uia.ElementFromHandle(hwnd(window)) }
             .map_err(|_| "окно закрыто или недоступно".to_string());
     }
-    snapshot
+    let (el, name) = snapshot
         .as_ref()
-        .filter(|s| s.window == window)
-        .and_then(|s| s.elements.get(n as usize))
-        .cloned()
+        .filter(|s| s.window == window && s.owner == guard.stamp())
+        .and_then(|s| s.elements.get(n as usize).zip(s.names.get(n as usize)))
         .ok_or_else(|| {
             format!(
                 "нет элемента №{n}: сначала прочитай это окно через ui_read и возьми номер оттуда"
             )
-        })
+        })?;
+    if guard.stamp().is_some() {
+        use crate::sys::Windows;
+        let bounds = super::wnd::WinWindows
+            .bounds(window)
+            .ok_or_else(|| "окно недоступно".to_owned())?;
+        if !visible_control(el, bounds) {
+            return Err("элемент больше не виден".into());
+        }
+        // SAFETY: read-only COM access on this worker.
+        let fresh = unsafe { el.CurrentName() }.map_err(err)?.to_string();
+        if fresh.trim().replace(['\r', '\n'], " ") != *name {
+            return Err("элемент изменился, перечитай окно".into());
+        }
+    }
+    verify(guard)?;
+    Ok(el.clone())
 }
 
 fn rect_of(e: &IUIAutomationElement) -> Result<Rect, String> {
@@ -427,7 +711,7 @@ fn is_filler(id: UIA_CONTROLTYPE_ID) -> bool {
 }
 
 /// Text of an edit field or the state of a switch. Password fields give nothing.
-fn value_of(e: &IUIAutomationElement) -> String {
+fn value_of(e: &IUIAutomationElement, bounds: Rect) -> String {
     // SAFETY: plain COM property reads; a missing pattern is an error we ignore.
     unsafe {
         if e.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
@@ -448,6 +732,7 @@ fn value_of(e: &IUIAutomationElement) -> String {
             if let Ok(chosen) = s.GetCurrentSelection() {
                 let names: Vec<String> = (0..chosen.Length().unwrap_or(0))
                     .filter_map(|i| chosen.GetElement(i).ok())
+                    .filter(|el| visible_control(el, bounds))
                     .filter_map(|el| el.CurrentName().ok())
                     .map(|n| n.to_string())
                     .filter(|n| !n.is_empty())
@@ -477,9 +762,21 @@ fn value_of(e: &IUIAutomationElement) -> String {
     String::new()
 }
 
+/// Query protections and geometry before even the name. Password fields
+/// can expose their content in accessible names as well as values.
+fn visible_control(el: &IUIAutomationElement, bounds: Rect) -> bool {
+    // SAFETY: read-only COM queries on the thread that owns the element.
+    unsafe {
+        el.CurrentIsOffscreen().is_ok_and(|p| !p.as_bool())
+            && el.CurrentIsPassword().is_ok_and(|p| !p.as_bool())
+            && rect_of(el).is_ok_and(|r| crate::observation::overlap(r, bounds) > 0)
+    }
+}
+
 fn read_tree(
     uia: &IUIAutomation,
     window: u64,
+    guard: &crate::desktop_route::QueuedAction,
 ) -> Result<(Vec<UiNode>, Vec<IUIAutomationElement>), String> {
     // SAFETY: plain COM calls; every element is owned by this thread.
     unsafe {
@@ -487,6 +784,7 @@ fn read_tree(
             .ElementFromHandle(hwnd(window))
             .map_err(|_| "окно закрыто или недоступно".to_string())?;
         let walker = uia.ControlViewWalker().map_err(err)?;
+        let bounds = rect_of(&root)?;
         let mut nodes = Vec::new();
         let mut elements = Vec::new();
         let mut visited = 0usize;
@@ -494,8 +792,14 @@ fn read_tree(
         let mut stack: Vec<(IUIAutomationElement, u8)> = vec![(root, 0)];
         while let Some((el, depth)) = stack.pop() {
             visited += 1;
+            if visited % 16 == 1 {
+                verify(guard)?;
+            }
             if nodes.len() >= MAX_NODES || visited > MAX_VISITED {
                 break;
+            }
+            if !visible_control(&el, bounds) {
+                continue;
             }
             let kind = el.CurrentControlType().unwrap_or(UIA_CustomControlTypeId);
             let name = el
@@ -509,7 +813,7 @@ fn read_tree(
                     depth,
                     role: role(kind).into(),
                     name: name.trim().replace(['\r', '\n'], " "),
-                    value: value_of(&el).trim().replace(['\r', '\n'], " "),
+                    value: value_of(&el, bounds).trim().replace(['\r', '\n'], " "),
                     enabled: el.CurrentIsEnabled().is_ok_and(|b| b.as_bool()),
                 });
                 elements.push(el.clone());
@@ -614,6 +918,7 @@ fn read_tabs(uia: &IUIAutomation, window: u64) -> Result<TabsRead, String> {
             .ElementFromHandle(hwnd(window))
             .map_err(|_| "окно закрыто или недоступно".to_string())?;
         let walker = uia.ControlViewWalker().map_err(err)?;
+        let bounds = rect_of(&root)?;
         let mut read = TabsRead {
             tabs: Vec::new(),
             elements: Vec::new(),
@@ -633,6 +938,10 @@ fn read_tabs(uia: &IUIAutomation, window: u64) -> Result<TabsRead, String> {
                 continue;
             }
             if kind == UIA_TabItemControlTypeId {
+                if !visible_control(&el, bounds) {
+                    read.cut = true;
+                    continue;
+                }
                 let name = el
                     .CurrentName()
                     .map(|b: BSTR| b.to_string())
@@ -718,9 +1027,16 @@ fn tab_ways(marked_selected: bool) -> [TabWay; 3] {
 /// tab closed does not count: the next one is tried. `told`: the program
 /// tells which tab is open; when it does not, the first accepted way is
 /// taken at its word.
-fn select_tab(e: &IUIAutomationElement, told: bool) -> Result<(), String> {
+fn select_tab(
+    e: &IUIAutomationElement,
+    told: bool,
+    guard: &crate::desktop_route::QueuedAction,
+) -> Result<(), String> {
     let ways = tab_ways(tab_selected(e) == Some(true));
     let mut accepted = |way: usize| {
+        if verify(guard).is_err() {
+            return false;
+        }
         // SAFETY: plain COM calls on a live element; a missing pattern is an error.
         unsafe {
             match ways[way] {
@@ -760,64 +1076,97 @@ fn select_tab(e: &IUIAutomationElement, told: bool) -> Result<(), String> {
     open_by(ways.len(), &mut accepted, &mut opened)
 }
 
-/// Presses the element through its pattern. A pattern that refuses (a menu
-/// that closed under it: «An event was unable to invoke any of the
-/// subscribers») gives `None`, and the caller clicks with the mouse instead.
-fn invoke(e: &IUIAutomationElement) -> Result<Option<&'static str>, String> {
+/// False means there was no suitable pattern and nothing happened. A
+/// partially executed scroll must never be repeated via the physical wheel.
+fn scroll(
+    e: &IUIAutomationElement,
+    lines: i32,
+    guard: &crate::desktop_route::QueuedAction,
+) -> Result<bool, String> {
+    // SAFETY: all pattern calls run on this COM object's owning worker.
+    unsafe {
+        let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) else {
+            return Ok(false);
+        };
+        if !p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()) {
+            return Ok(false);
+        }
+        let amount = if lines < 0 {
+            ScrollAmount_SmallDecrement
+        } else {
+            ScrollAmount_SmallIncrement
+        };
+        for _ in 0..lines.unsigned_abs().min(30) {
+            verify(guard)?;
+            p.Scroll(ScrollAmount_NoAmount, amount).map_err(err)?;
+        }
+        Ok(true)
+    }
+}
+
+/// None exclusively means no supported pattern. An attempted operation can
+/// have taken effect even when COM returns an error, so never click again.
+fn invoke(
+    e: &IUIAutomationElement,
+    guard: &crate::desktop_route::QueuedAction,
+) -> Result<Option<&'static str>, String> {
     // SAFETY: plain COM calls on a live element.
     unsafe {
         if !e.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) {
             return Err("элемент недоступен: программа его отключила".into());
         }
         if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-            if p.Invoke().is_ok() {
-                return Ok(Some("Нажала"));
-            }
-            return Ok(None);
+            verify(guard)?;
+            p.Invoke().map_err(err)?;
+            return Ok(Some("Нажала"));
         }
         if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
-            if p.Toggle().is_ok() {
-                return Ok(Some("Переключила"));
-            }
-            return Ok(None);
+            verify(guard)?;
+            p.Toggle().map_err(err)?;
+            return Ok(Some("Переключила"));
         }
         if let Ok(p) =
             e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
-            if p.Select().is_ok() {
-                return Ok(Some("Выбрала"));
-            }
-            return Ok(None);
+            verify(guard)?;
+            p.Select().map_err(err)?;
+            return Ok(Some("Выбрала"));
         }
         if let Ok(p) =
             e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
         {
-            let open = p
-                .CurrentExpandCollapseState()
-                .is_ok_and(|s| s == ExpandCollapseState_Expanded);
+            let open = p.CurrentExpandCollapseState().map_err(err)? == ExpandCollapseState_Expanded;
+            verify(guard)?;
             if open {
-                return Ok(p.Collapse().is_ok().then_some("Свернула"));
+                p.Collapse().map_err(err)?;
+                return Ok(Some("Свернула"));
             }
-            return Ok(p.Expand().is_ok().then_some("Раскрыла"));
+            p.Expand().map_err(err)?;
+            return Ok(Some("Раскрыла"));
         }
     }
     Ok(None)
 }
 
-fn set_text(e: &IUIAutomationElement, text: &str) -> Result<bool, String> {
+fn set_text(
+    e: &IUIAutomationElement,
+    text: &str,
+    guard: &crate::desktop_route::QueuedAction,
+) -> Result<bool, String> {
     // SAFETY: plain COM calls on a live element.
     unsafe {
-        if e.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
-            return Err("это поле пароля, я в такие не печатаю".into());
+        if !e.CurrentIsPassword().is_ok_and(|p| !p.as_bool()) {
+            return Err("не удалось исключить поле пароля".into());
         }
         let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) else {
             return Ok(false);
         };
-        if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
-            return Ok(false);
+        if p.CurrentIsReadOnly().map_err(err)?.as_bool() {
+            return Err("поле предназначено только для чтения".into());
         }
-        // Some editors expose the pattern and still refuse the value: type instead.
-        Ok(p.SetValue(&BSTR::from(text)).is_ok())
+        verify(guard)?;
+        p.SetValue(&BSTR::from(text)).map_err(err)?;
+        Ok(true)
     }
 }
 

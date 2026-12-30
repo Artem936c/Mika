@@ -1,24 +1,30 @@
-//! Text selected in another program: copy it on a shortcut, act on it, paste
-//! the answer back. The user starts every step with a key or a button.
-
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use mika_core::policy::blind::is_blind_title;
-use mika_tools::cliphist::ClipLoan;
-use mika_tools::sys::WindowInfo;
-use tauri::{AppHandle, Emitter};
-
+//! The local user selects a range. A tool-free rewrite is tied to that range
+//! and this card; another assistant message can never become the paste value.
 use crate::app::Ctx;
+use crate::strings::tr;
+use mika_core::disclosure::{with_sources, Source};
+use mika_core::skills::{Skill, SkillStore};
+use mika_tools::{direct::SelectedText, selection_ref};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter};
+use tokio_util::sync::CancellationToken;
 
-/// Longest selection taken, in characters.
-const MAX_CHARS: usize = 8000;
+use mika_core::flow::{Library, SelectionPath, Version};
 
-/// Text copied from a window, and that window for pasting the answer back.
-#[derive(Debug, Clone)]
+mod review;
+mod slot;
+pub(crate) type SelectionSlot = slot::Slot<Selection>;
+
 pub struct Selection {
-    pub window: WindowInfo,
-    pub text: String,
+    range: SelectedText,
+    pending: CancellationToken,
+    review: review::Review,
+    version: Option<Version>,
+}
+impl Drop for Selection {
+    fn drop(&mut self) {
+        self.pending.cancel();
+    }
 }
 
 /// What to do with the selected text. Returns the request and whether the
@@ -41,7 +47,7 @@ pub fn instruction(action: &str) -> Option<(&'static str, bool)> {
             true,
         ),
         "shorter" => (
-            "Сократи текст ниже вдвое, сохрани главное. Ответь только новым текстом, без пояснений и кавычек.",
+            "Сократи текст ниже вдвое. Обязательно сохрани главное, все числа, суммы, единицы и ссылки в исходном виде и порядке. Ответь только новым текстом, без пояснений и кавычек.",
             true,
         ),
         "explain" => ("Объясни простыми словами, что значит текст ниже.", false),
@@ -49,122 +55,97 @@ pub fn instruction(action: &str) -> Option<(&'static str, bool)> {
     })
 }
 
-/// The message sent to the assistant for `action`.
-pub fn request(action: &str, text: &str) -> Option<String> {
-    let (what, _) = instruction(action)?;
-    Some(format!("{what}\n\n{text}"))
+fn retire(ctx: &Ctx, previous: Option<Selection>) {
+    if let Some(old) = previous {
+        let id = old.range.key.to_string();
+        drop(old);
+        if let Some(app) = ctx.app.get() {
+            let _ = app.emit_to(
+                "island",
+                crate::tray::UI_CHANNEL,
+                serde_json::json!({
+                    "action":"selection_revoked", "id":id
+                }),
+            );
+        }
+    }
 }
 
-/// Waits until Ctrl, Alt, Shift and Win are up: a copy sent while the user
-/// still holds Alt of the shortcut would become Ctrl+Alt+C.
-fn wait_keys_up(limit: Duration) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-    };
-    let started = Instant::now();
-    while started.elapsed() < limit {
-        // SAFETY: reads the key state; no pointers involved.
-        let down = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-            .iter()
-            .any(|k| unsafe { GetAsyncKeyState(*k as i32) } as u16 & 0x8000 != 0);
-        if !down {
+pub(crate) fn revoke(ctx: &Ctx) {
+    let previous = ctx.selection.lock().clear();
+    retire(ctx, previous);
+}
+
+/// Only the matching visual command loses its range. A read or a different
+/// command must not be stopped by an unrelated library edit.
+pub(crate) fn changed(ctx: &Ctx, id: u64) {
+    let previous = {
+        let mut slot = ctx.selection.lock();
+        if !slot
+            .current
+            .as_ref()
+            .is_some_and(|s| s.version.is_some_and(|v| v.id == id))
+        {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        slot.clear()
+    };
+    retire(ctx, previous);
 }
 
-const VK_C: u16 = 0x43;
-const VK_V: u16 = 0x56;
-const VK_CONTROL: u16 = 0x11;
-
-/// Copies the selection of the window in front and gives the clipboard back
-/// what it held. Blocking.
-pub fn grab(ctx: &Ctx) -> Result<Selection, String> {
-    let env = ctx.tool_env();
-    let own = mika_tools::own_process();
-    let window = env
-        .windows
-        .foreground()
-        .filter(|w| w.process != own)
-        .ok_or_else(|| crate::strings::tr("selection.no_window"))?;
-    if is_blind_title(&window.title) {
-        return Err(crate::strings::tr("selection.blind"));
-    }
-    wait_keys_up(Duration::from_millis(1500));
-    // Her mark and what she puts back are not the user's copies.
-    let loan = ClipLoan::start(env.clipboard.clone(), &env.shared.clips);
-    // A mark tells a real copy from an empty selection.
-    let mark = format!("\u{2063}mika-{}", std::process::id());
-    env.clipboard.set(&mark)?;
-    env.input.chord(&[VK_CONTROL, VK_C])?;
-    let started = Instant::now();
-    let mut text = String::new();
-    while started.elapsed() < Duration::from_millis(800) {
-        std::thread::sleep(Duration::from_millis(40));
-        match env.clipboard.get() {
-            Ok(t) if t != mark => {
-                text = t;
-                break;
-            }
-            _ => {}
-        }
-    }
-    if !loan.saved() {
-        // Nothing to put back: at least her mark does not stay.
-        let _ = env.clipboard.set("");
-    }
-    drop(loan);
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err(crate::strings::tr("selection.empty"));
-    }
-    let text: String = text.chars().take(MAX_CHARS).collect();
-    Ok(Selection { window, text })
-}
-
-/// Puts `text` in place of the selection: back to the window, paste, and the
-/// clipboard gets back what it held, after an error too. Blocking.
-pub fn paste(ctx: &Ctx, sel: &Selection, text: &str) -> Result<(), String> {
-    let env = ctx.tool_env();
-    let alive = env
-        .windows
-        .list()
-        .into_iter()
-        .find(|w| w.id == sel.window.id)
-        .ok_or_else(|| crate::strings::tr("selection.window_gone"))?;
-    if is_blind_title(&alive.title) {
-        return Err(crate::strings::tr("selection.blind"));
-    }
-    env.windows.focus(alive.id)?;
-    std::thread::sleep(Duration::from_millis(250));
-    let _loan = ClipLoan::start(env.clipboard.clone(), &env.shared.clips);
-    env.clipboard.set(text)?;
-    env.input.chord(&[VK_CONTROL, VK_V])?;
-    // The program reads the clipboard after the key: give it time.
-    std::thread::sleep(Duration::from_millis(400));
-    Ok(())
-}
-
-/// The shortcut: take the selection and show it in the chat.
+/// Pin the source metadata and the stop generation on the calling thread.
 pub fn on_shortcut(app: &AppHandle, ctx: Arc<Ctx>) {
+    let request = ctx.session.orders.queue_local();
+    let (ticket, previous) = {
+        let configuration = ctx.config.lock();
+        if configuration.voice.on_call {
+            return;
+        }
+        ctx.selection.lock().begin()
+    };
+    retire(&ctx, previous);
+    let source = ctx.direct().selection_target();
     let app = app.clone();
+    let conversation = ctx.session.agent.conversation();
     tauri::async_runtime::spawn(async move {
-        let worker = ctx.clone();
-        let taken = tauri::async_runtime::spawn_blocking(move || grab(&worker))
+        let Some(result) = request
+            .run(&tr("selection.read"), async {
+                ctx.direct().read_selection(source?).await
+            })
             .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
-        crate::tray::open_chat(&app);
-        match taken {
-            Ok(sel) => {
+        else {
+            return;
+        };
+        if ctx.session.agent.conversation() != conversation {
+            return;
+        }
+        match result {
+            Ok(range) => {
                 let payload = serde_json::json!({
-                    "action": "selection",
-                    "text": sel.text,
-                    "app": sel.window.process,
+                    "action":"selection", "id":range.key.to_string(),
+                    "text":range.text, "app":range.source.process,
                 });
-                *ctx.selection.lock() = Some(sel);
-                let _ = app.emit(crate::tray::UI_CHANNEL, payload);
+                {
+                    let configuration = ctx.config.lock();
+                    if configuration.voice.on_call {
+                        return;
+                    }
+                    let mut slot = ctx.selection.lock();
+                    if !slot.finish(
+                        &ticket,
+                        Selection {
+                            range,
+                            pending: CancellationToken::new(),
+                            review: review::Review::default(),
+                            version: None,
+                        },
+                    ) {
+                        return;
+                    }
+                    // Queue the card before a following revocation can reach the window.
+                    let _ = app.emit_to("island", crate::tray::UI_CHANNEL, payload);
+                }
+                crate::tray::show_window(&app);
             }
             Err(message) => {
                 ctx.bus.publish(mika_core::Event::Error { message });
@@ -172,101 +153,308 @@ pub fn on_shortcut(app: &AppHandle, ctx: Arc<Ctx>) {
         }
     });
 }
-
-/// Last reply of the assistant without emotion tags: what is pasted.
-pub fn last_reply(ctx: &Ctx) -> Option<String> {
-    let reply = ctx
-        .session
-        .agent
-        .history()
-        .into_iter()
-        .rev()
-        .find(|m| {
-            m.role == mika_core::llm::Role::Assistant
-                && m.tool_calls.is_empty()
-                && !m.content.trim().is_empty()
-        })?
-        .content;
-    let clean = without_tags(&reply);
-    (!clean.is_empty()).then_some(clean)
-}
-
-/// Drops emotion tags such as `[joy]` and the quotes around the whole answer.
-fn without_tags(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let Some(len) = rest[open..].find(']') else {
-            break;
-        };
-        let inner = &rest[open + 1..open + len];
-        out.push_str(&rest[..open]);
-        // A tag is one short word; anything else stays.
-        if inner.is_empty() || inner.len() > 20 || !inner.chars().all(char::is_alphabetic) {
-            out.push_str(&rest[open..=open + len]);
-        }
-        rest = &rest[open + len + 1..];
-    }
-    out.push_str(rest);
-    out.trim().trim_matches(['«', '»', '"']).trim().to_string()
-}
-
 type CtxState<'a> = tauri::State<'a, Arc<Ctx>>;
+fn matching<'a>(slot: &'a mut SelectionSlot, id: &str) -> Result<&'a mut Selection, String> {
+    slot.current
+        .as_mut()
+        .filter(|s| s.range.key.to_string() == id)
+        .ok_or_else(|| tr("selection.none"))
+}
 
-/// A button on the selection card: send the selected text with the request.
-#[tauri::command]
-pub fn selection_action(ctx: CtxState<'_>, action: String) -> Result<(), String> {
-    let text = ctx
-        .selection
+fn island(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == "island" {
+        Ok(())
+    } else {
+        Err(tr("selection.none"))
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct Recipe {
+    id: i64,
+    name: String,
+    operation: String,
+}
+fn store(ctx: &Ctx) -> Result<SkillStore, String> {
+    if ctx
+        .config
         .lock()
-        .as_ref()
-        .map(|s| s.text.clone())
-        .ok_or_else(|| crate::strings::tr("selection.none"))?;
-    let message = request(&action, &text).ok_or("unknown action")?;
+        .tools
+        .disabled_groups
+        .iter()
+        .any(|g| g == "commands")
+    {
+        return Err(tr("selection.off"));
+    }
+    Ok(SkillStore::new(ctx.db.clone()))
+}
+
+#[tauri::command]
+pub fn selection_recipes(
+    window: tauri::WebviewWindow,
+    ctx: CtxState<'_>,
+    id: String,
+    name: Option<String>,
+    operation: Option<String>,
+) -> Result<Vec<Recipe>, String> {
+    island(&window)?;
+    let store = store(&ctx)?;
+    let mut slot = ctx.selection.lock();
+    matching(&mut slot, &id)?;
+    match (name, operation) {
+        (Some(name), Some(op)) => {
+            let skill =
+                selection_ref::recipe(name.trim(), &op).ok_or_else(|| tr("selection.off"))?;
+            store.create(skill).map_err(|_| tr("selection.off"))?;
+        }
+        (None, None) => {}
+        _ => return Err(tr("selection.off")),
+    }
+    drop(slot);
+    Ok(store
+        .list()
+        .map_err(|_| tr("selection.off"))?
+        .into_iter()
+        .filter_map(|r| {
+            let operation = selection_ref::operation(&r)?.to_owned();
+            Some(Recipe {
+                id: r.id,
+                name: r.name,
+                operation,
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Rewrite {
+    text: String,
+    can_replace: bool,
+    local: bool,
+    facts_changed: bool,
+    preview_id: Option<String>,
+}
+
+fn check_command(ctx: &Ctx, version: Option<Version>) -> Result<bool, String> {
+    let Some(v) = version else { return Ok(true) };
+    let config = ctx.config.lock();
+    if config.voice.on_call || config.tools.disabled_groups.iter().any(|g| g == "commands") {
+        return Err(tr("selection.off"));
+    }
+    drop(config);
+    SelectionPath::current(&Library::new(&ctx.db), v)
+        .map(|path| path.apply.is_some())
+        .ok_or_else(|| tr("selectionFlow.changed"))
+}
+
+fn preview(
+    sel: &mut Selection,
+    action: &str,
+    text: String,
+    local: bool,
+    may_apply: bool,
+) -> Rewrite {
+    let range = &sel.range;
+    let shortening = matches!(action, "shorter" | "compact_local");
+    let facts_changed = shortening && !selection_ref::keeps_facts(&range.text, &text);
+    let can_replace = may_apply
+        && !facts_changed
+        && text != range.text
+        && (!shortening || text.chars().count() < range.text.chars().count())
+        && !text.trim().is_empty()
+        && !text.contains('\0')
+        && text.chars().count() <= 24000
+        && range.clipboard_revision.is_some();
+    Rewrite {
+        preview_id: can_replace.then(|| sel.review.prepare(&text, sel.version)),
+        text,
+        can_replace,
+        local,
+        facts_changed,
+    }
+}
+
+fn selected_skill(ctx: &Ctx, suffix: &str) -> Result<Skill, String> {
+    let Some((id, op)) = suffix.split_once('/') else {
+        return Err(tr("selection.off"));
+    };
+    let skill_list = store(ctx)?.list().map_err(|_| tr("selection.off"))?;
+    skill_list
+        .into_iter()
+        .find(|s| s.id.to_string() == id && selection_ref::operation(s) == Some(op))
+        .ok_or_else(|| tr("selection.off"))
+}
+
+/// Neither the selected text nor the result to paste is accepted from JS.
+/// Pure saved operations never instantiate a provider or run other tools.
+#[tauri::command]
+pub async fn selection_action(
+    window: tauri::WebviewWindow,
+    ctx: CtxState<'_>,
+    id: String,
+    action: String,
+    version: Option<Version>,
+) -> Result<Option<Rewrite>, String> {
+    island(&window)?;
+    if version.is_some() && !matches!(action.as_str(), "shorter" | "compact_local") {
+        return Err(tr("selection.off"));
+    }
+    check_command(&ctx, version)?;
+    let compact = action == "compact_local";
+    let local = action
+        .strip_prefix("skill/")
+        .map(|suffix| selected_skill(&ctx, suffix))
+        .transpose()?;
+    let (task, replace) = if compact || local.is_some() {
+        ("", true)
+    } else {
+        instruction(&action).ok_or("unknown action")?
+    };
+    let (range, pending) = {
+        let mut slot = ctx.selection.lock();
+        let sel = matching(&mut slot, &id)?;
+        sel.pending.cancel();
+        sel.pending = CancellationToken::new();
+        sel.review.clear();
+        sel.version = version;
+        (sel.range.clone(), sel.pending.clone())
+    };
     ctx.end_voice_dialog();
-    let session = ctx.session.clone();
-    tauri::async_runtime::spawn(async move { session.submit(&message) });
-    Ok(())
+    if compact || local.is_some() {
+        let request = ctx.session.orders.queue_local();
+        return request
+            .run(&tr("selection.read"), async {
+                let text = if let Some(skill) = local {
+                    selection_ref::run_recipe(&skill, &range.text)
+                        .ok_or_else(|| tr("selection.off"))?
+                } else {
+                    selection_ref::condense(&range.text).unwrap_or_else(|| range.text.clone())
+                };
+                let may_apply = check_command(&ctx, version)?;
+                let mut slot = ctx.selection.lock();
+                let sel = matching(&mut slot, &id)?;
+                if pending.is_cancelled() {
+                    return Err(tr("selection.none"));
+                }
+                Ok(Some(preview(sel, &action, text, true, may_apply)))
+            })
+            .await
+            .unwrap_or_else(|| Err(tr("selection.stopped")));
+    }
+    let source = Source::Selection {
+        id: range.key,
+        process: range.source.process.clone(),
+    };
+    let shown = format!(
+        "{} · {}",
+        tr("selection.read"),
+        tr(&format!("selection.{action}"))
+    );
+    let owner = ctx.inner().clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let submitted=ctx.session.submit_direct(&shown,async move {
+        check_command(&owner,version)?;
+        let model=&owner.tool_env().shared.text_model;
+        let output=tokio::select!{
+            biased;
+            _=pending.cancelled()=>return Err(tr("selection.none")),
+            answer=with_sources(vec![source],model.complete("",task,&range.text,8000))=>answer.map_err(|e|e.reason)?,
+        };
+        let answer=output.text.trim().to_owned();
+        if answer.is_empty(){return Err(tr("selection.no_answer"));}
+        let may_apply=check_command(&owner,version)?;
+        let mut slot=owner.selection.lock();
+        let sel=matching(&mut slot,&id)?;
+        if pending.is_cancelled(){return Err(tr("selection.none"));}
+        if !replace{
+            let _=send.send(None);
+            return Ok(answer);
+        }
+        let result=preview(sel,&action,answer,false,may_apply);
+        let _=send.send(Some(result));
+        Ok(tr("selection.review"))
+    });
+    if !matches!(submitted, mika_core::session::Submitted::Started) {
+        return Err(tr("selection.no_answer"));
+    }
+    receive.await.map_err(|_| tr("selection.no_answer"))
 }
 
-/// «Вставить»: the last answer replaces the selection in its window.
 #[tauri::command]
-pub async fn selection_paste(ctx: CtxState<'_>) -> Result<(), String> {
-    let ctx = ctx.inner().clone();
-    let sel = ctx
-        .selection
-        .lock()
-        .clone()
-        .ok_or_else(|| crate::strings::tr("selection.none"))?;
-    let text = last_reply(&ctx).ok_or_else(|| crate::strings::tr("selection.no_answer"))?;
-    tauri::async_runtime::spawn_blocking(move || paste(&ctx, &sel, &text))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn selection_paste(
+    window: tauri::WebviewWindow,
+    ctx: CtxState<'_>,
+    id: String,
+    preview: String,
+) -> Result<(), String> {
+    island(&window)?;
+    let request = ctx.session.orders.queue_local();
+    let (original, answer, pending) = {
+        let mut slot = ctx.selection.lock();
+        let sel = matching(&mut slot, &id)?;
+        let answer = sel
+            .review
+            .take(&preview)
+            .ok_or_else(|| tr("selectionFlow.expired"))?;
+        (sel.range.clone(), answer, sel.pending.clone())
+    };
+    let shown = tr("selection.paste");
+    let owner = ctx.inner().clone();
+    let active = pending.clone();
+    let version = answer.version;
+    let permit = move || !active.is_cancelled() && check_command(&owner, version).unwrap_or(false);
+    if !permit() {
+        return Err(tr("selectionFlow.expired"));
+    }
+    tokio::select! {
+        biased;
+        _=pending.cancelled()=>Err(tr("selection.none")),
+        result=request.run(&shown,ctx.direct().paste_selection_if(&original,&answer.text,permit))=>result.unwrap_or_else(||Err(tr("selection.stopped"))),
+    }
 }
 
 #[tauri::command]
-pub fn selection_clear(ctx: CtxState<'_>) {
-    *ctx.selection.lock() = None;
+pub fn selection_clear(window: tauri::WebviewWindow, ctx: CtxState<'_>, id: String) {
+    if island(&window).is_err() {
+        return;
+    }
+    let mut slot = ctx.selection.lock();
+    if matching(&mut slot, &id).is_ok() {
+        drop(slot.clear());
+    }
+}
+
+/// Persist a quote only from the current shortcut's native range. A document
+/// title is a hint for manual comparison, never permission to reopen a file.
+pub fn excerpt(
+    ctx: &Ctx,
+    id: &str,
+) -> Result<mika_tools::day_widgets::Excerpt, mika_tools::day_widgets::DayError> {
+    use mika_tools::day_widgets::{DayError, Excerpt};
+    let mut slot = ctx.selection.lock();
+    let range = &matching(&mut slot, id)
+        .map_err(|_| DayError::Changed)?
+        .range;
+    let source = &range.source;
+    let title = source.title.trim().trim_matches('*').trim();
+    let id = format!(
+        "{}|{}|{}|{}|{}",
+        source.id.handle, source.id.started, source.id.pid, source.process, title
+    );
+    let shown = format!("{} · {}", source.process, title);
+    Excerpt::new(&shown, &range.text, &id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn every_action_has_a_request_and_only_transforms_paste() {
+    fn only_transforms_can_replace_the_original() {
         for a in ["translate", "fix", "rephrase", "shorter"] {
-            assert!(instruction(a).unwrap().1, "{a}");
+            assert!(instruction(a).unwrap().1);
         }
         assert!(!instruction("explain").unwrap().1);
         assert!(instruction("delete").is_none());
-        let r = request("fix", "превет").unwrap();
-        assert!(r.ends_with("\n\nпревет") && r.starts_with("Исправь"));
-    }
-
-    #[test]
-    fn tags_and_outer_quotes_are_not_pasted() {
-        assert_eq!(without_tags("[joy] «Hello, world»"), "Hello, world");
-        assert_eq!(without_tags("a[1] b [x y]"), "a[1] b [x y]");
+        assert!(instruction("fix").unwrap().0.starts_with("Исправь"));
     }
 }

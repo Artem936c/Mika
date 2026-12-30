@@ -16,7 +16,7 @@ use crate::storage::{now, Db, DbError};
 pub enum ReminderKind {
     /// Show the text to the user.
     Remind,
-    /// Hand the text to the assistant as a message.
+    /// Offer this text for explicit review, with no permission to run.
     Task,
 }
 
@@ -70,15 +70,6 @@ impl Repeat {
         }
     }
 
-    fn step_s(self) -> Option<i64> {
-        match self {
-            Repeat::None => None,
-            Repeat::Daily => Some(86_400),
-            Repeat::Weekly => Some(7 * 86_400),
-            Repeat::Every(m) => Some(m as i64 * 60),
-        }
-    }
-
     /// «каждый день», «каждые 30 мин».
     pub fn describe(self) -> String {
         match self {
@@ -92,9 +83,77 @@ impl Repeat {
 
 /// First time after `now` that a repeating reminder is due again. Unix seconds.
 pub fn next_due(due: i64, repeat: Repeat, now: i64) -> Option<i64> {
-    let step = repeat.step_s()?;
-    let missed = ((now - due).max(0) / step) + 1;
-    Some(due + missed * step)
+    let days = match repeat {
+        Repeat::None | Repeat::Every(0) => return None,
+        Repeat::Every(m) => {
+            let step = i64::from(m) * 60;
+            let missed = now.checked_sub(due)?.max(0) / step + 1;
+            return due.checked_add(missed.checked_mul(step)?);
+        }
+        Repeat::Daily => 1,
+        Repeat::Weekly => 7,
+    };
+    // Count calendar dates for wall-clock alarms, even across a gap or
+    // a fold. Use the first occurrence of an ambiguous time only once.
+    let wall = Local.timestamp_opt(due, 0).single()?.naive_local();
+    let date = Local.timestamp_opt(now, 0).single()?.date_naive();
+    let elapsed = (date - wall.date()).num_days().max(0) as u64;
+    let periods = (elapsed / days).max(1);
+    for n in periods..periods + 4 {
+        let candidate = wall.checked_add_days(chrono::Days::new(n * days))?;
+        if let Some(next) = Local.from_local_datetime(&candidate).earliest() {
+            if next.timestamp() > now {
+                return Some(next.timestamp());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sound {
+    Voice,
+    Bell,
+    Quiet,
+}
+impl Sound {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::Bell => "bell",
+            Self::Quiet => "quiet",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "voice" => Self::Voice,
+            "bell" => Self::Bell,
+            _ => Self::Quiet,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Batch {
+    pub missed: Vec<Reminder>,
+    pub now: Vec<Reminder>,
+    pub offers: Vec<Reminder>,
+}
+/// Present delayed reminders together after sleep. A task is only an offer,
+/// regardless of whether the timer fired while the owner was away.
+pub fn notifications(due: Vec<Reminder>, now: i64) -> Batch {
+    let mut batch = Batch::default();
+    for r in due {
+        if r.kind == ReminderKind::Task {
+            batch.offers.push(r);
+        } else if now.saturating_sub(r.due_at) >= 60 {
+            batch.missed.push(r);
+        } else {
+            batch.now.push(r);
+        }
+    }
+    batch
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -105,6 +164,7 @@ pub struct Reminder {
     pub text: String,
     pub kind: ReminderKind,
     pub repeat: Repeat,
+    pub sound: Sound,
 }
 
 /// Local `YYYY-MM-DD HH:MM` of a unix time.
@@ -163,10 +223,25 @@ impl ReminderStore {
         kind: ReminderKind,
         repeat: Repeat,
     ) -> Result<i64, DbError> {
+        self.set(due_at, text, kind, repeat, false)
+    }
+    pub fn set(
+        &self,
+        due_at: i64,
+        text: &str,
+        kind: ReminderKind,
+        repeat: Repeat,
+        timer: bool,
+    ) -> Result<i64, DbError> {
+        let signal = if timer && kind == ReminderKind::Remind && repeat == Repeat::None {
+            "timer"
+        } else {
+            "alarm"
+        };
         let id = self.db.with(|c| {
             c.execute(
-                "INSERT INTO reminders (created_at, due_at, text, kind, repeat) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![now(), due_at, text.trim(), kind.as_str(), repeat.encode()],
+                "INSERT INTO reminders (created_at, due_at, text, kind, repeat,signal) VALUES (?1, ?2, ?3, ?4, ?5,?6)",
+                params![now(), due_at, text.trim(), kind.as_str(), repeat.encode(),signal],
             )?;
             Ok(c.last_insert_rowid())
         })?;
@@ -175,7 +250,7 @@ impl ReminderStore {
             "reminder set: id={id} kind={} repeat={} due_in_s={} chars={}",
             kind.as_str(),
             repeat.encode(),
-            due_at - Local::now().timestamp(),
+            due_at.saturating_sub(Local::now().timestamp()),
             text.trim().chars().count()
         );
         Ok(id)
@@ -183,31 +258,29 @@ impl ReminderStore {
 
     /// Open reminders, the nearest first.
     pub fn list(&self) -> Result<Vec<Reminder>, DbError> {
-        self.select("WHERE done = 0 ORDER BY due_at, id", i64::MAX)
+        self.db.with(|c| Self::select(c, i64::MAX, true))
     }
 
-    fn select(&self, tail: &str, due_before: i64) -> Result<Vec<Reminder>, DbError> {
-        let sql = format!("SELECT id, due_at, text, kind, repeat FROM reminders {tail}");
-        self.db.with(|c| {
-            let mut st = c.prepare(&sql)?;
-            let has_param = sql.contains("?1");
-            let map = |r: &rusqlite::Row<'_>| {
-                Ok(Reminder {
-                    id: r.get(0)?,
-                    due_at: r.get(1)?,
-                    text: r.get(2)?,
-                    kind: ReminderKind::parse(&r.get::<_, String>(3)?)
-                        .unwrap_or(ReminderKind::Remind),
-                    repeat: Repeat::parse(&r.get::<_, String>(4)?).unwrap_or(Repeat::None),
-                })
-            };
-            let rows = if has_param {
-                st.query_map([due_before], map)?.collect()
-            } else {
-                st.query_map([], map)?.collect()
-            };
-            rows
-        })
+    fn select(
+        c: &rusqlite::Connection,
+        due_before: i64,
+        fresh: bool,
+    ) -> rusqlite::Result<Vec<Reminder>> {
+        let mut st = c.prepare(
+            "SELECT id,due_at,text,kind,repeat,sound FROM reminders
+           WHERE done=0 AND paused_sec IS NULL AND suspended=0 AND due_at<=?1 AND (event_key IS NULL OR ?2) ORDER BY due_at,id",
+        )?;
+        let rows = st.query_map(params![due_before, fresh], |r| {
+            Ok(Reminder {
+                id: r.get(0)?,
+                due_at: r.get(1)?,
+                text: r.get(2)?,
+                kind: ReminderKind::parse(&r.get::<_, String>(3)?).unwrap_or(ReminderKind::Remind),
+                repeat: Repeat::parse(&r.get::<_, String>(4)?).unwrap_or(Repeat::None),
+                sound: Sound::parse(&r.get::<_, String>(5)?),
+            })
+        })?;
+        rows.collect()
     }
 
     pub fn cancel(&self, id: i64) -> Result<bool, DbError> {
@@ -224,17 +297,26 @@ impl ReminderStore {
     /// Reminders whose time has come. One-shot ones are closed, repeating ones move
     /// to their next time, so each is returned once per occurrence.
     pub fn take_due(&self, now: i64) -> Result<Vec<Reminder>, DbError> {
-        let due = self.select("WHERE done = 0 AND due_at <= ?1 ORDER BY due_at, id", now)?;
-        for r in &due {
-            self.db.with(|c| match next_due(r.due_at, r.repeat, now) {
-                Some(next) => c.execute(
-                    "UPDATE reminders SET due_at = ?2 WHERE id = ?1",
-                    params![r.id, next],
-                ),
-                None => c.execute("UPDATE reminders SET done = 1 WHERE id = ?1", [r.id]),
-            })?;
-        }
-        Ok(due)
+        self.take_ready(now, true)
+    }
+    pub fn take_ready(&self, now: i64, calendar_fresh: bool) -> Result<Vec<Reminder>, DbError> {
+        // The scheduler and manual pause/skip share the same snapshot. The
+        // transaction commits before anything is spoken or shown.
+        self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let due = Self::select(&tx, now, calendar_fresh)?;
+            for r in &due {
+                match next_due(r.due_at, r.repeat, now) {
+                    Some(next) => tx.execute(
+                        "UPDATE reminders SET due_at=?2 WHERE id=?1",
+                        params![r.id, next],
+                    )?,
+                    None => tx.execute("UPDATE reminders SET done=1 WHERE id=?1", [r.id])?,
+                };
+            }
+            tx.commit()?;
+            Ok(due)
+        })
     }
 }
 
@@ -243,11 +325,36 @@ impl ReminderStore {
 const FAILURE_NOTE_EVERY: u64 = 600;
 
 /// Checks the store every second and publishes `Event::ReminderFired`.
-/// For `ReminderKind::Task` it also calls `on_task` with the text.
-pub async fn run_scheduler(
-    store: ReminderStore,
-    bus: EventBus,
-    on_task: impl Fn(String) + Send + 'static,
+/// The interactive CLI offers tasks, and has no live calendar feed.
+pub async fn run_scheduler(store: ReminderStore, bus: EventBus) {
+    run_clock(
+        move |now| store.take_ready(now, false),
+        move |due, now| {
+            for r in due {
+                log::info!(
+                    "reminder fired: id={} kind={} repeat={} late_s={}",
+                    r.id,
+                    r.kind.as_str(),
+                    r.repeat.encode(),
+                    now.saturating_sub(r.due_at).max(0)
+                );
+                bus.publish(Event::ReminderFired {
+                    id: r.id,
+                    text: r.text,
+                    kind: r.kind,
+                    late_s: now.saturating_sub(r.due_at).max(0) as u64,
+                });
+            }
+        },
+    )
+    .await
+}
+
+/// The graphical application folds missed alerts into one local notice.
+/// The CLI keeps its own presentation logic above.
+pub async fn run_clock(
+    take: impl Fn(i64) -> Result<Vec<Reminder>, DbError> + Send + 'static,
+    on_due: impl Fn(Vec<Reminder>, i64) + Send + 'static,
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -257,7 +364,7 @@ pub async fn run_scheduler(
     loop {
         tick.tick().await;
         let now = Local::now().timestamp();
-        let due = match store.take_due(now) {
+        let due = match take(now) {
             Ok(d) => d,
             Err(e) => {
                 if failed.is_multiple_of(FAILURE_NOTE_EVERY) {
@@ -273,23 +380,8 @@ pub async fn run_scheduler(
             log::info!("reminders are read again: failed_looks={failed}");
             failed = 0;
         }
-        for r in due {
-            log::info!(
-                "reminder fired: id={} kind={} repeat={} late_s={}",
-                r.id,
-                r.kind.as_str(),
-                r.repeat.encode(),
-                (now - r.due_at).max(0)
-            );
-            bus.publish(Event::ReminderFired {
-                id: r.id,
-                text: r.text.clone(),
-                kind: r.kind,
-                late_s: (now - r.due_at).max(0) as u64,
-            });
-            if r.kind == ReminderKind::Task {
-                on_task(r.text);
-            }
+        if !due.is_empty() {
+            on_due(due, now);
         }
     }
 }
@@ -390,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_publishes_and_runs_tasks() {
+    async fn scheduler_only_publishes_tasks_for_review() {
         let s = store();
         let past = Local::now().timestamp() - 120;
         s.add(past, "полить цветы", ReminderKind::Remind, Repeat::None)
@@ -399,9 +491,7 @@ mod tests {
             .unwrap();
         let bus = EventBus::new(16);
         let mut rx = bus.subscribe();
-        let tasks = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let seen = tasks.clone();
-        let job = tokio::spawn(run_scheduler(s, bus, move |t| seen.lock().push(t)));
+        let job = tokio::spawn(run_scheduler(s, bus));
         tokio::time::sleep(Duration::from_millis(300)).await;
         job.abort();
         let fired: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -411,6 +501,97 @@ mod tests {
             Event::ReminderFired { text, late_s, kind: ReminderKind::Remind, .. }
                 if text == "полить цветы" && *late_s >= 120
         ));
-        assert_eq!(*tasks.lock(), vec!["скажи время".to_string()]);
+        assert!(
+            matches!(&fired[1], Event::ReminderFired { text, kind: ReminderKind::Task, .. } if text == "скажи время")
+        );
+    }
+}
+
+#[cfg(test)]
+mod day_signal_tests {
+    use super::*;
+    #[test]
+    fn day_widgets_watch_one_consumer_and_group_only_late_occurrences() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let clock = ReminderStore::new(db.clone());
+        let a = clock
+            .add(500, "А", ReminderKind::Remind, Repeat::None)
+            .unwrap();
+        let b = clock
+            .add(550, "Б", ReminderKind::Remind, Repeat::None)
+            .unwrap();
+        let c = clock
+            .add(780, "В", ReminderKind::Remind, Repeat::Every(15))
+            .unwrap();
+        let pending = clock
+            .add(750, "Г", ReminderKind::Task, Repeat::None)
+            .unwrap();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let take = || {
+            let start = start.clone();
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                clock.take_due(781).unwrap()
+            })
+        };
+        let one = take();
+        let two = take();
+        let mut all = one.join().unwrap();
+        all.extend(two.join().unwrap());
+        assert_eq!(all.len(), 4);
+        let batch = notifications(all, 781);
+        assert_eq!(
+            batch.missed.iter().map(|v| v.id).collect::<Vec<_>>(),
+            [a, b]
+        );
+        assert_eq!(batch.now.iter().map(|v| v.id).collect::<Vec<_>>(), [c]);
+        assert_eq!(
+            batch.offers.iter().map(|v| v.id).collect::<Vec<_>>(),
+            [pending]
+        );
+        assert_eq!(clock.list().unwrap()[0].due_at, 1680);
+        assert!(clock.take_due(782).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn day_widgets_follow_wall_clock_across_dst() {
+        if std::env::var_os("MIKA_DST_TEST").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let run = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "schedule::day_signal_tests::day_widgets_follow_wall_clock_across_dst",
+                ])
+                .env("TZ", "America/New_York")
+                .env("MIKA_DST_TEST", "1")
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stdout)
+            );
+            return;
+        }
+        let at = |month, day, h| {
+            Local
+                .with_ymd_and_hms(2026, month, day, h, 30, 0)
+                .single()
+                .unwrap()
+                .timestamp()
+        };
+        let mar = at(3, 7, 9);
+        let nov = at(10, 31, 9);
+        assert_eq!(next_due(mar, Repeat::Daily, mar), Some(at(3, 8, 9)));
+        assert_eq!(next_due(nov, Repeat::Daily, nov), Some(at(11, 1, 9)));
+        assert_eq!(next_due(mar, Repeat::Weekly, mar), Some(at(3, 14, 9)));
+        // A timer is elapsed time. It is independent of local wall time.
+        assert_eq!(next_due(mar, Repeat::Every(1440), mar), Some(at(3, 8, 10)));
+        let missing = at(3, 7, 2);
+        assert_eq!(next_due(missing, Repeat::Daily, missing), Some(at(3, 9, 2)));
+        assert_eq!(next_due(5, Repeat::Every(0), i64::MAX), None);
+        assert_eq!(next_due(i64::MAX, Repeat::Daily, i64::MAX), None);
     }
 }

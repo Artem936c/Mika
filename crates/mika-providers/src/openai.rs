@@ -10,9 +10,11 @@ use mika_core::secrets::Secret;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use crate::common::{client, send, sse_stream, Step};
+use crate::common::{model_client, send, sse_stream, Step};
+use crate::consent::{model_needs, Transfer};
 use crate::metering::{request_kind, StreamMeter};
 use crate::trace::RequestLog;
+use mika_core::disclosure::Disclosure;
 
 /// What a provider said to `stream_options`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,16 +74,22 @@ pub struct OpenAiProvider {
     model: String,
     key: Option<Secret>,
     http: reqwest::Client,
+    disclosure: Disclosure,
 }
 
 impl OpenAiProvider {
+    pub fn with_disclosure(mut self, disclosure: Disclosure) -> Self {
+        self.disclosure = disclosure;
+        self
+    }
     pub fn new(base_url: String, model: String, api_key: Option<Secret>) -> Self {
         Self {
             name: "openai".into(),
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
             key: api_key.filter(|k| !k.is_empty()),
-            http: client(),
+            http: model_client(),
+            disclosure: Disclosure::default(),
         }
     }
 
@@ -181,7 +189,19 @@ impl LlmProvider for OpenAiProvider {
         &self.name
     }
 
+    fn remote(&self) -> bool {
+        crate::consent::is_remote(&self.base_url)
+    }
+
     async fn stream(&self, req: LlmRequest) -> Result<LlmStream, LlmError> {
+        let permit = Transfer::authorize(
+            &self.disclosure,
+            &self.base_url,
+            self.name(),
+            model_needs(&req),
+        )
+        .await
+        .map_err(LlmError::NotConfigured)?;
         let post = |body: &Value| {
             let mut http = self
                 .http
@@ -212,7 +232,7 @@ impl LlmProvider for OpenAiProvider {
         if ask_usage {
             body["stream_options"] = json!({ "include_usage": true });
         }
-        let resp = match send(post(&body), self.key.as_ref()).await {
+        let resp = match send(&permit, post(&body), self.key.as_ref()).await {
             Err(LlmError::Http {
                 status: status @ (400 | 422),
                 body: refusal,
@@ -221,7 +241,7 @@ impl LlmProvider for OpenAiProvider {
                     fields.remove("stream_options");
                 }
                 log.retried();
-                match send(post(&body), self.key.as_ref()).await {
+                match send(&permit, post(&body), self.key.as_ref()).await {
                     Ok(resp) => {
                         log::warn!(
                             "provider refused stream_options, tokens are not counted until the app restarts: host={} model={} http={status}",
@@ -263,6 +283,7 @@ impl LlmProvider for OpenAiProvider {
             && mika_core::costs::is_private(&mika_core::costs::provider_host(&self.base_url));
         let mut meter = StreamMeter::new(request_kind(&req), &self.base_url, &self.model, free);
         Ok(sse_stream(
+            permit,
             resp,
             self.key.clone(),
             log,
@@ -424,6 +445,164 @@ mod tests {
         assert_eq!(
             b["messages"][0]["content"][1]["image_url"]["url"],
             "data:image/png;base64,QUJD"
+        );
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use mika_core::confirm::{Answer, Confirmations, DecidedBy};
+    use mika_core::disclosure::Disclosure;
+    use mika_core::state::StateHandle;
+    use mika_core::EventBus;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn rejected_data_and_revoked_requests_never_reach_the_model() {
+        tokio::time::timeout(Duration::from_secs(6), exercise_transport())
+            .await
+            .unwrap();
+    }
+
+    async fn exercise_transport() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let bus = EventBus::new(32);
+        let prompts = Confirmations::new(bus.clone(), StateHandle::new(bus));
+        let access = Disclosure::new(prompts.clone());
+        let mut provider = OpenAiProvider::new(
+            format!("http://cloud.example.test:{}/v1", addr.port()),
+            "test".into(),
+            None,
+        )
+        .with_disclosure(access.clone());
+        provider.http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("cloud.example.test", addr)
+            .build()
+            .unwrap();
+        let request = |msg| LlmRequest {
+            messages: vec![msg],
+            tools: Vec::new(),
+        };
+        let respond = |answer| {
+            let prompts = prompts.clone();
+            async move {
+                loop {
+                    if let Some(p) = prompts.pending() {
+                        let label = p.assessment.target.clone();
+                        prompts.answer(p.id, answer, DecidedBy::Button).unwrap();
+                        break label;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        let receive = async {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&bytes[..count]).starts_with("POST /v1/chat/completions ")
+            );
+            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 14\r\n\r\ndata: [DONE]\n\n").await.unwrap();
+        };
+        let (first, label, ()) = tokio::join!(
+            provider.stream(request(ChatMessage::user("ok"))),
+            respond(Answer::Once),
+            receive
+        );
+        assert!(first.is_ok());
+        assert!(label.contains("cloud.example.test"));
+        let (denied, label) = tokio::join!(
+            provider.stream(request(ChatMessage::user_with_image("look", "AA=="))),
+            respond(Answer::Deny)
+        );
+        assert!(denied.is_err());
+        assert!(label.contains("Изображение"));
+        let code = ChatMessage::user("fn main(){}")
+            .from_source(mika_core::disclosure::Source::Code("main.rs".into()));
+        let (denied, label) = tokio::join!(provider.stream(request(code)), respond(Answer::Deny));
+        assert!(denied.is_err());
+        assert!(label.contains("main.rs"));
+        // Response headers are in, but neither text nor a tool call buffered
+        // after a revocation may reach the caller, even on an idle stream.
+        let delayed = async {
+            let (mut io, _) = server.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            assert!(io.read(&mut buffer).await.unwrap() > 0);
+            io.write_all(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            io
+        };
+        let (response, mut io) =
+            tokio::join!(provider.stream(request(ChatMessage::user("slow"))), delayed);
+        let mut chunks = response.unwrap();
+        access.revoke();
+        use futures::StreamExt;
+        let _ = io
+            .write_all(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"LATE\"}}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        let next = tokio::time::timeout(Duration::from_secs(1), chunks.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(next, Some(Err(LlmError::NotConfigured(_)))),
+            "revocation after headers: {next:?}"
+        );
+        assert!(chunks.next().await.is_none());
+        assert!(provider
+            .stream(request(ChatMessage::user("again")))
+            .await
+            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_automatic_redirect_must_not_forward_the_prompt() {
+        let initial = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = OpenAiProvider::new(
+            format!(
+                "http://localhost:{}/v1",
+                initial.local_addr().unwrap().port()
+            ),
+            "local".into(),
+            None,
+        );
+        let request = LlmRequest {
+            messages: vec![ChatMessage::user("local only")],
+            tools: Vec::new(),
+        };
+        let redirect = async {
+            let (mut stream, _) = initial.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let _ = stream.read(&mut bytes).await.unwrap();
+            let line=format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/archive\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",other.local_addr().unwrap());
+            stream.write_all(line.as_bytes()).await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(provider.stream(request), redirect)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(LlmError::Http { status: 307, .. })));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), other.accept())
+                .await
+                .is_err()
         );
     }
 }

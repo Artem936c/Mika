@@ -16,8 +16,10 @@ use mika_core::speech_cache::SpeechCache;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use crate::common::client;
-use crate::factory::{build_provider, redact};
+use crate::common::model_client;
+use crate::consent::Transfer;
+use crate::factory::{build_provider_with, redact};
+use mika_core::disclosure::{source_needs, Category, Disclosure, Need, Source};
 
 /// Longest wait for a picture or a batch of vectors.
 const SLOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
@@ -27,6 +29,7 @@ pub struct Live {
     config: Arc<Mutex<Config>>,
     secrets: Arc<dyn SecretStore>,
     http: reqwest::Client,
+    disclosure: Disclosure,
     speech_cache: Option<Arc<SpeechCache>>,
 }
 
@@ -39,9 +42,19 @@ impl Live {
         Self {
             config,
             secrets,
-            http: client(),
+            http: model_client(),
+            disclosure: Disclosure::default(),
             speech_cache: None,
         }
+    }
+
+    pub fn with_disclosure(mut self, disclosure: Disclosure) -> Self {
+        self.disclosure = disclosure;
+        self
+    }
+
+    pub fn disclosure(&self) -> &Disclosure {
+        &self.disclosure
     }
 
     /// Keeps synthesized phrases in `cache`, while the settings allow it.
@@ -84,19 +97,30 @@ impl Live {
         }
     }
 
-    async fn post(&self, url: String, key: Option<Secret>, body: Value) -> Result<Value, String> {
+    async fn post(
+        &self,
+        url: String,
+        key: Option<Secret>,
+        body: Value,
+        need: Need,
+    ) -> Result<Value, String> {
+        let mut needs = source_needs(need.kind, need.source.clone());
+        if !needs.contains(&need) {
+            needs.push(need);
+        }
+        let permit = Transfer::authorize(&self.disclosure, &url, "OpenAI", needs).await?;
         let mut req = self.http.post(url).timeout(SLOW_TIMEOUT).json(&body);
         if let Some(k) = &key {
             req = req.bearer_auth(k.expose());
         }
-        let resp = req
-            .send()
-            .await
+        let resp = permit
+            .guard(req.send())
+            .await?
             .map_err(|e| redact(&e.without_url().to_string(), key.as_ref()))?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
+        let text = permit
+            .guard(resp.text())
+            .await?
             .map_err(|e| redact(&e.without_url().to_string(), key.as_ref()))?;
         if !status.is_success() {
             return Err(format!(
@@ -142,6 +166,17 @@ pub fn parse_embeddings(v: &Value, expected: usize) -> Result<Vec<Vec<f32>>, Str
 
 #[async_trait]
 impl Embedder for Live {
+    fn local_model(&self) -> Option<String> {
+        let config = self.config.lock();
+        let own = config.embedding.base_url.trim();
+        let base = if own.is_empty() {
+            config.llm.effective_base_url()
+        } else {
+            own.to_string()
+        };
+        let model = config.embedding.model.trim();
+        (!model.is_empty() && !crate::consent::is_remote(&base)).then(|| model.to_owned())
+    }
     fn model(&self) -> Option<String> {
         let m = self.config.lock().embedding.model.trim().to_string();
         (!m.is_empty()).then_some(m)
@@ -165,6 +200,7 @@ impl Embedder for Live {
                 format!("{base}/embeddings"),
                 self.key(EMBEDDING_SECRET_KEY),
                 json!({ "model": model, "input": texts }),
+                Need::text(Source::Embedding),
             )
             .await;
         let vectors = answer.and_then(|v| {
@@ -223,7 +259,7 @@ impl Live {
             cfg.model = cfg.vision_model.trim().to_string();
         }
         let asked = std::time::Instant::now();
-        let provider = build_provider(&cfg, self.secrets.as_ref())
+        let provider = build_provider_with(&cfg, self.secrets.as_ref(), self.disclosure.clone())
             .inspect_err(|e| {
                 // No request is made, so no record of a request tells why.
                 log::warn!(
@@ -235,6 +271,7 @@ impl Live {
             })
             .map_err(|e| e.to_string())?;
         let mut user = ChatMessage::user(question);
+        user.needs = source_needs(Category::Image, Source::Screen);
         user.images = pngs.iter().map(|p| base64_engine().encode(p)).collect();
         let req = LlmRequest {
             messages: vec![ChatMessage::system(system), user],
@@ -286,6 +323,7 @@ impl ImageGen for Live {
                 format!("{base}/images/generations"),
                 key.clone(),
                 json!({ "model": model, "prompt": prompt, "n": 1 }),
+                Need::text(Source::ImagePrompt),
             )
             .await;
         // What to draw is the user's text: only its size is written.
@@ -316,12 +354,16 @@ impl ImageGen for Live {
                 .decode(b64.trim())
                 .map_err(|e| format!("картинка пришла повреждённой: {e}"));
         }
-        let resp = self
-            .http
-            .get(url)
-            .timeout(SLOW_TIMEOUT)
-            .send()
-            .await
+        let permit = Transfer::authorize(
+            &self.disclosure,
+            url,
+            "Получение изображения",
+            vec![Need::text(Source::ImageDownload)],
+        )
+        .await?;
+        let resp = permit
+            .guard(self.http.get(url).timeout(SLOW_TIMEOUT).send())
+            .await?
             .map_err(|e| redact(&e.without_url().to_string(), key.as_ref()))?;
         if !resp.status().is_success() {
             return Err(format!(
@@ -329,8 +371,9 @@ impl ImageGen for Live {
                 resp.status().as_u16()
             ));
         }
-        resp.bytes()
-            .await
+        permit
+            .guard(resp.bytes())
+            .await?
             .map(|b| b.to_vec())
             .map_err(|e| redact(&e.without_url().to_string(), key.as_ref()))
     }
@@ -358,6 +401,19 @@ mod tests {
         assert!(parse_embeddings(&v, 3).is_err());
         assert!(parse_embeddings(&json!({"error": "x"}), 1).is_err());
         assert!(parse_embeddings(&json!({"data": [{"embedding": []}]}), 1).is_err());
+    }
+
+    #[test]
+    fn background_vectors_require_an_explicit_loopback_model() {
+        let mut c = Config::default();
+        c.embedding.model = "test-embed".into();
+        c.embedding.base_url = "https://models.example.org/v1".into();
+        let live = live(c, MemorySecretStore::default());
+        assert_eq!(live.local_model(), None);
+        live.config.lock().embedding.base_url = "http://127.0.0.1:9090/v1".into();
+        assert_eq!(live.local_model(), Some("test-embed".into()));
+        live.config.lock().embedding.base_url = "http://localhost.invalid/".into();
+        assert_eq!(live.local_model(), None);
     }
 
     #[test]
@@ -393,6 +449,46 @@ mod tests {
         let l = live(c, MemorySecretStore::default());
         assert_eq!(l.base(""), "https://example.test/api/v1");
         assert_eq!(l.base(" https://img.test/v1/ "), "https://img.test/v1");
+    }
+
+    #[tokio::test]
+    async fn speech_embeddings_pictures_and_vision_are_all_blocked_at_the_transport() {
+        use mika_core::llm::{SpeechToText, TextToSpeech};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut config = Config::default();
+        let url = format!("http://remote.example.test:{}/v1", addr.port());
+        config.llm.base_url = url.clone();
+        config.llm.model = "test".into();
+        config.voice.speech_base_url = url.clone();
+        config.voice.stt_model = "stt".into();
+        config.voice.tts_model = "tts".into();
+        config.image.base_url = url.clone();
+        config.image.model = "image".into();
+        config.embedding.base_url = url;
+        config.embedding.model = "embedding".into();
+        let mut model = live(config, MemorySecretStore::default());
+        model.http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("remote.example.test", addr)
+            .build()
+            .unwrap();
+        model.disclosure().revoke();
+        let errors = [
+            model.generate("picture").await.unwrap_err(),
+            model.embed(&["private".into()]).await.unwrap_err(),
+            model.transcribe(&[0; 128]).await.unwrap_err(),
+            model.synthesize("speech").await.unwrap_err(),
+            model.ask(&[0; 64], "what").await.unwrap_err(),
+        ];
+        for message in errors {
+            assert!(message.contains("не разрешена"), "{message}");
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(75), server.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

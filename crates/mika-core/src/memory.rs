@@ -39,6 +39,10 @@ pub struct Fact {
 pub trait Embedder: Send + Sync {
     /// Model name, or nothing when embeddings are off. Vectors of different models never mix.
     fn model(&self) -> Option<String>;
+    /// Background indexing must opt in to a local-only destination.
+    fn local_model(&self) -> Option<String> {
+        None
+    }
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String>;
 }
 

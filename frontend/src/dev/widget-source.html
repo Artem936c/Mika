@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Мика · Тестовый рендер</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#f4f4fe;background:#0f1018;font:15px/1.5 'Segoe UI',system-ui,sans-serif}
+main{max-width:720px;margin:7vh auto;padding:0 28px}small{color:#a9abbd}h1{margin:8px 0 30px;font-size:30px;letter-spacing:-.7px}
+.panel{padding:18px 22px 24px;margin:12px 0;border:1px solid #373747;border-radius:16px;background:#1c1e2a}
+header{display:flex;justify-content:space-between;margin-bottom:12px}b{font-weight:650}
+progress{display:block;width:100%;appearance:none;height:12px;overflow:hidden;border:0;border-radius:12px;background:#34374e}
+progress::-webkit-progress-bar{background:#34374e}progress::-webkit-progress-value{background:#82e8d2}
+#second::-webkit-progress-value{background:#a595ff}
+nav{display:flex;gap:8px;flex-wrap:wrap;margin:26px 0}button{padding:9px 14px;font:inherit;border:1px solid #44465b;color:inherit;background:#222434;border-radius:10px;cursor:pointer}
+button:hover,button:focus-visible{background:#414462}p{color:#ebe6ff}canvas{display:block;max-width:100%;height:auto}
+</style>
+<main>
+  <small>П33 · Ж19 / ИСКУССТВЕННЫЕ ДАННЫЕ</small>
+  <h1>Проверка экспорта</h1>
+  <div class="panel">
+    <header><label for="first">Экспорт</label><b id="a">47%</b></header>
+    <progress id="first" value="47" max="100">47%</progress>
+  </div>
+  <div class="panel">
+    <header><label for="second" id="label">Очередь</label><b id="b">12%</b></header>
+    <progress id="second" value="12" max="100">12%</progress>
+  </div>
+  <p id="status">Этап: обработка</p>
+  <canvas id="picture" width="440" height="56" aria-label="Поле для проверки локального распознавания"></canvas>
+  <nav aria-label="Изменить значения">
+    <button id="advance">Продвинуть на 1%</button>
+    <button id="hundred">100% без файла</button>
+    <button id="swap">Поменять местами</button>
+    <button id="duplicate">Повторить подпись</button>
+    <button id="error">Показать ошибку</button>
+    <button id="another">Другой документ</button>
+    <button id="reset">Сбросить</button>
+  </nav>
+  <small>Значение внизу нарисовано на холсте. Для проверки OCR выдели его вместе с подписью. Стенд ничего не сохраняет.</small>
+</main>
+<script>
+const get = id => document.getElementById(id);
+function show(value) {
+  get("first").value = value;
+  get("a").textContent = get("first").textContent = value + "%";
+  const g = get("picture").getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0,0,440,56);
+  g.fillStyle = "#161923"; g.font = "bold 29px 'Segoe UI', sans-serif";
+  g.fillText("Экспорт: " + value + " %", 13,38);
+}
+show(47);
+get("advance").onclick = () => show(Math.min(100, get("first").value + 1));
+get("hundred").onclick = () => show(100);
+get("swap").onclick = () => {
+  const [one,two] = document.querySelectorAll(".panel");
+  one.before(two);
+};
+get("duplicate").onclick = () => {
+  get("label").textContent = "Экспорт";
+  // No automation identifiers on this deliberately ambiguous pair.
+  for (const el of document.querySelectorAll("progress")) {
+    el.setAttribute("aria-label","Экспорт");
+    el.removeAttribute("id");
+  }
+  for (const id of ["advance","hundred","duplicate"]) get(id).disabled = true;
+};
+get("error").onclick = () => get("status").textContent = "Этап: ошибка";
+get("another").onclick = () => document.title = "Мика · Другой проект";
+get("reset").onclick = () => location.reload();
+</script>
+</html>

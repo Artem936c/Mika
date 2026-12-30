@@ -11,6 +11,8 @@ pub use rusqlite;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
+    #[error("unsupported database schema")]
+    UnsupportedSchema,
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("database io error: {0}")]
@@ -169,7 +171,39 @@ const MIGRATIONS: &[&str] = &[
         SELECT conversation, MIN(created_at), MAX(created_at),
                CASE WHEN conversation = 'main' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
         FROM messages GROUP BY conversation;",
+    // NULL marks a pre-versioned file. Do not embed it until it has been read again.
+    "ALTER TABLE doc_files ADD COLUMN content_version TEXT;",
+    // Entries created by the existing tools remain visible on the desk.
+    // Optional columns make old exports valid. A dependency on a removed
+    // task must never point to a different task reusing SQLite's last rowid.
+    "ALTER TABLE todos ADD COLUMN minutes INTEGER;
+    ALTER TABLE todos ADD COLUMN assignee TEXT NOT NULL DEFAULT 'me';
+    ALTER TABLE todos ADD COLUMN depends_on INTEGER;
+    ALTER TABLE todos ADD COLUMN check_run TEXT;
+    ALTER TABLE todos ADD COLUMN verified INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER todo_deleted AFTER DELETE ON todos
+      BEGIN UPDATE todos SET depends_on=-1 WHERE depends_on=OLD.id; END;
+    ALTER TABLE notes ADD COLUMN event_key TEXT;
+    ALTER TABLE notes ADD COLUMN source_name TEXT;
+    ALTER TABLE notes ADD COLUMN source_key TEXT;
+    ALTER TABLE notes ADD COLUMN quote TEXT;
+    ALTER TABLE notes ADD COLUMN quote_version TEXT;
+    ALTER TABLE notes ADD COLUMN latest TEXT;
+    ALTER TABLE notes ADD COLUMN latest_version TEXT;
+    ALTER TABLE reminders ADD COLUMN signal TEXT NOT NULL DEFAULT 'alarm';
+    ALTER TABLE reminders ADD COLUMN sound TEXT NOT NULL DEFAULT 'voice';
+    ALTER TABLE reminders ADD COLUMN paused_sec INTEGER;
+    ALTER TABLE reminders ADD COLUMN event_key TEXT;
+    ALTER TABLE reminders ADD COLUMN lead_min INTEGER;
+    ALTER TABLE reminders ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER event_inserted AFTER INSERT ON reminders WHEN NEW.event_key IS NOT NULL
+      BEGIN UPDATE reminders SET suspended=1 WHERE id=NEW.id; END;
+    CREATE INDEX reminder_events ON reminders(event_key) WHERE event_key IS NOT NULL AND done=0;",
 ];
+
+pub(crate) const SCHEMA: usize = MIGRATIONS.len();
+/// The last stable profile before the development branch.
+pub(crate) const LEGACY_SCHEMA: usize = 9;
 
 /// Longest title of a conversation, characters (decision 0052).
 pub const MAX_TITLE: usize = 40;
@@ -333,12 +367,42 @@ impl Db {
     }
 
     fn init(conn: Connection) -> Result<Db, DbError> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         let done: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(done.max(0) as usize) {
-            conn.execute_batch(sql)?;
-            conn.pragma_update(None, "user_version", (i + 1) as i64)?;
+        if !(0..=SCHEMA as i64).contains(&done) {
+            return Err(DbError::UnsupportedSchema);
         }
+        let done = done as usize;
+        if done < SCHEMA {
+            // The current profile only. The development build never locates
+            // or opens the installed release's profile to do this.
+            let migration = conn.unchecked_transaction()?;
+            for sql in &MIGRATIONS[done..] {
+                migration.execute_batch(sql)?;
+            }
+            if (1..=LEGACY_SCHEMA).contains(&done) {
+                // Never resume pre-upgrade authority. Keep the definitions,
+                // explicit denies and task text, with the tasks suspended.
+                migration.execute("DELETE FROM rules WHERE decision='allow'", [])?;
+                migration.execute(
+                    "UPDATE reminders SET suspended=1 WHERE kind='task' AND done=0",
+                    [],
+                )?;
+                if migration.table_exists(None, "triggers")? {
+                    migration.execute("UPDATE triggers SET enabled=0", [])?;
+                }
+            }
+            // All pending schema steps, the privilege boundary and version
+            // advance commit together, including on a retry after a crash.
+            migration.pragma_update(None, "user_version", SCHEMA as i64)?;
+            migration.commit()?;
+        }
+        // On a new database, commit the schema to the main file before
+        // enabling WAL. If the very first run stops abruptly, the startup
+        // check can still recognise the profile without opening SQLite.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // No linked reminder may fire against a previous session's calendar.
+        conn.execute("UPDATE reminders SET suspended=1 WHERE event_key IS NOT NULL AND done=0 AND suspended=0",[])?;
+        crate::recovery::recover(&conn)?;
         sync_conversations(&conn)?;
         Ok(Db {
             conn: Mutex::new(conn),
@@ -748,12 +812,86 @@ mod tests {
     }
 
     #[test]
+    fn startup_accepts_earlier_development_profiles_with_local_choices() {
+        use crate::upgrade::check_development_profile;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("previous-dev.db");
+        let old = LEGACY_SCHEMA + 1;
+        let source = Connection::open(&file).unwrap();
+        for sql in &MIGRATIONS[..old] {
+            source.execute_batch(sql).unwrap();
+        }
+        source
+            .pragma_update(None, "user_version", old as i64)
+            .unwrap();
+        source.execute(
+            "INSERT INTO rules (tool,pattern,decision,created_at) VALUES ('open_app','chosen','allow','d')",
+            [],
+        ).unwrap();
+        drop(source);
+        check_development_profile(&file).unwrap();
+        let db = Db::open(&file).unwrap();
+        let current: (usize, usize) = db
+            .with(|c| {
+                Ok((
+                    c.pragma_query_value(None, "user_version", |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT count(*) FROM rules WHERE decision='allow' AND pattern='chosen'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(current, (SCHEMA, 1));
+        drop(db);
+        check_development_profile(&file).unwrap();
+    }
+
+    #[test]
+    fn old_document_versions_are_unknown_until_the_next_successful_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("old.db");
+        let old = MIGRATIONS
+            .iter()
+            .position(|s| s.contains("ADD COLUMN content_version"))
+            .unwrap();
+        {
+            let conn = Connection::open(&file).unwrap();
+            for sql in &MIGRATIONS[..old] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", old as i64)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO doc_files(path, modified, size) VALUES ('keep.txt',1,2)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&file).unwrap();
+        let version: Option<String> = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT content_version FROM doc_files WHERE path='keep.txt'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(version, None);
+    }
+
+    #[test]
     fn main_and_archives_of_an_old_database_become_conversations_without_loss() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("mika.db");
-        let before = MIGRATIONS.len() - 1;
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("CREATE TABLE conversations"))
+            .unwrap();
         {
-            // A database of 0.5: every step but the list of conversations.
+            // Reproduce the last schema before the list of conversations.
             let c = Connection::open(&p).unwrap();
             for sql in &MIGRATIONS[..before] {
                 c.execute_batch(sql).unwrap();

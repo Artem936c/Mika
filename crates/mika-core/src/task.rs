@@ -58,6 +58,9 @@ pub struct TaskStep {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
+    /// Display attribution only. Never a capability to operate that task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<(crate::work_order::TaskId, u64)>,
     pub title: String,
     pub steps: Vec<TaskStep>,
     pub finished: bool,
@@ -139,6 +142,7 @@ impl TaskBoard {
             ));
         }
         let task = Task {
+            owner: crate::work_order::current().map(|o| (o.stamp.task_id, o.stamp.epoch)),
             title: title.trim().to_string(),
             steps: steps
                 .into_iter()

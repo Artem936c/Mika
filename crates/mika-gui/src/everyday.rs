@@ -1,5 +1,4 @@
-//! Background helpers of every day: notifications of other programs, chats she
-//! keeps up for the user, the morning summary.
+//! Background helpers for notifications and the morning summary.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -150,37 +149,14 @@ impl Ctx {
         // The program that sent it; its title and text are the user's mail.
         log::debug!(target: "events", "notification: program={}", t.app);
         let at = chrono::Local::now().timestamp();
-        let watched = (t.app == "Telegram")
-            .then(|| self.tool_env().shared.watches.matching(&t.title, at))
-            .flatten();
-        // A reply in a chat she keeps up is a paid turn of her own: with the
-        // budget reached the message is only shown, like any other
-        // notification (decision 0028).
-        let held = watched.is_some() && !mika_core::costs::unattended_allowed();
-        if held {
-            log::info!(
-                target: "events",
-                "watched chat reply skipped: reason=budget_reached program={}",
-                t.app
-            );
-        }
-        // The pause after a full stop holds the reply too (decision 0045);
-        // the message itself shows as any notification, without a voice.
-        let held = held
-            || watched.is_some()
-                && self
-                    .session
-                    .pause()
-                    .skip(mika_core::pause::SkipKind::ChatReply, &t.title);
-        if let Some(w) = watched.filter(|_| !held) {
-            log::info!(
-                target: "events",
-                "a watched chat got a message, a reply is being written: program={}",
-                t.app
-            );
-            self.publish_notification(t);
-            let task = mika_tools::watch::reply_task(&w, &t.app, &t.text);
-            self.session.submit_task(&task);
+        if mika_tools::notify::requires_selection(&t.app_id) {
+            // Only the program name may appear. Do not place this event in
+            // conversation history, the focus summary or the TTS queue.
+            self.bus.publish(mika_core::Event::Notification {
+                app: mika_tools::notify::app_name(&t.app_id),
+                title: "Новое уведомление".into(),
+                text: "Содержимое скрыто до выбора источника.".into(),
+            });
             return;
         }
         // During focus it waits for the summary.

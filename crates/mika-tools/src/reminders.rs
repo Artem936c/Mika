@@ -126,7 +126,7 @@ impl Tool for ReminderSetTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "reminder_set",
-            "Поставить напоминание, таймер или будильник. Время: in_minutes (через сколько минут), in_seconds (через сколько секунд, для короткого таймера) или at (ЧЧ:ММ либо ГГГГ-ММ-ДД ЧЧ:ММ). kind=task — задача по расписанию: в это время text будет выполнен как поручение помощнице.",
+            "Поставить напоминание, таймер или будильник. Время: in_minutes (через сколько минут), in_seconds (через сколько секунд, для короткого таймера) или at (ЧЧ:ММ либо ГГГГ-ММ-ДД ЧЧ:ММ). kind=task — задача по расписанию: в это время предложить пользователю текст поручения для проверки и запуска.",
             json!({
                 "type": "object",
                 "properties": {
@@ -160,7 +160,7 @@ impl Tool for ReminderSetTool {
                 RiskLevel::Medium,
                 "Запланировать задачу",
                 target,
-                "задача выполнится сама; её действия всё равно спросят разрешение",
+                "Мика предложит задачу в назначенное время и дождётся решения",
             ),
         })
     }
@@ -174,7 +174,13 @@ impl Tool for ReminderSetTool {
         let p = plan(&args)?;
         let id = self
             .0
-            .add(p.due_at, &p.text, p.kind, p.repeat)
+            .set(
+                p.due_at,
+                &p.text,
+                p.kind,
+                p.repeat,
+                args.get("at").is_none_or(|v| v.is_null()),
+            )
             .map_err(db_err)?;
         let left = human_span(p.due_at - Local::now().timestamp());
         let what = match p.kind {
@@ -349,6 +355,7 @@ mod tests {
         });
         let a = tool.assess(&args).unwrap();
         assert_eq!(a.level, RiskLevel::Medium);
+        assert!(a.reason.contains("предложит"));
         assert!(a.target.contains("каждый день"), "{}", a.target);
         run(&tool, args).await.unwrap();
         let r = &s.list().unwrap()[0];

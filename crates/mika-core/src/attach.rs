@@ -38,7 +38,7 @@ pub const MAX_NAME: usize = 120;
 pub const WAITING: &str = ".waiting";
 
 /// Picture files by extension: PNG, JPEG, WebP, GIF (the first frame), BMP.
-pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+pub use crate::document_scope::IMAGE_EXTS;
 
 /// The question to the vision model when the main model gets no pictures.
 pub const DESCRIBE_QUESTION: &str = "Это картинка, которую пользователь приложил к сообщению, а не снимок экрана. Опиши подробно, что на ней: предметы, люди, весь текст дословно, цифры, таблицы и графики. Не отвечай на вопросы о ней, только опиши.";
@@ -205,6 +205,16 @@ pub fn for_request(
         }
         let mut parts = Vec::new();
         for a in &attachments {
+            use crate::disclosure::{Need, Source};
+            let origin = Source::Attachment {
+                key: a.path.clone(),
+                name: a.name.clone(),
+            };
+            if m.needs.is_empty() {
+                m.needs.push(Need::text(Source::Conversation));
+            }
+            // Names and optional descriptions are part of the text payload.
+            m.needs.push(Need::text(origin.clone()));
             let file = root.and_then(|r| resolve(r, &a.path));
             match a.kind {
                 AttachmentKind::Image => {
@@ -222,6 +232,7 @@ pub fn for_request(
                     }
                     match file.and_then(|f| std::fs::read(f).ok()) {
                         Some(png) => {
+                            m.needs.push(Need::image(origin));
                             m.images.push(BASE64.encode(png));
                             parts.push(format!("[картинка: {}]", a.name));
                         }

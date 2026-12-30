@@ -26,6 +26,8 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(60);
 struct Registry {
     /// What is registered with Windows now.
     bound: HashMap<&'static str, Combo>,
+    flows: BTreeMap<u64, Combo>,
+    held: std::collections::BTreeSet<u64>,
     /// The settings page waits for a new combination: nothing is registered,
     /// so the keys reach the page.
     paused: bool,
@@ -40,7 +42,12 @@ impl Registry {
     /// Tells the tools which combinations are registered now: the keys she
     /// presses herself must never be one of them (decision 0030).
     fn publish(&self) {
-        let own: Vec<Combo> = self.bound.values().cloned().collect();
+        let own: Vec<Combo> = self
+            .bound
+            .values()
+            .chain(self.flows.values())
+            .cloned()
+            .collect();
         mika_tools::direct::set_own_hotkeys(&own);
     }
 }
@@ -185,6 +192,7 @@ pub fn register_all(app: &AppHandle, ctx: &Ctx) {
     for def in HOTKEYS {
         apply(app, ctx, def.id);
     }
+    sync_flows(app, ctx);
 }
 
 /// Gives the hotkeys back after a pause. Returns whether there was one.
@@ -302,6 +310,7 @@ pub struct HotkeyView {
 /// The settings page: every hotkey, the switches of the two actions and what they need.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HotkeysView {
+    desktop_stop: bool,
     hotkeys: Vec<HotkeyView>,
     /// The switch of dictation.
     dictation: bool,
@@ -352,11 +361,13 @@ fn rows(config: &Config, bound: &HashMap<&'static str, Combo>, paused: bool) -> 
 fn view_of(config: &Config, bound: &HashMap<&'static str, Combo>, paused: bool) -> HotkeysView {
     HotkeysView {
         hotkeys: rows(config, bound, paused),
+        desktop_stop: false,
         dictation: config.dictation.enabled,
         screen_ask: config.screen_ask.enabled,
         microphone: config.privacy.microphone_enabled,
         screen: config.privacy.screen_enabled,
-        stt_model: !config.voice.stt_model.trim().is_empty(),
+        stt_model: crate::app::recognition_mode(&config.voice)
+            != mika_core::conversation::Recognition::Unavailable,
     }
 }
 
@@ -365,7 +376,9 @@ pub fn view(ctx: &Ctx) -> HotkeysView {
         let registry = registry().lock();
         (registry.bound.clone(), registry.paused)
     };
-    view_of(&ctx.config.lock(), &bound, paused)
+    let mut view = view_of(&ctx.config.lock(), &bound, paused);
+    view.desktop_stop = ctx.session.orders.control_available();
+    view
 }
 
 #[tauri::command]
@@ -386,6 +399,14 @@ pub fn hotkeys_set(
     let new =
         mika_core::hotkeys::combo(&combo).map_err(|e| tr(&format!("hotkeys.err_{}", e.code())))?;
     let custom = ctx.config.lock().hotkeys.custom.clone();
+    if mika_core::flow_start::Book::new(&ctx.db)
+        .enabled()
+        .map_err(|_| tr("hotkeys.err_taken").replace("{combo}", &new.to_string()))?
+        .iter()
+        .any(|r| r.config.shortcut.as_deref() == Some(&new.to_string()))
+    {
+        return Err(tr("hotkeys.err_taken").replace("{combo}", &new.to_string()));
+    }
     if let Some(other) = owner(&new, &custom, id) {
         return Err(
             tr("hotkeys.err_same").replace("{action}", &tr(&format!("hotkeys.action.{other}")))
@@ -457,6 +478,7 @@ pub fn hotkeys_pause(app: AppHandle, ctx: CtxState<'_>, paused: bool) {
     for def in HOTKEYS {
         unbind(&app, def.id);
     }
+    sync_flows(&app, &ctx);
     // A page that went away without a word must not leave her without hotkeys.
     let ctx = ctx.inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -471,6 +493,88 @@ pub fn hotkeys_pause(app: AppHandle, ctx: CtxState<'_>, paused: bool) {
             }
         });
     });
+}
+
+/// Reconcile only changed flow registrations, on the same main thread as
+/// the built-ins. A retired callback must not start a new revision.
+pub fn sync_flows(app: &AppHandle, ctx: &Ctx) {
+    use mika_core::{flow_start::Book, hotkeys::combo};
+    let (current, paused) = {
+        let state = registry().lock();
+        (state.flows.clone(), state.paused)
+    };
+    let mut wanted = BTreeMap::new();
+    if !paused {
+        let custom = ctx.config.lock().hotkeys.custom.clone();
+        for rule in Book::new(&ctx.db).enabled().unwrap_or_default() {
+            if let Some(key) = rule.config.shortcut.and_then(|v| combo(&v).ok()) {
+                if owner(&key, &custom, "").is_none() {
+                    wanted.insert(rule.id, key);
+                }
+            }
+        }
+    }
+    for (id, key) in current {
+        if wanted.get(&id) == Some(&key) {
+            continue;
+        }
+        if app
+            .global_shortcut()
+            .unregister(key.accelerator().as_str())
+            .is_err()
+        {
+            // Retain the echo fence for a key we couldn't release.
+            log::warn!("workflow shortcut could not be released");
+            continue;
+        }
+        let mut state = registry().lock();
+        state.flows.remove(&id);
+        state.held.remove(&id);
+        state.publish();
+    }
+    for (id, key) in wanted {
+        if registry().lock().flows.contains_key(&id) {
+            continue;
+        }
+        if app
+            .global_shortcut()
+            .on_shortcut(key.accelerator().as_str(), move |app, _, event| {
+                flow_key(app, id, event.state() == ShortcutState::Pressed)
+            })
+            .is_ok()
+        {
+            let mut state = registry().lock();
+            state.flows.insert(id, key);
+            state.publish();
+        }
+    }
+}
+fn flow_key(app: &AppHandle, id: u64, pressed: bool) {
+    {
+        let mut state = registry().lock();
+        if !pressed {
+            state.held.remove(&id);
+            return;
+        }
+        if state.paused || !state.flows.contains_key(&id) || !state.held.insert(id) {
+            return;
+        }
+    }
+    if !mika_tools::direct::keys_pressed_recently() {
+        if let Some(ctx) = app.try_state::<Arc<Ctx>>() {
+            crate::flow_starts::shortcut(&ctx, id)
+        }
+    }
+}
+pub fn flow_conflicts(rules: &[mika_core::flow_start::Rule]) -> Vec<u64> {
+    let state = registry().lock();
+    rules
+        .iter()
+        .filter(|r| {
+            r.config.shortcut.is_some() && !state.paused && !state.flows.contains_key(&r.id)
+        })
+        .map(|r| r.id)
+        .collect()
 }
 
 #[cfg(test)]
@@ -720,6 +824,7 @@ mod tests {
         let json = serde_json::to_value(view_of(&Config::default(), &bound, false)).unwrap();
         for key in [
             "hotkeys",
+            "desktop_stop",
             "dictation",
             "screen_ask",
             "microphone",

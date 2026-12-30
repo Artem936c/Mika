@@ -1,6 +1,7 @@
 <script lang="ts">
   // How the chosen model stands and moves: rest pose, size on the desktop,
   // frame in the chat, the cursor and idle actions (decision 0040).
+  import { prefersReducedMotion } from 'svelte/motion';
   import { invoke } from '@tauri-apps/api/core';
   import { t } from '../i18n';
   import { model, type Look } from '../model/state.svelte';
@@ -39,28 +40,37 @@
     {/each}
   </div>
 
-  <div class="lbl">{t('persona.look_scale')}</div>
-  <div class="scale">
-    <input
-      type="range"
-      min="0.6"
-      max="1.6"
-      step="0.1"
-      value={model.look.scale}
-      aria-label={t('persona.look_scale')}
-      onchange={(ev) => save({ scale: Number(ev.currentTarget.value) })}
-    />
-    <span>{Math.round(model.look.scale * 100)}%</span>
-  </div>
-  <p class="lead">{t('persona.look_scale_lead')}</p>
-
-  <div class="chips">
-    <button class="tg" aria-pressed={model.look.idle_actions} class:on={model.look.idle_actions} onclick={() => save({ idle_actions: !model.look.idle_actions })}>
-      {t('persona.look_idle')}
-    </button>
-  </div>
-  {#if error}<p class="err">{error}</p>{/if}
 {/if}
+
+<div class="lbl">{t('persona.motion')}</div>
+<div class="scale">
+  <input type="range" data-motion-percent min="0" max="125" step="5" value={model.look.motion_percent}
+    aria-label={t('persona.motion')} onchange={(e) => save({ motion_percent: Number(e.currentTarget.value) })}/>
+  <span>{model.look.motion_percent}%</span>
+</div>
+<p class="lead">{t(prefersReducedMotion.current ? 'persona.motion_system' : 'persona.motion_note')}</p>
+
+<div class="lbl">{t('persona.look_scale')}</div>
+<div class="scale">
+  <input
+    type="range"
+    min="0.6"
+    max="1.6"
+    step="0.1"
+    value={model.look.scale}
+    aria-label={t('persona.look_scale')}
+    onchange={(ev) => save({ scale: Number(ev.currentTarget.value) })}
+  />
+  <span>{Math.round(model.look.scale * 100)}%</span>
+</div>
+<p class="lead">{t('persona.look_scale_lead')}</p>
+
+<div class="chips">
+  <button class="tg" aria-pressed={model.look.idle_actions} class:on={model.look.idle_actions} onclick={() => save({ idle_actions: !model.look.idle_actions })}>
+    {t('persona.look_idle')}
+  </button>
+</div>
+{#if error}<p class="err">{error}</p>{/if}
 
 <style>
   .chips {

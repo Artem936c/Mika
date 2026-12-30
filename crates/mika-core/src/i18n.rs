@@ -387,11 +387,11 @@ mod tests {
         assert_eq!(fill("{} { a } {a {{a}", &[("a", "x")]), "{} { a } {a {x");
         assert_eq!(
             tr_args_in(Lang::En, "chat.setup", &[("name", "Mika")]),
-            "For Mika to answer, set a provider and a key."
+            "Mika can run commands on this PC. Try “Mika, volume down”."
         );
         assert_eq!(
             tr_args_in(Lang::Ru, "chat.setup", &[("name", "Айри")]),
-            "Чтобы Айри отвечала, укажи провайдера и ключ."
+            "Айри выполняет команды на этом компьютере. Попробуй «Айри, тише»."
         );
         assert_eq!(
             placeholders("{min} и {what_1}, {} { x } {min}"),

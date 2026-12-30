@@ -1,3 +1,14 @@
+import {codeFixture} from './code';
+import {simultaneous} from './parallel';
+import type {Language} from '../lib/code/evidence';
+import {flowStartFixture} from './flowStarts';
+import {flowFixture,selectionPath,telegramPath} from './flows';
+import {replayFixture} from './replay';
+import {gameFixture} from './games';
+import {paperFixture} from './papers';
+import {editorFixture} from './paper-editor';
+import {demoFixture} from './demonstration';
+import {fakeBook,fakeTrial} from './widgetEditor';
 // Development-only preview without Tauri: open http://localhost:5173/?mock=chat
 // Scenarios: island, listen, think, speak, chat, cards, av, reminder, confirm, high, long, settings.
 // `&page=providers|permissions|tools|memory|extensions|voice|island|hotkeys|costs|journal|general` picks a settings page, `&timer` shows a countdown, `&narrow` hides the avatar column,
@@ -60,6 +71,12 @@
 // that go with them. On the tools page (`?mock=settings&page=tools`) the switch «Напарник в играх» asks before it turns
 // on; `&companion` has it on already, `&noscreen` has «Экран» off (turning on only explains, an enabled one says it waits).
 
+import {dayFixture} from './day';
+import {mockInbox} from './inbox';
+import {mockCounters} from './load';
+import {mockPlayers} from './player';
+import {demoReferences} from './reference';
+import {demoPlaces} from './places';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { clock } from '../lib/chat';
@@ -248,6 +265,7 @@ function costReport(models: MockLine[], from: string, to: string, main: string) 
 }
 /** A background job as the job board sends it. */
 interface MockJob {
+  mark?: import('../lib/bgjobs').Mark;
   id: number;
   kind: string;
   title: string;
@@ -595,7 +613,7 @@ function mockAutoSlot(emotion: string): MockSlot {
   return mixes[emotion];
 }
 
-function mockProfile(title: string) {
+export function mockProfile(title: string) {
   return {
     version: 1,
     format: 'vrm',
@@ -688,14 +706,65 @@ let mockSkills: MockSkill[] = [
 ];
 let skillOffers = true;
 
+import introForNote from '../../../crates/mika-tools/assets/mika-intro.ogg?inline';
+
 export async function install(scenario: string) {
   const params = new URLSearchParams(location.search);
+  let quiet = params.has('quiet');
+  const mailReview=mockInbox();
+  const chart=mockCounters();
+  const mixer=mockPlayers(params.has('mix'));
+  const reference=demoReferences(params.has('references'));
+  const places=demoPlaces(params.has('places'));
+  let homeInput: { name: string; source: string } | null = params.has('remembered') ? {name:'USB Audio',source:'voice'} : null;
+  let micState = params.has('lesson') ? 'point' : '';
+  let micInput = 'Headset';
+  let micSeq = 1;
+  const demonstration=demoFixture();
+  const game=gameFixture();
+  const paper=paperFixture();
+  const editor=editorFixture();
+  const flows=flowFixture();
+  type SelectionVersion=import('../lib/flows/model').Version;
+  let selectionSerial=0;
+  let selectionTicket:{id:string;handle:string;version?:SelectionVersion}|null=null;
+  function selectionPlan(version:SelectionVersion){
+    const heads=flows({action:'list'}) as import('../lib/flows/model').Head[];
+    if(!heads.some(h=>h.version.id===version.id&&h.version.revision===version.revision))throw new Error('stale');
+    const plan=selectionPath(flows({action:'read',version}) as import('../lib/flows/model').Flow);
+    if(!plan)throw new Error('stale');
+    return plan;
+  }
+  const replayTask=replayFixture(flows,params.get('lang')==='en');
+  const flowStarts=flowStartFixture(flows,params.has('triggerEvents'));
+  const personalWidgets=fakeBook(!params.has('oneScreen'));
+  let otherField=0;
+  let widgetEnabled = false;
+  let widgetIndex = 0;
+  let widgetPoll = 0;
+  const micChanged = () => emit('mika://ui', { action:'mic_lesson', available: !!micState });
+  let noteReady = params.has('note');
+  let noteId = 1;
+  let noteOrigin=String(noteId);
+  let telegramSerial=0;
+  let telegramTicket:{version:SelectionVersion;id:string;spent:boolean}|null=null;
+  function telegramPlan(version:SelectionVersion){
+    const heads=flows({action:'list'}) as import('../lib/flows/model').Head[];
+    if(!heads.some(h=>h.version.id===version.id&&h.version.revision===version.revision))throw 'stale';
+    const plan=telegramPath(flows({action:'read',version}) as import('../lib/flows/model').Flow);
+    if(!plan)throw 'stale';
+    return plan;
+  }
+  const tgInstruction='В Telegram полистай чаты без поиска, найди Алексея Новикова и отправь ему голосовое «Привет, я Мика и меня сильно прокачали»';
+  let noteText = 'Привет, я Мика и меня сильно прокачали';
   if (params.has('noskills')) mockSkills = [];
   if (params.has('nosuggest')) skillOffers = false;
   document.body.style.background =
     'radial-gradient(760px 520px at 16% 108%,#51308f 0,transparent 62%),radial-gradient(700px 520px at 88% 104%,#b0437f 0,transparent 60%),radial-gradient(900px 500px at 60% -10%,#16436e 0,transparent 62%),linear-gradient(#0c0f1c,#131022)';
   let state = 'idle';
+  let order = { task_id: 71, seq: 1, epoch: 1, title: 'Пролистать чаты Telegram', phase: 'doing', step_id: 2, windows: 1, focus: true };
   let lang = params.get('lang') === 'en' ? 'en' : 'ru';
+  const days=dayFixture(params.has('day'),lang==='en');
   let theme = params.get('theme') ?? 'violet';
   let accent = params.get('accent') ? `#${params.get('accent')!.replace('#', '').toLowerCase()}` : '';
   // Before the first-run screen is passed the name follows the language.
@@ -850,8 +919,9 @@ export async function install(scenario: string) {
   let activeModel = hasModel ? MOCK_MODEL_ID : '';
   const modelChanged = () => emit('mika://ui', { action: 'avatar_model_changed' });
   // `&persona=bold` moves her in the manner of that character (decision 0055).
-  let look = { pose: params.get('pose') ?? 'relaxed', scale: 1, frame: params.get('frame') ?? 'full', idle_actions: true, idle_motion: '', persona: params.get('persona') ?? 'caring' };
+  let look = { pose: params.get('pose') ?? 'relaxed', scale: 1, frame: params.get('frame') ?? 'full', idle_actions: true, motion_percent: 100, idle_motion: '', persona: params.get('persona') ?? 'caring' };
   // `&window` starts the preview as an ordinary window.
+  let onboarded=!params.has('welcome');
   let windowed = params.has('window');
   const ffmpeg = {
     downloaded: params.has('ffmpeg_dl'),
@@ -1010,6 +1080,12 @@ export async function install(scenario: string) {
       prices_at: costs.pricesAt,
     };
   };
+  let linkedPhase = params.has('linked') ? 'ready' : 'idle';
+  let savedLogin = params.has('savedLogin');
+  const personalState = () => ({
+    phase: linkedPhase, reason: null, remembered: savedLogin, qr: null,
+    account: linkedPhase === 'ready' ? '@demo_account' : null,
+  });
   const tg = { voice_in: params.has('tgvoice') || params.has('tgvoice_in'), voice_reply: params.has('tgvoice') };
   const tgView = () => ({
     enabled: true,
@@ -1039,6 +1115,7 @@ export async function install(scenario: string) {
     return 'on';
   };
   const hotkeysView = () => ({
+    desktop_stop: !params.has('no_stop'),
     hotkeys: HOTKEY_DEFAULTS.map(([id, combo]) => ({ id, combo: hk.custom[id] ?? combo, custom: id in hk.custom, status: hotkeyStatus(id) })),
     dictation: hk.dictation,
     screen_ask: hk.screenAsk,
@@ -1143,7 +1220,54 @@ export async function install(scenario: string) {
   const jobs = new Map<number, MockJob>();
   /** What a folder job has done so far: shown when it is stopped halfway. */
   const partial = new Map<number, { text: string; data: unknown }>();
-  const putJob = (job: MockJob) => {
+  const jobRows=new Map<number,unknown[]>();
+  let pinMode='back';
+  const pinActs:string[]=[];
+  if(params.get('view')==='desk'){
+    Object.assign(window,{pinActs});
+    window.addEventListener('mika-desk-test',e=>{
+      pinMode=(e as CustomEvent).detail;
+      void emit('mika://desk-refresh',{});
+    });
+  }
+  const fieldJob=params.get('runFixture');
+  let signalLost=false;
+  function tracked(job:MockJob) {
+    const mark={...job.mark,run:'dev-'+job.id,seq:(jobs.get(job.id)?.mark?.seq ?? 0)+1,updated_ms:Date.now()};
+    const rows=jobRows.get(job.id)??[];
+    rows.push({seq:mark.seq,updated_ms:mark.updated_ms,state:job.state,share:job.share,counts:mark.counts});
+    jobRows.set(job.id,rows);
+    return {...job,mark};
+  }
+  if(fieldJob) {
+    const run:MockJob={id:21,kind:'av_folder',state:'running',live:false,title:params.get('lang')==='en'?'Check media':'Проверка материалов',note:params.has('parallel')?'Festival.mov':'SECRET.mov',share:97,
+      mark:{run:'dev-21',seq:1,updated_ms:Date.now(),counts:{passed:47,failed:0,total:48}}};
+    jobs.set(21,tracked(run));
+    window.addEventListener('mika-job-test', e=>{
+      const cmd=(e as CustomEvent).detail;
+      const send=(job:MockJob)=>void emit('mika://event',{type:'bg_job_updated',job});
+      if(cmd==='gap'){
+        signalLost=true;
+        jobs.set(21,tracked(run));
+        const step=tracked({...run,share:99});
+        jobs.set(21,step);
+        send(step);
+      } else if(cmd==='complete'){
+        signalLost=false;
+        const failed=Number(fieldJob==='partial');
+        const step=tracked({...run,state:'done',share:100,note:undefined,mark:{...run.mark!,counts:{passed:48-failed,failed,total:48}}});
+        jobs.set(21,step);
+        send(step);
+      } else if(cmd==='late-error'){
+        send({...run,state:'failed'});
+      } else {
+        quiet=cmd==='call';
+        void emit('mika://ui',{action:'settings_changed'});
+      }
+    });
+  }
+  const putJob = (input: MockJob) => {
+    const job=tracked(input);
     jobs.set(job.id, job);
     emit('mika://event', { type: 'bg_job_updated', job });
     return job;
@@ -1220,6 +1344,69 @@ export async function install(scenario: string) {
   if (scenario === 'rec') {
     jobs.set(5, { id: 5, kind: 'screen_record', title: REC_TITLE, state: 'running', live: true, share: 0, note: '0:02 из 30:00' });
   }
+  let inboxSources = params.has('inbox') ? [
+    { provider: 'telegram', task_id: 7, serial: 3 },
+    { provider: 'outlook', task_id: 7, serial: 4 },
+  ] : [];
+  let staleFlow = params.has('flowstale');
+  const code = codeFixture(params);
+  const parallel = params.has('parallel')?simultaneous(params.get('lang')==='en'):null;
+  let projectKey = 0;
+  let projectMetadata: unknown = null;
+  let lastEscape = -Infinity, stopped = 0, stepAt = 0;
+  let lab = { key: 0, phase: 'idle', count: 0, stopped_at: null as number | null, escaped: false, synthetic_ignored: false, reply_denied: false, shared: false };
+  // Headless fixture only. The production window never intercepts Esc in JS.
+  if (scenario === 'control-lab') window.addEventListener('keydown', (e) => {
+    if (!['scrolling', 'paused'].includes(lab.phase) || e.repeat) return;
+    if (lab.shared) lab.phase = 'paused';
+    if (e.key !== 'Escape') return;
+    const now = performance.now();
+    if (now - lastEscape <= 600) {
+      stopped = now;
+      lab.stopped_at = lab.count;
+      lab.escaped = true;
+      lab.phase = 'waiting';
+      lastEscape = -Infinity;
+    } else lastEscape = now;
+  });
+  const flowSources = params.has('emptyflows') ? [] : [
+    ['instruction', 'Рабочий режим', 'ready', []],
+    ['skill', 'Подготовить рабочее место', 'ready', ['open_app', 'volume']],
+    ['instruction', 'Встреча', 'conflict', []],
+    ['skill', 'Встреча!', 'conflict', ['get_time']],
+    ['skill', 'Старый модуль', 'unavailable', [null]],
+    ['history', '', 'ready', ['open_app', 'get_time']],
+    ['history', '', 'ready', ['open_app', 'volume']],
+  ].map(([kind, name, state, steps], i) => ({
+    kind, name, state, linked: params.has('linkedproblem') && (i === 3 || i === 4), revision: 1, source_no: i + 1,
+    captured_at: kind === 'history' ? 1798452000000 - i * 240000 : null,
+    version_key: 'source' + i, parameter_count: i === 1 ? 1 : 0,
+    steps: (steps as (string | null)[]).map((tool,n) => ({ tool, parameters: i === 1 && n === 0 ? [1] : [] })),
+  }));
+  let cloudBlocked = false;
+  let grant = params.has('grant');
+  const cloudStatus = () => ({
+    blocked: cloudBlocked, declined: 0,
+    grants: grant ? [{ provider: 'openai · https://model.test', source: 'документ «Отчёт»', kind: 'text' }] : [],
+  });
+  const askForTransfer = () => {
+    const assessment = {
+      permission: 'cloud', level: 'medium', summary: 'Разрешить передачу модели?',
+      target: 'openai · https://model.test\nТекст · документ «Отчёт»',
+      reason: 'Только этот источник и тип данных. Разрешение на управление компьютером запрашивается отдельно.',
+      scope: '',
+    };
+    setState('awaiting_confirm');
+    send({ type: 'confirm_requested', id: 3, tool: 'cloud_disclosure', assessment, allow_always: false, timeout_s: 60 });
+  };
+  if(scenario==='home'){
+    window.addEventListener('mika-home-test',e=>{
+      if((e as CustomEvent).detail==='incoming') askForTransfer();
+      else void emit('mika://ui',{action:'voice_draft',text:'проверку'});
+    });
+  }
+  const savedRecipes:import('../lib/selection').Recipe[]=[];
+  let spellings: { heard: string; written: string }[] = [];
   mockIPC(
     (cmd, args) => {
       const a = (args ?? {}) as Record<string, unknown>;
@@ -1230,13 +1417,227 @@ export async function install(scenario: string) {
           return false;
         case 'set_quick_commands':
           return null;
+        case 'inbox_attention':return;
+        case 'inbox_review':return mailReview(a.request as import('../lib/widgets/inbox').InboxRequest,quiet);
+        case 'inbox_original':return mailReview({action:'status'},quiet)?.view.rows.find(r=>r.id===a.id)?.text??'';
+        case 'load_widget':return chart(a.request as import('../lib/widgets/load').Measurement,quiet);
+        case 'music_sessions':return mixer.read();
+        case 'music_action':{
+          if(mixer.change(a as Parameters<typeof mixer.change>[0])){
+            quiet=true;
+            void emit('mika://ui',{action:'settings_changed'});
+          }
+          return null;
+        }
+        case 'reference_widget':return reference(a as Parameters<typeof reference>[0]);
+        case 'desk_profile':return places.settings(a.request as import('../lib/widgets/places').Setting,quiet);
+        case 'desk_places':return places.request(a.request as import('../lib/widgets/places').Action,quiet);
+        case 'day_widget':
+          if(quiet)throw 'busy';
+          return days(a.action as import('../lib/widgets/day').DayAction,Number(a.buffer??5));
+        case 'selection_recipes':{
+          if (a.name) savedRecipes.push({id:savedRecipes.length+1, name:String(a.name), operation:a.operation as import('../lib/selection').Transform});
+          return savedRecipes;
+        }
+        case 'selection_action': {
+          selectionTicket=null;
+          const version=a.version as SelectionVersion|undefined;
+          const plan=version?selectionPlan(version):null;
+          const id=String(a.id);
+          if(!version&&id!=='81'&&!String(a.action).startsWith('skill/'))throw new Error('Выделение изменилось.');
+          const local=a.action==='compact_local'||String(a.action).startsWith('skill/');
+          if(a.action==='explain'){
+            send({ type:'assistant_text', text:'Это просьба прислать акт.' });
+            return null;
+          }
+          const loss=params.has('loss')&&a.action==='shorter';
+          const text=version?(loss?'Всего 444 ₽.':'Сейчас сумма 12 345 ₽.'):local?'Текст без пробелов.':'Пришлите акт за октябрь до пятницы.';
+          const handle=!loss&&(!plan||!!plan.apply)?String(++selectionSerial):null;
+          if(handle)selectionTicket={id,handle,version};
+          return {text,preview_id:handle,can_replace:!!handle,local,facts_changed:loss};
+        }
+        case 'selection_paste': {
+          if(!selectionTicket||selectionTicket.id!==a.id||selectionTicket.handle!==a.preview||quiet)throw new Error('stale');
+          const {version}=selectionTicket;
+          selectionTicket=null;
+          if(version)selectionPlan(version);
+          if (params.has('changed')) throw new Error('Выделение изменилось. Выдели текст заново.');
+          return null;
+        }
+        case 'selection_clear':
+          if(selectionTicket?.id===a.id)selectionTicket=null;
+          return null;
+        case 'order_snapshot':return quiet?null:parallel?.snapshot()??{seq:0,orders:[]};
+        case 'task_route':return quiet?null:parallel?.select(a)??null;
+        case 'active_orders':
+          return [];
+        case 'order_action': {
+          if(parallel)return parallel.act(a);
+          if (scenario !== 'control' || order.task_id !== a.taskId || order.phase === 'stopped') return false;
+          if (order.epoch !== a.epoch && !(a.action === 'cancel' && order.phase === 'paused' && Number(a.epoch)+1 === order.epoch)) return false;
+          if (a.action === 'resume' && (params.has('changed') || order.phase !== 'paused')) return false;
+          const phase = a.action === 'cancel' ? 'stopped' : a.action === 'pause' ? 'paused' : 'checking';
+          order = { ...order, seq: order.seq + 1, epoch: order.epoch + 1, phase,
+                   windows: phase === 'stopped' ? 0 : 1, focus: phase !== 'stopped' };
+          void emit('mika://event', { type: 'order_updated', order });
+          if (phase === 'stopped') void emit('mika://event', { type: 'state_changed', to: 'idle' });
+          return true;
+        }
         case 'get_state':
           return state;
+        case 'mic_profile': return { quiet, home: homeInput };
+        case 'mic_preference': {
+          if (a.action === 'remember') homeInput = {name:String(a.name),source:'settings'};
+          if (a.action === 'forget') homeInput = null;
+          if (a.action === 'quiet' || a.action === 'resume') quiet = a.action === 'quiet';
+          if(a.action==='resume')mixer.resume();
+          if (a.action === 'explain' || a.action === 'home') {
+            micSeq++;
+            micState = 'point';
+            void micChanged();
+          }
+          return true;
+        }
+        case 'mic_hint': return a.revision === micSeq && micState === 'point';
+        case 'mic_lesson':
+          return micState ? { revision:micSeq, allowed:true, action:micState, devices:['Headset','USB Audio'],
+            selected:micInput, target:'USB Audio', quiet, home:homeInput, levels:micState === 'verified' ?
+              Array.from({length:40},(_,i)=>Math.round(28+31*Math.sin(i*.8)**2+20*Math.cos(i*.2))) : [] } : null;
+        case 'mic_action': {
+          if (micSeq !== a.revision) return false;
+          const id = ++micSeq;
+          if (a.action === 'close') micState = '';
+          if (a.action === 'choose') {micInput=String(a.name);micState='ready';}
+          if (a.action === 'refresh') micState='point';
+          if (a.action === 'next' || a.action === 'retry') {
+            micState='measure';
+            micInput='USB Audio';
+            setTimeout(()=>{
+              if (micSeq===id) {micState=params.has('flat')?'no_signal':'verified';micSeq++;void micChanged();}
+            },550);
+          }
+          void micChanged();
+          return true;
+        }
+        case 'target_grid_frame': {
+          const mode = params.get('mode') || 'grid';
+          const display = { id: 2, x: -1920, y: 0, w: 1920, h: 1080, scale: 1.5, generation: 15 };
+          const tags = mode === 'fragment' ? [{ n: 1, x: -1540, y: 100, w: 900, h: 450 }]
+            : mode === 'scroll' ? [{n:1,x:-1710,y:150,w:600,h:720},{n:2,x:-1080,y:150,w:870,h:720}]
+            : Array.from({ length: mode === 'numbers' || mode === 'fields' ? 4 : mode === 'arrow' ? 1 : 0 },
+            (_, i) => ({ n: i + 1, x: -1630 + 218 * i, y: 270, w: 192, h: 68 }));
+          return { display, mode, generation: 15, path: [...(params.get('path') || '')].map(Number),
+            point: mode === 'point' ? { x: -1387, y: 780 } : null, tags };
+        }
+        case 'flow_starts':return flowStarts(a.request);
+        case 'replay_verify':return replayTask({...a,action:'verify'});
+        case 'replay_task':return replayTask(a.request);
+        case 'flow_cancel':return null;
+        case 'flow_execute':{
+          const flow=flows({action:'read',version:a.version}) as import('../lib/flows/model').Flow;
+          const valueInput=Object.values(a.answers as Record<string,string>)[0]??flow.params[0]?.preset??'';
+          const values=valueInput.split(';').map(s=>Number(s.trim().replace(',','.')));
+          const value=String(values?.reduce((left,right)=>left+right,0)??0);
+          const result={ok:true,steps:[{address:'s1',version:a.version,data:{kind:'sum',count:values.length,value},success:true},
+            {address:'s2',version:a.version,data:{kind:'shown'},success:true}]};
+          return a.wait?wait(900).then(()=>result):result;
+        }
+        case 'flow_library':{
+          const result=flows(a.request);
+          if(['save','restore','delete'].includes((a.request as {action:string}).action))void emit('mika://ui',{action:'flow_changed'});
+          return result;
+        }
+        case 'flow_dictate':return a.action==='start'?(params.has('telegramFixture')?tgInstruction:'Собери отчёт за март'):null;
+        case 'demonstration':return demonstration(a.request);
+        case 'personal_widgets':return personalWidgets(a.request);
+        case 'widget_design':return fakeTrial(a.request);
+        case 'widget_dictate':return a.action==='start'?{button:'journal'}:null;
+        case 'widget_verify':return false;
+        case 'widget_windows':
+          return {available:!quiet,pixels:!params.has('noCrop'),windows:quiet?[]:[{token:813, title:'Тестовый рендер', process:'Studio.exe'}]};
+        case 'widget_forget': return null;
+        case 'widget_open':
+          if (a.token!==813) throw Error('invalid choice');
+          widgetEnabled=true; otherField=0; widgetIndex=0; widgetPoll=0;
+          return 819;
+        case 'widget_field': {
+          const r=a.request as {action:string;number?:number};
+          if (r.action==='stop') widgetEnabled=false;
+          if (!widgetEnabled || quiet || a.task!==819) return {state:'stopped'};
+          if (r.action==='choose') widgetIndex=r.number || 0;
+          if (r.action==='add_numbers') { otherField=params.has('duplicate')&&widgetPoll?0:widgetIndex; widgetIndex=0; widgetPoll=0; }
+          if (r.action==='numbers') { otherField=0; widgetIndex=0; widgetPoll=0; }
+          if (r.action==='draw'||r.action==='add_draw') return {state:'drawing',data:15};
+          if (!widgetIndex) return {state:'numbers',data:{display:2,generation:15,fields:['percent','percent','status']}};
+          if (r.action==='sample') widgetPoll++;
+          if(otherField&&((widgetIndex===3)!==(otherField===3)))return {state:'combined',data:{values:[{kind:'percent',amount:47},{kind:'status',amount:'running'}],missing:[]}};
+          if (params.has('duplicate') && widgetPoll) return {state:'needs_field'};
+          return {state:'reading',data:widgetIndex===3?{kind:'status',amount:'error'}:
+            {kind:'percent',amount:widgetIndex===1 ? (widgetPoll===0?47:widgetPoll===1?48:100) : 12}};
+        }
+        case 'widget_fragment':
+          window.dispatchEvent(new CustomEvent('mock-fragment', { detail: a }));
+          return null;
+        case 'target_grid_painted':
+          return a.generation === 15;
+        case 'telegram_open':{
+          if(quiet)throw 'blocked';
+          const version=a.version as SelectionVersion;
+          telegramPlan(version);
+          telegramTicket={id:String(++telegramSerial),version,spent:false};
+          return telegramTicket.id;
+        }
+        case 'telegram_preview':{
+          if(quiet||!telegramTicket||telegramTicket.id!==a.ticket||telegramTicket.spent)throw 'stale';
+          const {version}=telegramTicket;
+          if(!telegramPlan(version).send)throw 'input';
+          if(a.original===tgInstruction)return {version,contact:'Алексея Новикова',phrase:'Привет, я Мика и меня сильно прокачали'};
+          if(a.original==='В Телеграме без поиска найди Нину Орлову и отправь ей голосовое со словами Буду в семь.')
+            return {version,contact:'Нину Орлову',phrase:'Буду в семь.'};
+          throw 'input';
+        }
+        case 'telegram_close':
+          if(telegramTicket?.id===a.ticket)telegramTicket=null;
+          return null;
+        case 'telegram_execute':return (async()=>{
+          if(quiet||!telegramTicket||telegramTicket.id!==a.ticket||telegramTicket.spent)throw 'stale';
+          const {version}=telegramTicket;
+          const path=telegramPlan(version);
+          const input=a.input as import('../lib/flows/telegram').Input;
+          if(path.send?(input.kind!=='instruction'||input.original!==tgInstruction):
+             path.voice?input.kind!=='draft':input.kind!=='find')throw 'input';
+          telegramTicket.spent=true;
+          let status=path.send?'sent':path.voice?'draft':'verified';
+          const simulated=params.get('telegramFixture');
+          if(simulated==='slow')await wait(1500);
+          if(!telegramTicket||telegramTicket.id!==a.ticket||quiet)throw 'stopped';
+          telegramPlan(version);
+          if(['unknown','choose','occupied','unbound','recheck','limit'].includes(simulated??''))status=simulated!;
+          let note:string|null=null;
+          if(status==='draft'||status==='unbound'){
+            noteText=input.kind==='draft'?input.phrase:'Привет, я Мика и меня сильно прокачали';
+            noteReady=true;note=noteOrigin=String(++noteId);
+            void emit('mika://ui',{action:'voice_note',available:true});
+          }
+          return {version,status,scrolls:Math.min(path.limit,4),note,message:''};
+        })();
+        case 'voice_note_preview':
+          return noteReady&&!quiet&&(!a.origin||a.origin===noteOrigin) ? { id: noteId, recipient: 'Алексей Новиков', account: '@owner', text: noteText, millis: 4200, opus: introForNote.split(',')[1] } : null;
+        case 'voice_note_retake':
+          if (a.id !== noteId || !noteReady || typeof a.text !== 'string' || !a.text.trim()) return false;
+          noteText = a.text;
+          noteId++;
+          return true;
+        case 'voice_note_discard':
+          if (a.id !== noteId || !noteReady) return false;
+          noteReady = false;
+          return true;
         case 'get_emotion':
           return 'neutral';
         case 'get_history':
           return structuredClone(findConversation(openConversation)?.history ?? []);
         case 'send_message': {
+          if(!quiet&&!mockFiles.length&&parallel?.prompt(String(a.text)))return true;
           // No reply comes; the message goes into the open conversation of the list.
           const c = findConversation(openConversation);
           const files = mockFiles.map(({ kind, name }) => ({ kind, name }));
@@ -1311,9 +1712,21 @@ export async function install(scenario: string) {
           if (![7, 30, 90, 365, 0].includes(Number(a.days))) throw `unknown choice: ${a.days}`;
           keepDays = Number(a.days);
           return null;
+        case 'desk_frame':
+          if(pinMode==='quiet') return {key:'runs',status:'masked',headline:'',lines:[]};
+          if(pinMode==='bad') return {key:'runs',status:'broken',headline:'PRIVATE',lines:[]};
+          return {key:'runs',status:'live',headline:lang==='en'?'Project build':'Проверка проекта',lines:[lang==='en'?'47 of 48':'Готово 47 из 48'],progress:97};
+        case 'desk_gesture':
+          pinActs.push(String(a.action));
+          return null;
+        case 'desk_sync': {
+          window.dispatchEvent(new CustomEvent('mika-pins',{detail:a.rows}));
+          return null;
+        }
         case 'get_ui_settings':
           return {
             name,
+            on_call: quiet,
             speak_replies: true,
             microphone_enabled: params.has('mic'),
             screen_enabled: false,
@@ -1321,14 +1734,15 @@ export async function install(scenario: string) {
             avatar_in_island: inIsland,
             avatar_on_desktop: onDesktop,
             windowed,
-            onboarded: !params.has('welcome'),
+            onboarded,
           };
         case 'get_update_info':
           return {
-            current: '0.2.0-pre.1',
+            current: '1.0.0-rc.1',
             manifest_url: params.has('own_update') ? 'https://example.com/mika-update.json' : '',
-            default_url: 'https://raw.githubusercontent.com/Artem936c/Mika/main/updates/latest.json',
-            check_at_start: true,
+            default_url: '',
+            automatic_checks_allowed: false,
+            check_at_start: false,
             available: params.has('update') ? { version: '0.3.0', notes: 'Перетаскивание островка\nАктивационная фраза' } : null,
           };
         case 'check_update':
@@ -1398,6 +1812,24 @@ export async function install(scenario: string) {
             model: 'mistralai/mistral-nemo',
             has_key: !params.has('nokey'),
           };
+        case 'inbox_sources': return inboxSources;
+        case 'revoke_inbox_source':
+          inboxSources = inboxSources.filter(s => s.task_id !== a.taskId || s.serial !== a.serial);
+          return;
+        case 'cloud_status': return cloudStatus();
+        case 'set_cloud_access':
+          cloudBlocked = !a.ask;
+          grant = false;
+          return cloudStatus();
+        case 'finish_onboarding':
+          onboarded=true;
+          return;
+        case 'answer_confirm':
+          if (scenario==='home') {
+            void send({type:'confirm_resolved',id:a.id});
+            setState('idle');
+          }
+          return;
         case 'test_provider':
           return 420;
         case 'list_rules':
@@ -1418,7 +1850,7 @@ export async function install(scenario: string) {
           ];
         case 'get_general_settings':
           return {
-            version: '0.2.0-pre.1',
+            version: '1.0.0-rc.1',
             autostart: false,
             shortcut: 'Ctrl+Alt+M',
             selection_shortcut: 'Ctrl+Alt+X',
@@ -1533,6 +1965,14 @@ export async function install(scenario: string) {
         case 'clear_costs':
           costs.empty = true;
           return costsView();
+        case 'bg_jobs_snapshot':
+          if (signalLost) throw new Error('offline');
+          return {quiet, jobs:quiet?[]:[...jobs.values()]};
+        case 'bg_job_journal': {
+          const job=jobs.get(Number(a.id));
+          if (quiet || !job || job.mark?.run!==a.run) return null;
+          return {id:job.id, run:a.run, omitted:0, points:jobRows.get(job.id)};
+        }
         case 'bg_jobs_list':
           return [...jobs.values()].filter((j) => j.state === 'queued' || j.state === 'running' || j.state === 'stopping');
         case 'bg_job_stop': {
@@ -1562,6 +2002,22 @@ export async function install(scenario: string) {
           research.minutes = Number(a.maxMinutes);
           research.tokens = Number(a.maxTokens);
           return researchView();
+        }
+        case 'cancel_document_review': return true;
+        case 'game_task':return game(a);
+        case 'paper_task':return paper(a);
+        case 'editor_task':return editor(a);
+        case 'review_documents': {
+          const base = { role: 'source', bytes: 14320, version: '0123456789abcdef'.repeat(4),
+            total_parts: 1, units: 14, parts: [{ label: 'Апрель', units: 14, skipped: null }], skips: [] };
+          const report = [
+            { ...base, name: 'Смета.xlsx', kind: 'xlsx' },
+            { ...base, name: 'Акты за апрель.pdf', kind: 'pdf', bytes: 186400, total_parts: 60, units: 60,
+              parts: Array.from({ length: 60 }, (_, i) => ({ label: 'стр. ' + (i + 1), units: 1, skipped: null })),
+              skips: ['page_limit'] },
+            { ...base, name: 'Сверка.docx', kind: 'docx', units: 0, total_parts: 0, parts: [], skips: ['protected'] },
+          ];
+          return params.has('slowdocs') ? new Promise(resolve => setTimeout(() => resolve(report), 460)) : report;
         }
         case 'get_rhythm_settings':
           return {
@@ -1611,6 +2067,99 @@ export async function install(scenario: string) {
           };
         case 'test_embedding':
           return 1536;
+        case 'unlink_flow_source': {
+          const item = flowSources.find(row => row.version_key === a.versionKey);
+          if (!item?.linked) return false;
+          item.linked = false;
+          if (item.state === 'linked') item.state = 'ready';
+          return true;
+        }
+        case 'open_control_lab':
+          window.open('?mock=control-lab&view=control-lab', '_blank');
+          return;
+        case 'control_lab': {
+          if (params.has('unavailable')) throw 'Проверка недоступна';
+          const now = performance.now();
+          if (a.action === 'start') {
+            lastEscape = -Infinity;
+            stepAt = now;
+            lab = { key: lab.key + 1, phase: 'scrolling', count: 0, stopped_at: null, escaped: false, synthetic_ignored: true, reply_denied: false, shared: Boolean(a.shared) };
+          } else if (Number(a.key) !== lab.key) throw 'closed';
+          if (a.action === 'resume') { lab.phase = 'scrolling'; stepAt = now; }
+          if (a.action === 'cancel') lab.phase = 'cancelled';
+          if (lab.phase === 'scrolling' && now - stepAt >= 260) {
+            stepAt = now;
+            lab.count++;
+            if (lab.count === 48) lab.phase = 'finished';
+          }
+          if (lab.phase === 'waiting' && now - stopped >= 1250) {
+            lab.phase = 'passed'; lab.reply_denied = true;
+          }
+          return structuredClone(lab);
+        }
+        case 'project_exercise':
+          projectKey = Number(a.key);
+          projectMetadata=code.open(a.language as Language);
+          return projectMetadata;
+        case 'project_checks':
+          if (projectKey !== Number(a.key)) throw 'revoked';
+          if((a.request as {action:string}).action==='resume') return projectMetadata;
+          {
+            const response=code.respond(a.request);
+            if(parallel&&typeof response==='number'&&(a.request as {action:string}).action==='begin'){
+              putJob(parallel.start(response));
+            }
+            return response;
+          }
+        case 'review_project': {
+          code.reset();
+          projectKey = Number(a.key);
+          const sample = { encoding: 'utf8', lines: 'crlf', bytes: 763, sha256: '93845dd7bc889001'.repeat(4) };
+          const roots = [String.raw`D:\Код\Mika`];
+          const exclusions = a.exclude ? [roots[0] + '\\finance'] : [];
+          const files = ['src/main.rs', 'src/lib.rs', 'Cargo.toml', 'notes.txt'].map((path, id) => ({
+            id, path, root: 0, disk: sample, active: id === 1 ? { ...sample, sha256: '4e308bc5ad24778f'.repeat(4) } : sample,
+            editor: id === 1 ? 17 : null,
+            vcs: { disk: id === 0 ? 'modified' : 'unchanged', staged: id === 2, index_blob: '53c86d0213cea58', head_blob: '7a9d265b43e65ba' }
+          }));
+          const skips = [{ root: 0, path: 'target', reason: 'generated' }, { root: 0, path: 'src/deps', reason: 'linked' },
+            { root: 0, path: null, reason: 'private' }, ...(a.exclude ? [{ root: 0, path: 'finance', reason: 'excluded' }] : [])];
+          const view = { task_id: 17, epoch: 1, roots, exclusions, files, complete: false, bytes: 3052, skip_count: skips.length, skips,
+            git: [{ branch: 'dev-1.0.0', state: 'ready', head: '6a4d316bc28af051', index_version: '7c8111d1069ae4f1', deleted: [{ path: 'old.rs', staged: true }] }] };
+          projectMetadata=view;
+          return params.has('slowproject') ? new Promise(resolve => setTimeout(() => resolve(view), 620)) : view;
+        }
+        case 'project_is_open': return projectKey === Number(a.key);
+        case 'close_project':
+          if (projectKey !== Number(a.key)) return false;
+          projectKey = 0;
+          code.reset();
+          projectMetadata=null;
+          return true;
+        case 'project_excerpt': {
+          if (projectKey !== Number(a.key)) throw 'revoked';
+          if (params.has('revokedproject')) {
+            projectKey = 0;
+            return new Promise(resolve => setTimeout(() => resolve({ text: 'LATE_RESPONSE', truncated: false }), 90));
+          }
+          const text = [
+            'use mika::App;\n\nfn main() {\n    let app = App::local();\n    app.run();\n}\n',
+            'pub fn hello() -> String {\n    String::from("Привет, я Мика!")\n}\n',
+            '[package]\nname = "mika"\nversion = "0.7.0-dev"\n',
+            'Проверить работу без ключа.',
+          ][Number(a.file)];
+          return { text, truncated: false };
+        }
+        case 'preview_flow_sources': return structuredClone(flowSources);
+        case 'link_flow_sources': {
+          if (staleFlow) {
+            staleFlow = false;
+            throw new Error('Список источников изменился. Обнови просмотр и проверь выбор.');
+          }
+          const rows = flowSources.filter(s => (a.selected as string[]).includes(s.version_key) && s.state === 'ready');
+          rows.forEach(s => { s.linked = true; s.state = 'linked'; });
+          return rows.length;
+        }
         case 'list_commands':
           return [{ id: 1, name: 'Рабочий режим', prompt: 'Открой Блокнот, калькулятор и сайт почты' }];
         case 'list_skills':
@@ -1669,6 +2218,19 @@ export async function install(scenario: string) {
             { name: 'remote', command: '', args: [], url: 'https://mcp.example.com/mcp', has_token: true, enabled: true, tools: 4, error: null },
             { name: 'broken', command: 'nope', args: [], url: '', has_token: false, enabled: true, tools: null, error: 'сервер «broken» закрылся' },
           ];
+        case 'personal_telegram_status':
+          return personalState();
+        case 'personal_telegram_connect':
+          savedLogin = a.remember === true;
+          linkedPhase = params.has('twoStep') ? 'password' : 'ready';
+          return personalState();
+        case 'personal_telegram_password':
+          linkedPhase = 'ready';
+          return true;
+        case 'personal_telegram_disconnect':
+          linkedPhase = 'idle';
+          savedLogin = false;
+          return personalState();
         case 'get_telegram':
           return tgView();
         case 'set_telegram_voice':
@@ -1679,6 +2241,12 @@ export async function install(scenario: string) {
           return 'mika_home_bot';
         case 'get_media_providers':
           return { vision_model: '', image_base_url: '', image_model: '', has_image_key: false };
+        case 'set_conversation':
+          return null;
+        case 'edit_spelling':
+          spellings = spellings.filter(w => w.heard !== a.heard);
+          if (a.written) spellings.push({ heard: String(a.heard), written: String(a.written) });
+          return spellings;
         case 'get_voice_settings':
           return {
             speak_replies: true,
@@ -1724,6 +2292,11 @@ export async function install(scenario: string) {
               params.has('vosk'),
             ),
             follow_up: true,
+            local_recognition: false,
+            tiny_asr: false,
+            tiny_installed: true,
+            continuous: false,
+            spellings,
             quick: !params.has('noquick'),
             duck_media: true,
             tts_style: '',
@@ -1741,7 +2314,7 @@ export async function install(scenario: string) {
         case 'test_microphone':
           return 'какая сегодня погода';
         case 'problem_report':
-          return 'Mika 0.2.0-pre.1\nProvider: openai · https://routerai.ru/api/v1 · mistralai/mistral-nemo\n\n--- log ---\n[INFO] Mika starting';
+          return 'Mika 1.0.0-rc.1\nProvider: openai · https://routerai.ru/api/v1 · mistralai/mistral-nemo\n\n--- log ---\n[INFO] Mika starting';
         case 'load_picture':
           return 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="#51308f"/><circle cx="160" cy="100" r="60" fill="#ff7eb6"/></svg>');
         case 'hotkeys_get':
@@ -2033,6 +2606,7 @@ export async function install(scenario: string) {
         break;
       case 'chat':
         click('.iw');
+        if (params.has('lesson')) break; // a second order would interrupt the guide
         await wait(700);
         send({ type: 'user_text', text: 'Какая на улице погода?' });
         setState('thinking');
@@ -2172,9 +2746,21 @@ export async function install(scenario: string) {
         setState('idle');
         break;
       case 'selection':
-        emit('mika://ui', { action: 'selection', text: 'Добрый день! Прошу прислать акт сверки за октябрь до пятницы.', app: 'outlook.exe' });
+        emit('mika://ui', { action: 'selection', id: '81', text: params.has('loss')?'Добрый день! Прошу прислать акт на 23 500 ₽ за октябрь до пятницы.':'Добрый день! Прошу прислать акт сверки за октябрь до пятницы.', app: 'outlook.exe' });
         await wait(700);
         send({ type: 'notification', app: 'Telegram', title: 'Аня Смирнова', text: 'Ты будешь на созвоне в шесть?' });
+        break;
+      case 'control':
+        click('.iw');
+        await wait(650);
+        send({ type: 'user_text', text: 'Полистай чаты Telegram без поиска и найди Алексея Новикова.' });
+        setState('thinking');
+        send({ type: 'order_updated', order });
+        send({ type: 'task_updated', task: { title: order.title, steps: [
+          { text: 'Открыть выбранное окно', status: 'done' },
+          { text: 'Пролистать список чатов без поиска', status: 'active' },
+          { text: 'Сверить имя и аккаунт', status: 'pending' },
+        ] } });
         break;
       case 'task': {
         click('.iw');
@@ -2555,6 +3141,68 @@ export async function install(scenario: string) {
         send({ type: 'confirm_requested', id: 1, tool: 'deep_search', assessment, allow_always: assessment.level !== 'high', timeout_s: 60 });
         break;
       }
+      case 'documentsaccess': {
+        if (params.has('inchat')) {
+          click('.iw');
+          await wait(700);
+        }
+        const assessment = {
+          permission: 'documents', level: 'medium',
+          summary: 'Поискать в документах',
+          target: String.raw`D:\Отчёты\2026\Декабрь`,
+          reason: 'До конца поручения Мика сможет читать документы в этой папке и её подпапках. Доступ к облаку настраивается отдельно.',
+          scope: '*',
+        };
+        setState('awaiting_confirm');
+        send({ type: 'confirm_requested', id: 1, tool: 'docs_search', assessment, allow_always: false, timeout_s: 60 });
+        break;
+      }
+      case 'inboxaccess': {
+        if (params.has('inchat')) {
+          click('.iw');
+          await wait(700);
+        }
+        const assessment = {
+          permission: 'inbox', level: 'medium',
+          summary: 'Показать во «Входящих» чат «Алексей Новиков» аккаунта «Работа»?',
+          target: 'Telegram',
+          reason: 'Только чтение до паузы или конца поручения. Можно отозвать в разрешениях.',
+          scope: '*',
+        };
+        setState('awaiting_confirm');
+        send({ type: 'confirm_requested', id: 1, tool: 'inbox_read', assessment, allow_always: false, timeout_s: 60 });
+        break;
+      }
+      case 'cloudaccess':
+        if (params.has('inchat')) {
+          click('.iw');
+          await wait(700);
+        }
+        askForTransfer();
+        break;
+      case 'windowaccess':
+      case 'focusaccess': {
+        if (params.has('inchat')) {
+          click('.iw');
+          await wait(700);
+        }
+        const focus = scenario === 'focusaccess';
+        const tool = focus ? 'desktop_focus' : 'ui_read';
+        const assessment = {
+          permission: focus ? 'focus' : 'window',
+          level: focus ? 'medium' : 'low',
+          summary: focus ? 'Разрешить мышь, клавиатуру и переключение окон?' : 'Прочитать окно',
+          target: 'Telegram · Telegram.exe',
+          reason: focus
+            ? 'Для прокрутки нужна мышь. Твой ввод поставит меня на паузу. Дважды Esc — остановить.'
+            : 'Разрешить работу только в этом окне до конца поручения. Для мыши и фокуса спрошу отдельно.',
+          scope: 'telegram.exe',
+        };
+        send({ type: 'user_text', text: 'Полистай чаты Telegram без поиска.' });
+        setState('awaiting_confirm');
+        send({ type: 'confirm_requested', id: 1, tool, assessment, allow_always: false, timeout_s: 60 });
+        break;
+      }
       case 'confirm':
       case 'sysinfo':
       case 'high':
@@ -2583,8 +3231,9 @@ export async function install(scenario: string) {
         await wait(500);
         const page =scenario === 'journal' ? 'journal' : params.get('page');
         if (page) {
-          const pages = ['persona', 'providers', 'permissions', 'tools', 'memory', 'extensions', 'voice', 'island', 'hotkeys', 'costs', 'journal', 'general'];
+          const pages = ['persona', 'providers', 'permissions', 'tools', 'project', 'memory', 'extensions', 'voice', 'island', 'hotkeys', 'costs', 'journal', 'general'];
           click(`.side nav button:nth-child(${pages.indexOf(page) + 1})`);
+          if (params.has('ask')) askForTransfer();
         }
         break;
       }

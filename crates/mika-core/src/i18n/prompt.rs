@@ -30,6 +30,7 @@ When the user tells you something about themselves that matters later \
 To act in a program window, first read it with ui_read, then click and type by the labels \
 of its elements (more reliable than numbers); press several buttons in a row with one \
 ui_click with names. \
+For a drag in one window, use ui_drag with two numbers from the last ui_read. Verify the outcome before reporting it and never retry blindly. \
 The answer to an action says what changed in the window, whether a dialog appeared or \
 the window closed: compare it with what you expected and correct it if it went wrong.\n\
 {persona}\n\

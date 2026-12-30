@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { demonstration } from './flows/demo.svelte';
   import { dragRegion } from './drag';
   import { t } from './i18n';
   import type { IslandShape } from './island';
@@ -38,12 +39,19 @@
   <div class="island">
     {@render children()}
   </div>
+  {#if demonstration.live}
+    <span class="lesson" data-showing role="status" title={t('demo.order')}>
+      {t('demo.counter',{n:demonstration.view?.steps.length??0})}
+    </span>
+  {/if}
   {#if recording}
     <span class="rec" role="img" title={t('rec.island_title')} aria-label={t('rec.island_title')}></span>
   {/if}
 </div>
 
 <style>
+  .lesson{position:absolute;right:13px;top:-12px;background:#28203b;color:#f1dcff;font-size:10px;font-weight:680;
+    border:1px solid #b88ee685;box-shadow:0 1px 7px #0005;line-height:16px;padding:0 7px;border-radius:10px;pointer-events:none}
   .iw {
     position: absolute;
     top: 14px;
@@ -142,6 +150,7 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
+    .iw, .ring { transition: none; }
     .ring,
     .rec {
       animation: none;

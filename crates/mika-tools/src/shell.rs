@@ -144,6 +144,7 @@ mod tests {
     use super::*;
     use crate::sys::RunOutput;
     use crate::testing::{env, run};
+    #[cfg(windows)]
     use crate::win::ProcessRunner;
     use mika_core::tools::RiskLevel;
     use serde_json::json;
@@ -228,6 +229,7 @@ mod tests {
         assert_eq!(f.runs.lock()[0].2, Duration::from_secs(600));
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn real_runner_echo_works() {
         let (program, args) = command_line(Shell::Cmd, "echo привет");
@@ -244,6 +246,7 @@ mod tests {
         assert_eq!(out.stdout.trim(), "привет");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn real_runner_passes_quoted_paths_to_cmd() {
         let (program, args) =
@@ -260,6 +263,7 @@ mod tests {
         assert_eq!(out.stdout.trim(), "ok", "{out:?}");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn real_runner_powershell_utf8() {
         let (program, args) = command_line(Shell::PowerShell, "Write-Output 'привет \"мир\"'");
@@ -275,6 +279,7 @@ mod tests {
         assert_eq!(out.stdout.trim(), "привет \"мир\"", "{out:?}");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn real_runner_kills_on_timeout() {
         let (program, args) = command_line(Shell::Cmd, "ping -n 30 127.0.0.1 >nul");

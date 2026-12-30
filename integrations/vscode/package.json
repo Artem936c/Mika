@@ -1,0 +1,52 @@
+{
+  "name": "mika-local-bridge",
+  "publisher": "mika-dev",
+  "displayName": "Mika · Local editor",
+  "description": "Pair this active editor with a single local project review in Mika.",
+  "license": "MIT",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./out/extension.js",
+  "categories": [
+    "Other"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "mika.pair",
+        "title": "Mika: Connect active editor"
+      },
+      {
+        "command": "mika.disconnect",
+        "title": "Mika: Disconnect editor"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test out/extension.test.js",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies --allow-missing-repository --out mika-local.vsix",
+    "test:host": "npm run build && node host.cjs --restricted && node host.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "20.17.30",
+    "@types/vscode": "1.95.0",
+    "@vscode/vsce": "4.1.1",
+    "typescript": "5.9.3"
+  }
+}

@@ -105,12 +105,13 @@ export const ZERO_TRUNK: RigPose = {
 
 /**
  * The next rest pose of `auto`: any of `among` but the one she has; the one
- * she has when there is no other. `among` is all five, or the poses of her
- * character (decision 0055). `r` in [0, 1).
+ * she has when there is no other. Exclude manually clasped hands, even with a restored
+ * legacy list. `r` in [0, 1).
  */
 export function nextAutoPose(current: RestPose, r: number, among: readonly RestPose[] = REST_POSE_NAMES): RestPose {
-  const others = among.filter((n) => n !== current);
-  if (others.length === 0) return among[0] ?? current;
+  const pool = among.filter((n) => n !== 'clasped');
+  const others = pool.filter((n) => n !== current);
+  if (!others.length) return pool[0] ?? 'relaxed';
   return others[Math.min(others.length - 1, Math.floor(r * others.length))];
 }
 
@@ -264,33 +265,28 @@ const chinHand: RigPose = mirror({
   leftHand: [-5, 0, 18],
 });
 
-/** Both hands held together before her chest, the elbows down by her sides. */
-const handsAtChest: RigPose = both({
-  leftShoulder: [0, 0, 2],
-  leftUpperArm: [-12, -32, -74],
-  leftLowerArm: [0, -112, 0],
-  leftHand: [0, 0, 5],
-  ...FINGERS_CURL,
-});
+/** One arm hangs loose. The other relaxes a little farther forward. */
+export const FREE_ARMS: RigPose = {
+  ...armsOf(REST_POSES.relaxed),
+  leftUpperArm: [-4, 1, -76],
+  rightUpperArm: [-9, 5, 72],
+  rightLowerArm: [0, 31, 0],
+  rightHand: [2, -2, 4],
+};
 
 /** What her body adds to each emotion, over the rest pose. */
 export const EMOTION_BODY: Record<Emotion, RigPose> = wholeAll<Emotion>({
   neutral: {},
   // Joy lifts the shoulders; the arms stay as the rest pose holds them.
   joy: both({ leftShoulder: [0, 0, 4] }),
-  // The shoulders drop and the hands hang together low before her.
   sad: {
-    ...both({
-      leftShoulder: [0, 0, -8],
-      leftUpperArm: [-10, -40, -80],
-      leftLowerArm: [0, -40, 0],
-      leftHand: [10, 0, -8],
-      ...FINGERS_CURL,
-    }),
+    ...FREE_ARMS,
+    ...both({ leftShoulder: [0, 0, -8] }),
+    rightLowerArm: [0, 12, 0],
     spine: [3, 0, 0],
   },
   angry: armsOf(REST_POSES.crossed),
-  shy: { ...armsOf(REST_POSES.clasped), spine: [0, 8, 0] },
+  shy: { ...FREE_ARMS, rightLowerArm: [0, 43, 0], spine: [0, 8, 0] },
   think: chinHand,
   // The hands fly up beside the shoulders, apart, the palms forward.
   surprise: {
@@ -304,8 +300,7 @@ export const EMOTION_BODY: Record<Emotion, RigPose> = wholeAll<Emotion>({
     spine: [-4, 0, 0],
   },
   sleepy: both({ leftShoulder: [0, 0, -6] }),
-  // The hands clutched together at her chest, the shoulders drawn in.
-  worry: { ...handsAtChest, ...both({ leftShoulder: [0, 0, 4] }) },
+  worry: { ...FREE_ARMS, rightShoulder: [0, 0, -2], rightLowerArm: [0, 56, 0], rightHand: [5, -6, 6] },
   wink: armsOf(REST_POSES.hip),
 });
 
@@ -317,16 +312,14 @@ export const STATE_BODY: Record<BodyState, RigPose> = wholeAll<BodyState>({
   // The emotion of thinking tilts the head as well: a small turn here, so the two do not add up to a crick.
   thinking: { ...chinHand, head: [-5, -6, 4] },
   working: {
-    ...both({
-      leftUpperArm: [-25, -10, -78],
-      leftLowerArm: [0, -75, 0],
-      leftHand: [0, 0, 0],
-    }),
+    ...FREE_ARMS,
+    leftUpperArm: [-16, -9, -75],
+    leftLowerArm: [0, -58, 0],
     head: [6, 14, 0],
   },
-  confirm: { ...armsOf(REST_POSES.clasped), head: [0, 0, -9] },
+  confirm: { ...FREE_ARMS, head: [0, 0, -5] },
   listening: {
-    ...handsAtChest,
+    ...FREE_ARMS,
     spine: [4, 0, 0],
     head: [3, 0, 6],
   },

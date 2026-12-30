@@ -10,6 +10,7 @@ import {
   confirmShape,
   confirmTargetHeight,
   islandRect,
+  rectForShape,
   noticeOf,
   foldsAway,
   opensChat,
@@ -78,6 +79,19 @@ describe('viewShape', () => {
     expect(viewShape('chat', 'thinking', false)).toEqual({ width: 600, height: 500, radius: 34 });
     expect(viewShape('settings', 'idle', false)).toEqual({ width: 860, height: 500, radius: 34 });
     expect([CHAT_WIDE, CHAT_NARROW, SETTINGS_SHAPE].every((s) => s.height === 500)).toBe(true);
+  });
+  it('keeps voice-note controls inside a narrow desktop chat', () => {
+    for (const wide of [true, false]) {
+      for (const width of [390, 610, 780, 852]) {
+        const panel = viewShape('chat', 'idle', wide, width);
+        expect(panel.width).toBeLessThanOrEqual(width - 24);
+        expect(rectForShape(panel, width).x).toBeGreaterThanOrEqual(12);
+      }
+    }
+  });
+  it('keeps the settings inside a narrow desktop webview', () => {
+    expect(viewShape('settings', 'idle', false, 760).width).toBeLessThanOrEqual(736);
+    expect(viewShape('settings', 'idle', false, 1040)).toEqual(SETTINGS_SHAPE);
   });
   it('island follows the assistant state', () => {
     expect(viewShape('island', 'speaking', true)).toEqual(ISLAND_SHAPES.speaking);

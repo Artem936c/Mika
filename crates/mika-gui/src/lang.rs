@@ -152,7 +152,7 @@ pub fn selection_instruction_in(lang: Lang, action: &str) -> Option<(&'static st
             true,
         ),
         "shorter" => (
-            "Make the text below half as long and keep the main points and its language. Answer with the new text only, without comments or quotation marks.",
+            "Make the text below half as long and keep the main points and its language. Preserve every number, amount, unit and URL in its original form and order. Answer with the new text only, without comments or quotation marks.",
             true,
         ),
         "explain" => ("Explain in simple words what the text below means.", false),

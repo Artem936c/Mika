@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { prefersReducedMotion } from 'svelte/motion';
+  import BuiltinFigure from './model/BuiltinFigure.svelte';
+  import { hitFigure } from './model/figurePaint';
   import { fade } from 'svelte/transition';
   import {
     BLINK,
     HEAD_CROP,
-    MOTIONS,
     MOUTH_STEP_MS,
-    POKE_MOTION,
     blinkPause,
     canBlink,
     canGesture,
@@ -18,24 +19,25 @@
     type Emotion,
     type EyeLayer,
     type Gesture,
-    type Motion,
     type MouthLayer,
   } from './avatar';
   import ModelView from './model/ModelView.svelte';
   import Portrait from './model/Portrait.svelte';
   import { pickShow, stillName } from './model/show';
   import { model } from './model/state.svelte';
-  import { live, locate, react } from './model/live.svelte';
+  import { bodyTrack, locate, react } from './model/live.svelte';
   import type { TouchPart } from './model/touch';
   import { mouthNow, voice } from './model/voice.svelte';
 
   let {
+    track = bodyTrack,
     view = 'full',
     emotion = 'neutral',
     talking = false,
     size,
     onpoke,
   }: {
+    track?: typeof bodyTrack;
     view?: AvatarView;
     emotion?: Emotion;
     /** Moves the lips. */
@@ -62,22 +64,16 @@
   let blinkEyes = $state<EyeLayer | null>(null);
   let gesture = $state<Gesture | null>(null);
   let mouth = $state<MouthLayer | null>(null);
-  let mover: HTMLElement | undefined = $state();
 
   // A blink wins over a glance; lips while talking win over a quiet smile.
   const eyes = $derived(blinkEyes ?? gesture?.eyes ?? null);
   const shownMouth = $derived(talking ? mouth : (gesture?.mouth ?? null));
 
-  const still = () => size !== undefined || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-  function play(m: Motion | undefined) {
-    if (!m || !mover || still()) return;
-    mover.animate(m.frames, { duration: m.ms, easing: 'ease-in-out' });
-  }
+  const still = $derived(prefersReducedMotion.current || !model.look.motion_percent || !model.windowShown);
 
   // Blinking: a short run of eye layers, then a random pause.
   $effect(() => {
-    if (!canBlink(emotion)) {
+    if (still || !canBlink(emotion)) {
       blinkEyes = null;
       return;
     }
@@ -93,7 +89,7 @@
 
   // Idle life: now and then she glances aside or smiles with her mouth closed.
   $effect(() => {
-    if (!canGesture(emotion) || talking) {
+    if (still || !model.look.idle_actions || !canGesture(emotion) || talking) {
       gesture = null;
       return;
     }
@@ -111,7 +107,7 @@
 
   // Lips while she talks.
   $effect(() => {
-    if (!talking) {
+    if (still || !talking) {
       mouth = null;
       return;
     }
@@ -124,37 +120,22 @@
     return () => clearInterval(timer);
   });
 
-  // The body moves once when a new emotion begins.
-  let shown: Emotion | null = null;
-  $effect(() => {
-    const e = emotion;
-    if (shown !== null && shown !== e) play(MOTIONS[e]);
-    shown = e;
-  });
-
-  // A gesture asked of her: the built-in pictures hop for joy.
-  let asked = live.gestures;
-  $effect(() => {
-    const n = live.gestures;
-    if (n > asked && show !== 'live') play(MOTIONS.joy);
-    asked = n;
-  });
-
   function poke(e: MouseEvent) {
     if (!onpoke) return;
+    const hit = hitFigure(e.currentTarget as HTMLElement, e.clientX, e.clientY);
+    if (hit === null) return;
     e.stopPropagation();
-    play(POKE_MOTION);
-    const part = show === 'live' ? locate(e.clientX, e.clientY) : null;
+    const part = hit ?? (show === 'live' ? locate(e.clientX, e.clientY) : null);
+    const when = bodyTrack.cuts;
     const asked = onpoke(part);
     if (!part) {
-      // The pictures and a click past her hop as before.
       pokes += 1;
       return;
     }
     // Her body answers the face the click brought (decision 0055).
     Promise.resolve(asked)
-      .then((face) => react(part, isEmotion(face) ? face : undefined))
-      .catch(() => react(part));
+      .then((face) => { if (when === bodyTrack.cuts) react(part, isEmotion(face) ? face : undefined); })
+      .catch(() => { if (when === bodyTrack.cuts) react(part); });
   }
 
   // In the head chip the frame is enlarged and shifted so the face fills the circle.
@@ -178,14 +159,16 @@
   onclick={poke}
 >
   {#if show === 'live'}
-    <ModelView {emotion} {talking} {pokes} />
+    <ModelView {track} {emotion} {talking} {pokes} />
   {:else if show === 'portrait'}
-    <Portrait {emotion} {talking} />
+    <Portrait {emotion} talking={!still && talking} />
+  {:else if view === 'full'}
+    <BuiltinFigure {track} {emotion} {eyes} mouth={shownMouth} />
   {:else}
     <span class="fig" style={figStyle}>
-      <span class="mv" bind:this={mover}>
+      <span class="mv">
         {#key emotion}
-          <img class="frame" src={frameUrl(emotion)} alt="" draggable="false" transition:fade={{ duration: size === undefined ? 220 : 0 }} />
+          <img class="frame" src={frameUrl(emotion)} alt="" draggable="false" transition:fade={{ duration: !still && size === undefined ? 220 : 0 }} />
         {/key}
         {#if eyes}<img class="layer" src={frameUrl(eyes)} alt="" draggable="false" />{/if}
         {#if shownMouth}<img class="layer" src={frameUrl(shownMouth)} alt="" draggable="false" />{/if}

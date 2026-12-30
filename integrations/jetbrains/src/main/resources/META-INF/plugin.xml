@@ -1,0 +1,36 @@
+<idea-plugin>
+  <id>mika.editor.local</id>
+  <name>Mika Local Editor</name>
+  <vendor>Mika</vendor>
+  <version>0.1.0</version>
+  <idea-version since-build="243.28141" until-build="243.*"/>
+  <description>Pair one active local editor with a selected Mika project. Requires a one-time code from the desktop application. No automatic connection, command execution or remote endpoint.</description>
+  <depends>com.intellij.modules.platform</depends>
+  <depends>com.intellij.modules.lang</depends>
+  <depends optional="true" config-file="mika-java.xml">com.intellij.modules.java</depends>
+  <depends optional="true" config-file="mika-kotlin.xml">org.jetbrains.kotlin</depends>
+  <depends optional="true" config-file="mika-python.xml">com.intellij.modules.python</depends>
+  <depends optional="true" config-file="mika-javascript.xml">JavaScript</depends>
+  <depends optional="true" config-file="mika-rider.xml">com.intellij.modules.rider</depends>
+  <depends optional="true" config-file="mika-cpp.xml">com.intellij.modules.cidr.lang</depends>
+  <depends optional="true" config-file="mika-go.xml">org.jetbrains.plugins.go</depends>
+  <depends optional="true" config-file="mika-php.xml">com.jetbrains.php</depends>
+  <depends optional="true" config-file="mika-rust.xml">com.jetbrains.rust</depends>
+  <depends optional="true" config-file="mika-database.xml">com.intellij.database</depends>
+  <depends optional="true" config-file="mika-debug.xml">com.intellij.modules.xdebugger</depends>
+  <extensionPoints>
+    <extensionPoint name="module" interface="mika.editor.ProductModule" dynamic="true"/>
+  </extensionPoints>
+  <extensions defaultExtensionNs="com.intellij">
+    <projectService serviceImplementation="mika.editor.PairingService"/>
+    <notificationGroup id="Mika.Editor" displayType="BALLOON" isLogByDefault="false"/>
+  </extensions>
+  <actions>
+    <action id="Mika.Connect" class="mika.editor.Connect" text="Mika: Connect Active Editor">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+    <action id="Mika.Disconnect" class="mika.editor.Disconnect" text="Mika: Disconnect Editor">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+  </actions>
+</idea-plugin>

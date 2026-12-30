@@ -79,6 +79,38 @@ pub(super) fn process_id(h: HWND) -> u32 {
     pid
 }
 
+/// A PID and an HWND can both be reused. Windows reports the process birth
+/// time in 100 ns ticks. Keep the full precision and recheck the owner.
+pub(super) fn identity(id: u64) -> Option<mika_core::work_order::WindowId> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let h = hwnd(id);
+    let pid = process_id(h);
+    if id == 0 || pid == 0 {
+        return None;
+    }
+    let (mut created, mut end, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: query-only process handle and four initialized output buffers.
+    // The handle is always closed before inspecting the result.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = GetProcessTimes(handle, &mut created, &mut end, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        result.ok()?;
+    }
+    let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (started != 0 && process_id(h) == pid).then_some(mika_core::work_order::WindowId {
+        handle: id,
+        pid,
+        started,
+    })
+}
+
 fn process_name(h: HWND) -> String {
     let pid = process_id(h);
     if pid == 0 {
@@ -107,7 +139,58 @@ fn process_name(h: HWND) -> String {
     }
 }
 
+/// Layout changes can activate the window. DPI changes may move it to a
+/// different monitor during this action, but may not change the document.
+fn check_layout_target(id: u64) -> Result<(), String> {
+    let Some(ctx) = mika_core::work_order::current() else {
+        return Ok(());
+    };
+    let same = ctx.orders.source(ctx.stamp, id).is_some_and(|source| {
+        ctx.orders.input_target(ctx.stamp) == Ok(Some(source.id))
+            && front_of(hwnd(id)) == hwnd(id)
+            && crate::observation::probe(&WinWindows, id).is_some_and(|now| {
+                now.id == source.id && now.process == source.process && now.title == source.title
+            })
+    });
+    if !same {
+        return Err("Перемещение остановлено или окно изменилось.".into());
+    }
+    Ok(())
+}
+
 impl Windows for WinWindows {
+    fn identity(&self, id: u64) -> Option<mika_core::work_order::WindowId> {
+        identity(id)
+    }
+    fn details(&self, id: u64) -> Option<WindowInfo> {
+        let h = hwnd(id);
+        let title = title_of(h);
+        (!title.is_empty()).then(|| WindowInfo {
+            id,
+            title,
+            process: process_name(h),
+        })
+    }
+
+    fn owns_point(&self, id: u64, x: i32, y: i32) -> bool {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{WindowFromPoint, GA_ROOT};
+        super::physical_pixels();
+        // SAFETY: read-only hit test, valid even if the window closes.
+        unsafe {
+            let h = WindowFromPoint(POINT { x, y });
+            !h.is_invalid() && GetAncestor(h, GA_ROOT) == hwnd(id)
+        }
+    }
+
+    fn surface(&self, id: u64) -> Option<Rect> {
+        self.bounds(id)?;
+        let mut r = RECT::default();
+        // SAFETY: GetWindowRect writes into a live stack value and rejects a stale HWND.
+        unsafe { GetWindowRect(hwnd(id), &mut r) }.ok()?;
+        (r.right > r.left && r.bottom > r.top).then(|| rect_of(r))
+    }
+
     fn list(&self) -> Vec<WindowInfo> {
         top_level()
             .into_iter()
@@ -184,12 +267,15 @@ impl Windows for WinWindows {
         unsafe {
             match placement {
                 Placement::Maximize => {
+                    check_layout_target(id)?;
                     let _ = ShowWindow(h, SW_MAXIMIZE);
                 }
                 Placement::Minimize => {
+                    check_layout_target(id)?;
                     let _ = ShowWindow(h, SW_MINIMIZE);
                 }
                 Placement::Restore => {
+                    check_layout_target(id)?;
                     let _ = ShowWindow(h, SW_RESTORE);
                 }
                 side => {
@@ -209,7 +295,9 @@ impl Windows for WinWindows {
                     } = info.rcWork;
                     let (x, y, w, hgt) = half((left, top, right - left, bottom - top), side);
                     // A maximized window ignores SetWindowPos until restored.
+                    check_layout_target(id)?;
                     let _ = ShowWindow(h, SW_RESTORE);
+                    check_layout_target(id)?;
                     SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE)
                         .map_err(|e| format!("не удалось переставить окно: {}", e.message()))?;
                 }
@@ -263,6 +351,149 @@ impl Windows for WinWindows {
             .collect()
     }
 
+    fn monitor_scale(&self, bounds: Rect) -> f64 {
+        super::physical_pixels();
+        let r = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds.x.saturating_add(bounds.w),
+            bottom: bounds.y.saturating_add(bounds.h),
+        };
+        // SAFETY: read-only query, the input rectangle lives through the call.
+        let h = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
+        f64::from(monitor_dpi(h).unwrap_or(96)) / 96.
+    }
+
+    fn work_areas(&self) -> Vec<crate::workspace::Display> {
+        use sha2::{Digest, Sha256};
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, MONITORINFOEXW};
+        use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+        super::physical_pixels();
+        monitors()
+            .into_iter()
+            .filter_map(|(work, full)| {
+                // SAFETY: the MONITORINFO prefix supplies the true size of its
+                // containing MONITORINFOEXW. All buffers outlive each query.
+                let (mark, scale) = unsafe {
+                    let h = MonitorFromRect(&full, MONITOR_DEFAULTTONEAREST);
+                    let mut info = MONITORINFOEXW::default();
+                    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                    if !GetMonitorInfoW(h, &mut info.monitorInfo).as_bool() {
+                        return None;
+                    }
+                    let mut dev = DISPLAY_DEVICEW {
+                        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                        ..Default::default()
+                    };
+                    let present = EnumDisplayDevicesW(
+                        PCWSTR(info.szDevice.as_ptr()),
+                        0,
+                        &mut dev,
+                        EDD_GET_DEVICE_INTERFACE_NAME,
+                    )
+                    .as_bool();
+                    let key = if present && dev.DeviceID[0] != 0 {
+                        &dev.DeviceID[..]
+                    } else {
+                        &info.szDevice[..]
+                    };
+                    let end = key.iter().position(|v| *v == 0).unwrap_or(key.len());
+                    let name = String::from_utf16_lossy(&key[..end]);
+                    (
+                        format!("{:x}", Sha256::digest(name.as_bytes())),
+                        ((monitor_dpi(h).unwrap_or(96) * 100 + 48) / 96) as u16,
+                    )
+                };
+                let area = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+                Some(crate::workspace::Display {
+                    id: mark,
+                    work: area(work),
+                    full: area(full),
+                    scale,
+                })
+            })
+            .collect()
+    }
+
+    fn repositionable(&self, id: u64) -> bool {
+        let h = hwnd(id);
+        // SAFETY: read-only queries on a handle revalidated before each move.
+        unsafe {
+            IsWindow(Some(h)).as_bool()
+                && IsWindowVisible(h).as_bool()
+                && !IsIconic(h).as_bool()
+                && !IsZoomed(h).as_bool()
+                && !IsHungAppWindow(h).as_bool()
+                && IsWindowEnabled(h).as_bool()
+                && front_of(h) == h
+                && !cloaked(h)
+        }
+    }
+
+    fn reposition(&self, id: u64, expected: Rect, to: Rect) -> bool {
+        use mika_core::{
+            control::{ActionKind, Admission},
+            work_order::current,
+        };
+        super::physical_pixels();
+        let Some(ctx) = current() else {
+            return false;
+        };
+        let Some(w) = ctx.orders.source(ctx.stamp, id) else {
+            return false;
+        };
+        let valid = || {
+            self.repositionable(id)
+                && crate::observation::probe(self, id)
+                    .is_some_and(|s| s.id == w.id && s.process == w.process && s.title == w.title)
+                && ctx
+                    .orders
+                    .admit(ctx.stamp.task_id, ctx.stamp.epoch, ActionKind::Window(w.id))
+                    == Admission::Allowed
+        };
+        if self.surface(id) != Some(expected) || to.w <= 0 || to.h <= 0 {
+            return false;
+        }
+        let move_once = || {
+            if !valid() {
+                return false;
+            }
+            // SAFETY: background-only move, no owner, focus or stacking change.
+            unsafe {
+                SetWindowPos(
+                    hwnd(id),
+                    None,
+                    to.x,
+                    to.y,
+                    to.w,
+                    to.h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .is_ok()
+            }
+        };
+        if !move_once() {
+            return false;
+        }
+        let new = self.surface(id);
+        if new == Some(to) {
+            return true;
+        }
+        // A per-monitor DPI transition can rescale the window at the target.
+        // Never chase a separate move or reactivate a hidden window.
+        let Some(after) = new else {
+            return false;
+        };
+        if after.x != to.x
+            || after.y != to.y
+            || self.monitor_scale(expected) == self.monitor_scale(to)
+        {
+            return false;
+        }
+        self.surface(id) == Some(after) && move_once() && self.surface(id) == Some(to)
+    }
+
     fn on_screen(&self) -> Vec<(String, Rect)> {
         // Owned windows too: a dialog that asks for a password is one.
         top_level()
@@ -297,12 +528,14 @@ impl Windows for WinWindows {
                 RECT::default()
             };
             // A maximized window keeps its old monitor until restored.
+            check_layout_target(id)?;
             let _ = ShowWindow(h, SW_RESTORE);
             let mut r = RECT::default();
             GetWindowRect(h, &mut r).map_err(|_| "окно закрыто или недоступно".to_string())?;
             let to = rect_tuple(*target);
             let placed = moved(rect_tuple(r), rect_tuple(from), to);
             let (x, y, w, hgt) = placed;
+            check_layout_target(id)?;
             SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE)
                 .map_err(|e| format!("не удалось перенести окно: {}", e.message()))?;
             // On a monitor with another scale the window resizes itself
@@ -319,6 +552,7 @@ impl Windows for WinWindows {
                         break;
                     }
                     if let Some((x, y, w, hgt)) = refit(rect_tuple(now), to) {
+                        check_layout_target(id)?;
                         SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE)
                             .map_err(|e| format!("не удалось перенести окно: {}", e.message()))?;
                         break;
@@ -433,7 +667,23 @@ impl WinDesk {
         }
     }
 
+    /// The OS may delay foreground changes. Never continue an earlier
+    /// attempt after Esc, a pause, a changed source or a modal dialog.
+    fn permitted(&self) -> bool {
+        mika_core::work_order::current().is_none_or(|ctx| {
+            let id = self.window.0 as u64;
+            front_of(self.window) == self.window
+                && ctx.orders.source(ctx.stamp, id).is_some_and(|source| {
+                    crate::observation::probe(&WinWindows, id).as_ref() == Some(&source)
+                        && ctx.orders.input_target(ctx.stamp) == Ok(Some(source.id))
+                })
+        })
+    }
+
     fn set_foreground(&self) -> Tried {
+        if !self.permitted() {
+            return Tried::Skipped;
+        }
         // SAFETY: plain call on a window handle; a stale handle just fails.
         if unsafe { SetForegroundWindow(front_of(self.window)) }.as_bool() {
             Tried::Sent
@@ -445,11 +695,17 @@ impl WinDesk {
 
 impl Desk for WinDesk {
     fn exists(&mut self) -> bool {
+        if !self.permitted() {
+            return false;
+        }
         // SAFETY: plain query on a window handle.
         unsafe { IsWindow(Some(self.window)) }.as_bool()
     }
 
     fn restore(&mut self) {
+        if !self.permitted() {
+            return;
+        }
         // SAFETY: plain calls on a window handle; a stale handle just fails.
         unsafe {
             if IsIconic(self.window).as_bool() {
@@ -490,6 +746,9 @@ impl Desk for WinDesk {
     }
 
     fn input_allowed(&mut self) -> bool {
+        if mika_core::work_order::current().is_some() {
+            return false;
+        }
         // The event goes to the window in front. It does nothing there, but a
         // window of the blind zone gets no input from the assistant at all,
         // and keys the user holds are left alone.
@@ -501,8 +760,12 @@ impl Desk for WinDesk {
     }
 
     fn attempt(&mut self, rung: Rung) -> Tried {
+        if !self.permitted() {
+            return Tried::Skipped;
+        }
         match rung {
             Rung::Plain => self.set_foreground(),
+            Rung::Attached if mika_core::work_order::current().is_some() => Tried::Skipped,
             Rung::Attached => {
                 // A thread that shares the input queue of the foreground
                 // window counts as the foreground program, and may hand the

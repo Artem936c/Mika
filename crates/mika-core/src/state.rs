@@ -50,9 +50,17 @@ impl StateHandle {
 
     /// Returns false when the state did not change.
     pub fn set(&self, next: AssistantState) -> bool {
+        self.change(next, None)
+    }
+
+    pub(crate) fn restore_confirmation(&self, prior: AssistantState) {
+        self.change(prior, Some(AssistantState::AwaitingConfirm));
+    }
+
+    fn change(&self, next: AssistantState, expected: Option<AssistantState>) -> bool {
         // Change and publish under one lock so events keep the order of changes.
         let mut cur = self.inner.lock();
-        if *cur == next {
+        if *cur == next || expected.is_some_and(|old| old != *cur) {
             return false;
         }
         let from = *cur;

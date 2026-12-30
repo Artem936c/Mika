@@ -1,0 +1,34 @@
+// No keyboard hook. Every input is recorded test data.
+#[derive(Default)]
+pub struct Gesture {
+    held: bool,
+    previous: Option<u64>,
+}
+
+impl Gesture {
+    pub fn press(&mut self, kind: u8, ms: u64) -> bool {
+        if kind == b'U' {
+            self.held = false;
+        }
+        if kind != b'D' {
+            return false;
+        }
+        if self.held {
+            return false;
+        }
+        self.held = true;
+        let previous = self.previous.replace(ms);
+        previous.is_some_and(|t| ms >= t && ms - t <= 600)
+    }
+}
+
+pub fn first_stop(recording: &str) -> i64 {
+    let mut gesture = Gesture::default();
+    for event in recording.split_whitespace() {
+        let ms: u64 = event[1..].parse().expect("recorded time");
+        if gesture.press(event.as_bytes()[0], ms) {
+            return ms as i64;
+        }
+    }
+    -1
+}

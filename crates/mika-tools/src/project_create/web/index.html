@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="@@LANG@@" data-layout="@@LAYOUT@@" data-theme="@@THEME@@" data-palette="@@PALETTE@@">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>@@TITLE@@</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="custom.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">
+        <span class="symbol" aria-hidden="true">
+          <svg width="29" height="29" viewBox="0 0 32 32" fill="none">
+            <path d="M3 17h6l4-11 6 20 4-12 2 3h4" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <div><p class="eyebrow">ESC / @@SERIES@@</p><h1>@@TITLE@@</h1></div>
+      </div>
+      <label>@@VIEW@@
+        <select id="view">
+          <option value="before">@@BEFORE@@</option>
+          <option value="after">@@AFTER@@</option>
+          <option value="long">@@LONG@@</option>
+          <option value="empty">@@NO_DATA@@</option>
+        </select>
+      </label>
+    </header>
+    <aside @@HIDDEN@@ class="art">@@GRAPHIC@@</aside>
+    <section class="summary" aria-label="@@SCORE@@">
+      <div class="donut" aria-hidden="true"><strong id="ratio">—</strong></div>
+      <div class="stat"><span>@@PASSED@@</span><b id="passed">—</b></div>
+      <div class="stat"><span>@@FAILED@@</span><b id="failed">—</b></div>
+      <div class="stat"><span>@@TOTAL@@</span><b id="total">—</b></div>
+    </section>
+    <section aria-labelledby="title">
+      <div class="actions">
+        <h2 id="title">@@RECORDINGS@@</h2>
+        <div id="filters" role="group" aria-label="@@FILTERS@@" hidden>
+          <button id="all" aria-pressed="true">@@ALL@@</button>
+          <button id="errors" aria-pressed="false">@@ERRORS@@</button>
+        </div>
+      </div>
+      <p id="count" role="status"></p>
+      <p id="empty" hidden data-none="@@NO_DATA@@" data-clean="@@NO_ERRORS@@"></p>
+      <ol id="rows"></ol>
+    </section>
+    <footer>@@CAPTION@@</footer>
+  </main>
+  <script src="results.js"></script>
+</body>
+</html>

@@ -6,6 +6,7 @@
 //! written to disk: the recording lives until the next turn that does
 //! something, or until the app closes.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -79,12 +80,23 @@ pub struct Offer {
     pub actions: usize,
 }
 
+/// Session-only facts for the import picker. This type has no place to put
+/// argument values, message text, a screenshot or a previous approval.
+#[derive(Clone)]
+pub(crate) struct SuccessfulTurn {
+    pub id: u64,
+    pub at: i64,
+    pub tools: Vec<String>,
+}
+
 #[derive(Default)]
 struct Inner {
+    successful: VecDeque<SuccessfulTurn>,
     registry: Weak<ToolRegistry>,
     turn: Vec<Recorded>,
     failed: bool,
-    last: Option<Recording>,
+    // The diagnostic trace can be partial. It cannot be saved as a whole run.
+    last: Option<(Recording, bool)>,
     next_id: u64,
 }
 
@@ -133,6 +145,11 @@ impl SkillBook {
     /// A call of this turn succeeded. The skill and plan tools are not kept.
     pub fn record(&self, tool: &str, args: &Value, read: bool) {
         if super::is_service(tool) {
+            // Substeps are deliberately not recorded by the old agent. A
+            // surrounding sequence would silently omit part of the task.
+            if tool == "skill_run" {
+                self.note_failure();
+            }
             return;
         }
         let mut inner = self.inner.lock();
@@ -142,6 +159,9 @@ impl SkillBook {
                 args: args.clone(),
                 read,
             });
+        } else {
+            // A truncated recording would be a different operation.
+            inner.failed = true;
         }
     }
 
@@ -165,22 +185,65 @@ impl SkillBook {
             id: inner.next_id,
             steps: std::mem::take(&mut inner.turn),
         };
+        if !ok || inner.failed {
+            inner.last = Some((recording, false));
+            return None;
+        }
+        if recording.steps.len() <= super::MAX_SKILL_STEPS
+            && recording
+                .steps
+                .iter()
+                .all(|step| super::is_tool_name(&step.tool) && !step.tool.starts_with("mcp_"))
+        {
+            if inner.successful.len() == 12 {
+                inner.successful.pop_front();
+            }
+            inner.successful.push_back(SuccessfulTurn {
+                id: recording.id,
+                at: chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                tools: recording.steps.iter().map(|s| s.tool.clone()).collect(),
+            });
+        }
         let actions = recording.actions();
-        let offer = (ok
-            && !inner.failed
-            && actions >= OFFER_MIN_ACTIONS
+        let offer = (actions >= OFFER_MIN_ACTIONS
             && recording.steps.len() <= super::MAX_SKILL_STEPS
             && self.offers())
         .then_some(Offer {
             id: recording.id,
             actions,
         });
-        inner.last = Some(recording);
+        inner.last = Some((recording, true));
         offer
     }
 
+    pub(crate) fn successful_turns(&self) -> Vec<SuccessfulTurn> {
+        self.inner.lock().successful.iter().rev().cloned().collect()
+    }
+
+    /// Do not offer one conversation's recordings inside another.
+    pub fn clear_recordings(&self) {
+        let mut inner = self.inner.lock();
+        inner.last = None;
+        inner.turn.clear();
+        inner.successful.clear();
+        inner.failed = true;
+    }
+
     pub fn last(&self) -> Option<Recording> {
-        self.inner.lock().last.clone()
+        self.inner
+            .lock()
+            .last
+            .as_ref()
+            .map(|(trace, _)| trace.clone())
+    }
+
+    pub fn complete_recording(&self) -> Option<Recording> {
+        self.inner
+            .lock()
+            .last
+            .as_ref()
+            .filter(|(_, ok)| *ok)
+            .map(|(trace, _)| trace.clone())
     }
 }
 

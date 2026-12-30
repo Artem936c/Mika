@@ -3,21 +3,27 @@
 mod audio;
 mod browser;
 mod clipboard;
+mod demonstration;
+mod desktop_stop;
+pub(crate) mod document_editor;
 mod front;
 mod http;
 mod input;
 mod launcher;
+mod load;
 pub mod locale;
 mod media;
 pub mod pdf;
 pub mod picture;
 mod power;
 mod probe;
+mod project_picker;
 mod radio;
 mod rdp;
 mod runner;
-mod screen;
+pub(crate) mod screen;
 mod sensors;
+mod session_watch;
 mod trash;
 mod uia;
 mod wnd;
@@ -29,6 +35,10 @@ use mika_core::storage::Db;
 use crate::sys::{Shared, ToolEnv};
 
 pub use clipboard::{excluded_from_history, sequence as clipboard_sequence};
+pub use demonstration::watch_demo;
+pub use desktop_stop::DesktopStop;
+pub use launcher::ShellLauncher;
+pub use project_picker::{pick_project_roots, pick_report_folder};
 pub use runner::ProcessRunner;
 
 impl ToolEnv {
@@ -70,7 +80,7 @@ fn with_com<T: Send + 'static>(
     apartment: windows::Win32::System::Com::COINIT,
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    std::thread::spawn(move || {
+    std::thread::spawn(mika_core::work_order::captured(move || {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize};
         // SAFETY: initialises COM for this new thread only; balanced below.
         let hr = unsafe { CoInitializeEx(None, apartment) };
@@ -80,7 +90,7 @@ fn with_com<T: Send + 'static>(
             unsafe { CoUninitialize() };
         }
         out
-    })
+    }))
     .join()
     .map_err(|_| "системный вызов упал".to_string())?
 }

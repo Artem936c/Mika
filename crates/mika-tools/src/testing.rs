@@ -19,8 +19,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::live_widgets::player::{ChangeWatch, Channel};
 use crate::observe::{AudioDevice, Proc, Sensors, SessionState};
+use crate::pointer::{self, Hit, Identity, Motion, Point};
 use crate::sys::*;
+use mika_core::target_grid::scroll::RegionInfo;
 
 #[derive(Default)]
 pub struct Fakes {
@@ -29,9 +32,14 @@ pub struct Fakes {
     pub app_volumes: Mutex<Vec<AppVolume>>,
     pub power: Mutex<Vec<PowerAction>>,
     pub windows: Mutex<Vec<WindowInfo>>,
+    pub identities: Mutex<HashMap<u64, mika_core::work_order::WindowId>>,
+    pub indicators: Mutex<Vec<crate::widget_region::Indicator>>,
+    pub ocr_sizes: Mutex<Vec<(u32, u32)>>,
+    pub tree_reads: Mutex<Vec<u64>>,
     pub focused: Mutex<Vec<u64>>,
     pub closed: Mutex<Vec<u64>>,
     pub clipboard: Mutex<String>,
+    pub clipboard_sequence: Mutex<u32>,
     /// The clipboard text carries the marks of a password manager.
     pub clip_private: Mutex<bool>,
     /// Gets every text the clipboard takes, as the app's watch does, unless
@@ -74,6 +82,7 @@ pub struct Fakes {
     pub stt_fail_len: Mutex<Option<usize>>,
     /// Length of every WAV given to speech recognition.
     pub stt_wavs: Mutex<Vec<usize>>,
+    pub media_sources: Mutex<Vec<String>>,
     /// Number of frames of every `ask_frames`.
     pub vision_frames: Mutex<Vec<usize>>,
     /// URL prefix -> body.
@@ -83,13 +92,29 @@ pub struct Fakes {
     pub placed: Mutex<Vec<(u64, Placement)>>,
     /// What `Ui::tree` returns for any window.
     pub tree: Mutex<Vec<UiNode>>,
+    pub node_rects: Mutex<HashMap<u32, Rect>>,
+    pub wrap_answers: Mutex<VecDeque<Result<crate::word_wrap::Reading, String>>>,
+    pub wrap_steps: Mutex<Vec<crate::word_wrap::Operation>>,
+    pub after_scroll: Mutex<VecDeque<Vec<UiNode>>>,
+    pub list_metadata: Mutex<crate::sys::ListMetadata>,
+    pub after_scroll_metadata: Mutex<VecDeque<crate::sys::ListMetadata>>,
+    pub after_invoke: Mutex<HashMap<u32, Vec<UiNode>>>,
+    pub after_launch: Mutex<Option<WindowInfo>>,
     /// What `Ui::invoke` returns; `None` sends the tool to the mouse.
     pub invoke_result: Mutex<Option<&'static str>>,
+    pub scroll_ok: Mutex<bool>,
+    pub scroll_regions: Mutex<Vec<RegionInfo>>,
+    pub after_region_scroll: Mutex<Option<Result<Vec<RegionInfo>, String>>>,
+    pub covered: Mutex<bool>,
     pub set_text_ok: Mutex<bool>,
     pub ui_calls: Mutex<Vec<String>>,
     pub chords: Mutex<Vec<Vec<u16>>>,
     pub typed: Mutex<Vec<String>>,
     pub clicks: Mutex<Vec<(i32, i32, MouseButton, bool)>>,
+    pub moves: Mutex<Vec<Point>>,
+    pub mouse_button: Mutex<Vec<bool>>,
+    pub replace_on_move: Mutex<Option<(u32, String)>>,
+    pub stop_on_move: Mutex<Option<usize>>,
     pub wheels: Mutex<Vec<(i32, i32, i32)>>,
     pub captures: Mutex<Vec<Option<u64>>>,
     pub media: Mutex<Vec<MediaAction>>,
@@ -124,6 +149,10 @@ pub struct Fakes {
     pub focused_password: Mutex<bool>,
     /// `Ui::focused_password` cannot tell: it returns `None`.
     pub password_unknown: Mutex<bool>,
+    pub selected_range: Mutex<Option<(u64, String)>>,
+    pub pasted_range: Mutex<Option<(u64, String)>>,
+    pub after_put_range: Mutex<Option<(u64, String)>>,
+    pub after_put_copy: Mutex<Option<String>>,
     /// What the fake sensors of the event watcher see.
     pub audio_devices: Mutex<Vec<AudioDevice>>,
     pub procs: Mutex<Vec<Proc>>,
@@ -137,8 +166,10 @@ pub struct Fakes {
     pub sensor_error: Mutex<Option<&'static str>>,
     /// Where each window stands; a window that is not here is minimized.
     pub window_bounds: Mutex<HashMap<u64, Rect>>,
+    pub window_surfaces: Mutex<HashMap<u64, Rect>>,
     /// Whole areas of the monitors; empty means one monitor 0,0 1920x1080.
     pub monitor_bounds: Mutex<Vec<Rect>>,
+    pub scales: Mutex<Vec<(i32, f64)>>,
     /// While true, a controlled run goes on until it is told to quit or is
     /// cancelled; false lets it end by itself.
     pub run_hold: Mutex<bool>,
@@ -251,6 +282,9 @@ impl Launcher for Fake {
             .opened
             .lock()
             .push((target.into(), args.map(str::to_string)));
+        if let Some(window) = self.0.after_launch.lock().take() {
+            self.0.windows.lock().push(window);
+        }
         Ok(())
     }
     fn start_apps(&self) -> Vec<(String, String)> {
@@ -259,6 +293,38 @@ impl Launcher for Fake {
 }
 
 impl Volume for Fake {
+    fn audio_sessions(&self) -> Result<Vec<Channel>, String> {
+        Ok(self
+            .apps()?
+            .into_iter()
+            .map(|a| Channel {
+                pid: a.pid,
+                instance: format!("fake-{}", a.pid),
+                process: a.process,
+                gain: f32::from(a.level) / 100.0,
+                muted: a.muted,
+            })
+            .collect())
+    }
+    fn monitor_session(&self, _: &Channel) -> Result<ChangeWatch, String> {
+        Ok(ChangeWatch::new(Default::default(), None))
+    }
+    fn change_session(
+        &self,
+        c: &Channel,
+        level: f32,
+        watch: &ChangeWatch,
+    ) -> Result<Channel, String> {
+        if watch.changed() || !self.audio_sessions()?.contains(c) {
+            return Err("changed".into());
+        }
+        self.set_app(c.pid, Some((level * 100.0).round() as u8), None)?;
+        Ok(Channel {
+            gain: level,
+            ..c.clone()
+        })
+    }
+
     fn get(&self) -> Result<(u8, bool), String> {
         Ok(*self.0.volume.lock())
     }
@@ -297,6 +363,16 @@ impl Power for Fake {
 }
 
 impl Windows for Fake {
+    fn identity(&self, id: u64) -> Option<mika_core::work_order::WindowId> {
+        self.details(id)?;
+        Some(self.0.identities.lock().get(&id).copied().unwrap_or(
+            mika_core::work_order::WindowId {
+                handle: id,
+                pid: 120,
+                started: 45,
+            },
+        ))
+    }
     fn list(&self) -> Vec<WindowInfo> {
         self.0.windows.lock().clone()
     }
@@ -305,6 +381,9 @@ impl Windows for Fake {
             return Err(why);
         }
         self.0.focused.lock().push(id);
+        if mika_core::work_order::current().is_some() {
+            *self.0.foreground.lock() = self.details(id);
+        }
         Ok(())
     }
     fn close(&self, id: u64) -> Result<(), String> {
@@ -328,8 +407,38 @@ impl Windows for Fake {
         self.0.moved.lock().push((id, n));
         Ok(())
     }
+    fn owns_point(&self, id: u64, _x: i32, _y: i32) -> bool {
+        !*self.0.covered.lock() && self.foreground().is_some_and(|w| w.id == id)
+    }
+    fn surface(&self, id: u64) -> Option<Rect> {
+        self.0
+            .window_surfaces
+            .lock()
+            .get(&id)
+            .copied()
+            .or_else(|| self.bounds(id))
+    }
     fn bounds(&self, id: u64) -> Option<Rect> {
         self.0.window_bounds.lock().get(&id).copied()
+    }
+    fn repositionable(&self, id: u64) -> bool {
+        self.bounds(id).is_some()
+    }
+    fn reposition(&self, id: u64, expected: Rect, target: Rect) -> bool {
+        let mut frames = self.0.window_bounds.lock();
+        if frames.get(&id) != Some(&expected) {
+            return false;
+        }
+        frames.insert(id, target);
+        true
+    }
+    fn monitor_scale(&self, bounds: Rect) -> f64 {
+        self.0
+            .scales
+            .lock()
+            .iter()
+            .find(|(x, _)| *x == bounds.x)
+            .map_or(1.0, |(_, scale)| *scale)
     }
     fn monitor_bounds(&self) -> Vec<Rect> {
         let set = self.0.monitor_bounds.lock().clone();
@@ -347,14 +456,104 @@ impl Windows for Fake {
 }
 
 impl Ui for Fake {
-    fn tree(&self, _window: u64) -> Result<Vec<UiNode>, String> {
+    fn indicators(&self, window: u64) -> Result<Vec<crate::widget_region::Indicator>, String> {
+        self.0.tree_reads.lock().push(window);
+        Ok(self.0.indicators.lock().clone())
+    }
+    fn notepad_wrap(
+        &self,
+        _id: u64,
+        op: crate::word_wrap::Operation,
+    ) -> Result<crate::word_wrap::Reading, String> {
+        self.0.wrap_steps.lock().push(op);
+        self.0
+            .wrap_answers
+            .lock()
+            .pop_front()
+            .expect("unexpected Notepad operation")
+    }
+    fn hit(&self, window: u64, target: Hit) -> Result<Identity, String> {
+        let (n, bounds) = target.node.unwrap_or((0, FAKE_RECT));
+        if target.node.is_some() && self.rect(window, n)? != bounds {
+            return Err("moved".into());
+        }
+        let name = self
+            .0
+            .tree
+            .lock()
+            .iter()
+            .find(|v| v.n == n)
+            .map(|v| v.name.clone())
+            .unwrap_or_default();
+        Ok(Identity {
+            path: vec![n as i32],
+            bounds,
+            name,
+            role: 1,
+        })
+    }
+    fn tree(&self, window: u64) -> Result<Vec<UiNode>, String> {
+        self.0.tree_reads.lock().push(window);
         Ok(self.0.tree.lock().clone())
     }
-    fn rect(&self, _window: u64, _n: u32) -> Result<Rect, String> {
-        Ok(FAKE_RECT)
+    fn rect(&self, _window: u64, n: u32) -> Result<Rect, String> {
+        Ok(self
+            .0
+            .node_rects
+            .lock()
+            .get(&n)
+            .copied()
+            .unwrap_or(FAKE_RECT))
     }
-    fn invoke(&self, _window: u64, _n: u32) -> Result<Option<&'static str>, String> {
+    fn invoke(&self, window: u64, n: u32) -> Result<Option<&'static str>, String> {
+        if let Some(next) = self.0.after_invoke.lock().remove(&n) {
+            self.0.ui_calls.lock().push(format!("invoke {window} {n}"));
+            *self.0.tree.lock() = next;
+        }
         Ok(*self.0.invoke_result.lock())
+    }
+    fn list_metadata(
+        &self,
+        _window: u64,
+        _list: u32,
+        _rows: &[u32],
+    ) -> Result<crate::sys::ListMetadata, String> {
+        Ok(self.0.list_metadata.lock().clone())
+    }
+    fn scroll_regions(&self, _window: u64) -> Result<Vec<RegionInfo>, String> {
+        Ok(self.0.scroll_regions.lock().clone())
+    }
+    fn move_region(&self, window: u64, region: RegionInfo, lines: i8) -> Result<(), String> {
+        if !self.0.scroll_regions.lock().contains(&region) {
+            return Err("stale".into());
+        }
+        let n = region.key.last().unwrap();
+        self.0
+            .ui_calls
+            .lock()
+            .push(format!("region {window} {n} {lines}"));
+        if let Some(after) = self.0.after_region_scroll.lock().take() {
+            *self.0.scroll_regions.lock() = after?;
+        }
+        Ok(())
+    }
+    fn scroll(&self, window: u64, n: u32, lines: i32) -> Result<bool, String> {
+        let ok = *self.0.scroll_ok.lock();
+        if ok {
+            if lines > 0 {
+                if let Some(next) = self.0.after_scroll_metadata.lock().pop_front() {
+                    *self.0.list_metadata.lock() = next;
+                }
+                if let Some(next) = self.0.after_scroll.lock().pop_front() {
+                    *self.0.tree.lock() = next;
+                }
+            }
+            self.0
+                .ui_calls
+                .lock()
+                .push(format!("scroll {window} {n} {lines}"));
+        }
+        Ok(ok)
     }
     fn set_text(&self, window: u64, n: u32, text: &str) -> Result<bool, String> {
         let ok = *self.0.set_text_ok.lock();
@@ -369,6 +568,21 @@ impl Ui for Fake {
     fn focus(&self, window: u64, n: u32) -> Result<(), String> {
         self.0.ui_calls.lock().push(format!("focus {window} {n}"));
         Ok(())
+    }
+    fn selected_text(&self, _window: u64, previous: Option<u64>) -> Result<(u64, String), String> {
+        self.0
+            .selected_range
+            .lock()
+            .clone()
+            .filter(|(range, _)| previous.is_none_or(|id| id == *range))
+            .ok_or_else(|| "Выделение изменилось".into())
+    }
+    fn confirms_paste(&self, _window: u64, key: u64, expected: &str) -> bool {
+        self.0
+            .pasted_range
+            .lock()
+            .take()
+            .is_some_and(|(k, text)| k == key && text == expected)
     }
     fn focused_password(&self) -> Option<bool> {
         if *self.0.password_unknown.lock() {
@@ -428,13 +642,13 @@ impl Input for Fake {
         self.0.typed.lock().push(text.into());
         Ok(())
     }
-    fn click(&self, x: i32, y: i32, button: MouseButton, double: bool) -> Result<(), String> {
-        self.0.clicks.lock().push((x, y, button, double));
-        Ok(())
-    }
-    fn wheel(&self, x: i32, y: i32, lines: i32) -> Result<(), String> {
-        self.0.wheels.lock().push((x, y, lines));
-        Ok(())
+    fn pointer(
+        &self,
+        at: Point,
+        motion: Motion,
+        check: &mut pointer::Check<'_>,
+    ) -> Result<(), String> {
+        pointer::drive(self, at, motion, check)
     }
     fn modifiers_down(&self) -> bool {
         let mut left = self.0.modifiers_down.lock();
@@ -446,7 +660,62 @@ impl Input for Fake {
     }
 }
 
+impl pointer::Driver for Fake {
+    fn hover(&self, at: Point) -> Result<(), String> {
+        self.0.moves.lock().push(at);
+        if let Some((n, name)) = self.0.replace_on_move.lock().take() {
+            if let Some(element) = self.0.tree.lock().iter_mut().find(|v| v.n == n) {
+                element.name = name;
+            }
+        }
+        if *self.0.stop_on_move.lock() == Some(self.0.moves.lock().len()) {
+            if let Some(c) = mika_core::work_order::current() {
+                c.orders.pause_order(c.stamp);
+            }
+            return Err("owner".into());
+        }
+        Ok(())
+    }
+    fn press(&self, _at: Point) -> Result<(), String> {
+        self.0.mouse_button.lock().push(true);
+        Ok(())
+    }
+    fn release(&self) -> Result<(), String> {
+        self.0.mouse_button.lock().push(false);
+        Ok(())
+    }
+    fn tap(&self, (x, y): Point, button: MouseButton) -> Result<(), String> {
+        self.0.clicks.lock().push((x, y, button, false));
+        Ok(())
+    }
+    fn wheel(&self, (x, y): Point, lines: i32) -> Result<(), String> {
+        self.0.wheels.lock().push((x, y, lines));
+        Ok(())
+    }
+    fn between_clicks(&self) {}
+}
+
 impl Screen for Fake {
+    fn fragment(&self, window: u64, surface: Rect, area: Rect) -> Result<Vec<u8>, String> {
+        let shot = self.capture(Some(window), 0)?;
+        let pic = crate::grid::decode(&shot.png).ok_or("png")?;
+        if shot.origin != (surface.x, surface.y)
+            || pic.width != surface.w as u32
+            || pic.height != surface.h as u32
+        {
+            return Err("moved".into());
+        }
+        let (part, _) = crate::grid::crop(
+            &pic,
+            crate::grid::Area {
+                x: area.x as f32,
+                y: area.y as f32,
+                w: area.w as f32,
+                h: area.h as f32,
+            },
+        );
+        crate::grid::encode(&part).ok_or_else(|| "png".into())
+    }
     fn capture(&self, window: Option<u64>, max_side: u32) -> Result<Shot, String> {
         self.0.captures.lock().push(window);
         if let Some((png, width, height)) = self.0.picture.lock().clone() {
@@ -475,7 +744,10 @@ impl Screen for Fake {
     fn ocr_words(&self, _png: &[u8]) -> Result<Vec<OcrWord>, String> {
         Ok(self.0.ocr_words.lock().clone())
     }
-    fn ocr(&self, _png: &[u8]) -> Result<String, String> {
+    fn ocr(&self, png: &[u8]) -> Result<String, String> {
+        if let Some(p) = crate::grid::decode(png) {
+            self.0.ocr_sizes.lock().push((p.width, p.height));
+        }
         let mut seq = self.0.ocr_seq.lock();
         if !seq.is_empty() {
             return Ok(seq.remove(0));
@@ -500,6 +772,12 @@ impl Vision for Fake {
     }
 
     async fn ask_frames(&self, pngs: &[Vec<u8>], question: &str) -> Result<String, String> {
+        use mika_core::disclosure::{source_needs, Category, Source};
+        self.0.media_sources.lock().push(
+            source_needs(Category::Image, Source::Screen)[0]
+                .source
+                .label(),
+        );
         self.0.vision_frames.lock().push(pngs.len());
         Ok(format!("вижу {} кадров, вопрос: {question}", pngs.len()))
     }
@@ -551,8 +829,17 @@ const SAVED_MARK: u32 = 0xC100;
 
 impl Fake {
     /// The clipboard takes `text`: like every real write, it drops the marks.
+    fn during_paste(&self) {
+        if let Some(range) = self.0.after_put_range.lock().take() {
+            *self.0.selected_range.lock() = Some(range);
+        }
+        if let Some(copy) = self.0.after_put_copy.lock().take() {
+            self.clip_write(&copy, false);
+        }
+    }
     fn clip_write(&self, text: &str, private: bool) {
         *self.0.clipboard.lock() = text.into();
+        *self.0.clipboard_sequence.lock() += 1;
         *self.0.clip_private.lock() = private;
         if let Some(history) = self.0.clip_watch.lock().as_ref() {
             if !private && !text.is_empty() {
@@ -563,12 +850,32 @@ impl Fake {
 }
 
 impl Clipboard for Fake {
+    fn sequence(&self) -> Option<u32> {
+        Some(*self.0.clipboard_sequence.lock())
+    }
     fn get(&self) -> Result<String, String> {
         Ok(self.0.clipboard.lock().clone())
     }
     fn set(&self, text: &str) -> Result<(), String> {
         self.clip_write(text, false);
+        self.during_paste();
         Ok(())
+    }
+    fn stage_text(&self, expected: u32, text: &str) -> Result<(SavedClip, u32), String> {
+        if self.sequence() != Some(expected) {
+            return Err("changed".into());
+        }
+        let saved = self.save()?;
+        self.clip_write(text, true);
+        let ours = self.sequence().unwrap();
+        self.during_paste();
+        Ok((saved, ours))
+    }
+    fn restore_staged(&self, expected: u32, saved: &SavedClip) -> Result<(), String> {
+        if self.sequence() != Some(expected) {
+            return Ok(());
+        }
+        self.restore(saved)
     }
     fn set_files(&self, paths: &[PathBuf]) -> Result<(), String> {
         *self.0.clip_files.lock() = paths.to_vec();
@@ -763,6 +1070,12 @@ impl SoundCapture for Fake {
 #[async_trait]
 impl SpeechToText for Fake {
     async fn transcribe(&self, wav: &[u8]) -> Result<String, String> {
+        use mika_core::disclosure::{source_needs, Category, Source};
+        self.0.media_sources.lock().push(
+            source_needs(Category::Audio, Source::Microphone)[0]
+                .source
+                .label(),
+        );
         self.0.stt_wavs.lock().push(wav.len());
         if *self.0.stt_fail_len.lock() == Some(wav.len()) {
             return Err("сбой распознавания".into());
@@ -778,6 +1091,12 @@ impl SpeechToText for Fake {
     async fn transcribe_segments(&self, wav: &[u8]) -> Result<Option<Vec<SpeechSegment>>, String> {
         let segments = self.0.stt_segments.lock().clone();
         if segments.is_some() {
+            use mika_core::disclosure::{source_needs, Category, Source};
+            self.0.media_sources.lock().push(
+                source_needs(Category::Audio, Source::Microphone)[0]
+                    .source
+                    .label(),
+            );
             self.0.stt_wavs.lock().push(wav.len());
         }
         Ok(segments)
@@ -943,6 +1262,7 @@ pub fn env_with(db: Arc<Db>, user_profile: &str) -> (ToolEnv, Arc<Fakes>) {
             calendar: Default::default(),
             docs: crate::docs::DocIndex::new(db.clone(), None),
             ffmpeg_path: Default::default(),
+            voice_notes: Default::default(),
             stt: fake(),
             av_outputs: Default::default(),
             triggers: mika_core::triggers::TriggerStore::new(db.clone()),
@@ -961,6 +1281,16 @@ pub fn env_with(db: Arc<Db>, user_profile: &str) -> (ToolEnv, Arc<Fakes>) {
         db,
     };
     (env, f)
+}
+
+pub(crate) fn desktop_order() -> mika_core::work_order::OrderContext {
+    use mika_core::work_order::{Goal, OrderContext, Scope, WorkOrders};
+    let orders = WorkOrders::new(mika_core::EventBus::new(64));
+    let id = orders.begin(Goal::new("Тестовое поручение"), Scope::default());
+    let stamp = orders.stamp(id).unwrap();
+    let ctx = OrderContext { orders, stamp };
+    assert!(ctx.claim_control());
+    ctx
 }
 
 pub async fn run(tool: &dyn Tool, args: Value) -> Result<ToolOutput, ToolError> {

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import MicProfile from './MicProfile.svelte';
   import ModelPicker from './ModelPicker.svelte';
+  import VoiceSample from './VoiceSample.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen as onEvent } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
@@ -49,6 +51,11 @@
     wake_engine: WakeEngine;
     wake_engine_used: WakeEngine;
     follow_up: boolean;
+    continuous: boolean;
+    local_recognition: boolean;
+    tiny_installed: boolean;
+    tiny_asr: boolean;
+    spellings: {heard:string; written:string}[];
     quick: boolean;
     duck_media: boolean;
     tts_style: string;
@@ -86,9 +93,38 @@
     try {
       await invoke('set_follow_up', { value: v });
       s.follow_up = v;
+      if (!v) s.continuous = false;
     } catch (e) {
       fail(e);
     }
+  }
+
+  let heardWord = $state('');
+  let written = $state('');
+  let saving = $state(false);
+  const engine = $derived(s?.tiny_asr ? 'tinyasr' : s?.local_recognition ? 'vosk' : 'auto');
+  const canHear = $derived(s && (engine === 'tinyasr' ? s.tiny_installed : engine === 'vosk' ? s.vosk_installed :
+    (s.tiny_installed || s.vosk_installed || !!s.stt_model.trim())));
+  async function setConversation(continuous: boolean, next: string) {
+    if (!s) return;
+    try {
+      const localRecognition = next !== 'auto', tinyAsr = next === 'tinyasr';
+      await invoke('set_conversation', { continuous, localRecognition, tinyAsr });
+      s.tiny_asr = tinyAsr;
+      s.continuous = continuous;
+      s.local_recognition = localRecognition;
+      if (continuous) s.follow_up = true;
+    } catch (e) { fail(e); }
+  }
+
+  async function spelling(remove?: string) {
+    if (!s || saving) return;
+    saving = true;
+    try {
+      s.spellings = await invoke('edit_spelling', { heard: remove ?? heardWord.trim(), written: remove ? null : written.trim() });
+      if (!remove) { heardWord = ''; written = ''; }
+    } catch (e) { fail(e); }
+    finally { saving = false; }
   }
 
   async function setQuick(v: boolean) {
@@ -375,6 +411,7 @@
 </script>
 
 {#if s}
+  <VoiceSample disabled={listening} />
   <Switch checked={s.speak_replies} title={t('voice.speak')} sub={t('voice.speak_sub')} onchange={setSpeak} />
 
   <div class="lbl top">{t('voice.engine')}</div>
@@ -464,6 +501,7 @@
       </select>
     </label>
   {/if}
+  <MicProfile selected={s.input_device} />
   <Switch checked={s.wake_enabled} title={t('voice.wake', { name: s.wake_phrase })} sub={t('voice.wake_sub', { name: s.wake_phrase })} onchange={setWake} />
   <label>
     <span class="lbl">{t('voice.wake_phrase')}</span>
@@ -481,7 +519,40 @@
     <p class="warn">{t('voice.wake_engine_missing')}</p>
   {/if}
   {#if wakeNote}<p class="hint">{wakeNote}</p>{/if}
-  <Switch checked={s.follow_up} title={t('voice.follow_up')} sub={t('voice.follow_up_sub')} onchange={setFollowUp} />
+  <section class="conversation-settings">
+    <Switch checked={s.follow_up} title={t('voice.follow_up')} sub={t('voice.follow_auto')} onchange={setFollowUp} />
+    <Switch checked={s.continuous} title={t('voice.continuous')} sub={t('voice.continuous_sub')} onchange={(v) => s && setConversation(v, engine)} />
+    <label>
+      <span class="lbl">{t('voice.recognition')}</span>
+      <select class="fld" data-recognizer value={engine} onchange={(e) => s && setConversation(s.continuous, e.currentTarget.value)}>
+        <option value="auto">{t('voice.recognition_auto')}</option>
+        <option value="tinyasr">{t('voice.recognition_tiny')}</option>
+        <option value="vosk">{t('voice.recognition_vosk')}</option>
+      </select>
+    </label>
+    <p class={canHear || engine === 'auto' ? 'hint' : 'warn'} data-engine-state aria-live="polite">
+      {#if engine === 'tinyasr'}{s.tiny_installed ? t('voice.tiny_info') : t('voice.tiny_missing')}
+      {:else if engine === 'vosk'}{s.vosk_installed ? t('voice.local_only_sub') : t('voice.local_needs')}
+      {:else}{t('voice.auto_info')}{/if}
+    </p>
+    <p class="hint">{t('voice.preview_sub')}</p>
+    <div class="lbl top">{t('voice.lexicon')}</div>
+    <p class="hint">{t('voice.lexicon_sub')}</p>
+    <form class="terms" onsubmit={(e) => { e.preventDefault(); spelling(); }}>
+      <label><span class="lbl">{t('voice.as_heard')}</span><input type="text" bind:value={heardWord} class="fld" maxlength="48" required /></label>
+      <label><span class="lbl">{t('voice.as_spelled')}</span><input type="text" bind:value={written} class="fld" maxlength="48" required /></label>
+      <button class="bt" data-save disabled={saving || heardWord.trim().length < 2 || written.trim().length < 2}>{t('voice.add_word')}</button>
+    </form>
+    {#if s.spellings?.length}
+      <ul>
+        {#each s.spellings as entry (entry.heard)}
+          <li><span>{entry.heard} → <b>{entry.written}</b></span>
+            <button class="bt" disabled={saving} onclick={() => spelling(entry.heard)}>{t('voice.del_word')}</button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
   <Switch checked={s.duck_media} title={t('voice.duck')} sub={t('voice.duck_sub')} onchange={setDuck} />
   <Switch checked={s.quick} title={t('voice.quick')} sub={t('voice.quick_sub')} onchange={setQuick} />
   <div class="lbl top">{t('voice.sherpa')}</div>
@@ -532,7 +603,7 @@
   </label>
   <div class="acts">
     <button class="bt pri" onclick={saveSpeech}>{t('providers.save')}</button>
-    <button class="bt" onclick={testMic} disabled={!s.microphone_enabled || !s.stt_model.trim()}>
+    <button class="bt" onclick={testMic} disabled={!s.microphone_enabled || !canHear}>
       {t(listening ? 'voice.mic_stop' : 'voice.mic_test')}
     </button>
   </div>
@@ -541,6 +612,13 @@
 {#if note}<p class="note {noteKind}">{note}</p>{/if}
 
 <style>
+  .conversation-settings { display: grid; gap: 9px; min-width: 0; }
+  .terms { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .terms label { flex: 1 1 120px; min-width: 0; }
+  .terms input { width: 100%; min-width: 0; }
+  .conversation-settings ul { padding: 0; margin: 0; }
+  .conversation-settings li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .conversation-settings li span { overflow-wrap: anywhere; }
   .top {
     margin-top: 18px;
   }

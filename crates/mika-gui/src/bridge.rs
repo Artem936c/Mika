@@ -23,18 +23,58 @@ pub fn spawn_bridge(app: AppHandle, bus: EventBus) {
         let mut failed: u64 = 0;
         loop {
             match rx.recv().await {
-                Ok(event) => match app.emit(EVENT_CHANNEL, &event) {
-                    Ok(()) => failed = 0,
-                    Err(e) => {
-                        if failed.is_multiple_of(EMIT_NOTE_EVERY) {
-                            log::warn!(
+                Ok(mut event) => {
+                    use mika_core::Event;
+                    use tauri::Manager;
+                    let on_call = || {
+                        app.state::<Arc<crate::app::Ctx>>()
+                            .config
+                            .lock()
+                            .voice
+                            .on_call
+                    };
+                    match &mut event {
+                        Event::OrderUpdated { order } if on_call() => order.title.clear(),
+                        Event::TaskUpdated { task } if on_call() => {
+                            task.title.clear();
+                            task.steps.clear()
+                        }
+                        Event::BgJobUpdated { job } if on_call() => job.redact_for_call(),
+                        Event::ToolFinished {
+                            data: Some(card),
+                            output,
+                            ..
+                        } if card["kind"] == "bg_job" && on_call() => {
+                            if let Ok(mut job) = serde_json::from_value::<mika_core::bgjobs::JobView>(
+                                card["job"].clone(),
+                            ) {
+                                job.redact_for_call();
+                                *card = serde_json::json!({"kind":"bg_job","job":job});
+                            } else {
+                                *card = serde_json::Value::Null;
+                            }
+                            output.clear();
+                        }
+                        _ => (),
+                    }
+                    match app.emit(EVENT_CHANNEL, mika_core::events::display_frame(&event)) {
+                        Ok(()) => failed = 0,
+                        Err(e) => {
+                            if failed.is_multiple_of(EMIT_NOTE_EVERY) {
+                                log::warn!(
                                 "the window does not take events, the chat may show nothing: failed_in_a_row={failed} error={e}"
                             );
+                            }
+                            failed += 1;
                         }
-                        failed += 1;
                     }
-                },
+                }
                 Err(RecvError::Lagged(n)) => {
+                    crate::body::reset(&app);
+                    let _ = app.emit(
+                        crate::tray::UI_CHANNEL,
+                        serde_json::json!({"action":"jobs_refresh"}),
+                    );
                     log::warn!("the window fell behind, the chat lost something: lost_events={n}")
                 }
                 Err(RecvError::Closed) => break,
@@ -65,18 +105,68 @@ pub fn set_island_rect(rect: tauri::State<'_, Arc<Mutex<IslandRect>>>, value: Is
 
 type CtxState<'a> = tauri::State<'a, Arc<crate::app::Ctx>>;
 
+/// Recover live indicators after the webview reloads. Grants never leave Rust.
+#[tauri::command]
+pub fn active_orders(ctx: CtxState<'_>) -> Vec<mika_core::work_order::OrderView> {
+    let mut list = ctx.session.orders.active();
+    if ctx.config.lock().voice.on_call {
+        for order in &mut list {
+            order.title.clear();
+        }
+    }
+    list
+}
+
+#[derive(serde::Serialize)]
+pub struct Snapshot {
+    seq: u64,
+    orders: Vec<mika_core::work_order::OrderView>,
+}
+#[tauri::command]
+pub fn order_snapshot(window: tauri::WebviewWindow, ctx: CtxState<'_>) -> Option<Snapshot> {
+    if window.label() != "island" || ctx.config.lock().voice.on_call {
+        return None;
+    }
+    let (seq, orders) = ctx.session.orders.active_snapshot();
+    (!ctx.config.lock().voice.on_call).then_some(Snapshot { seq, orders })
+}
+
+/// Accept only the task and its revision. Probe the real target on this PC.
+#[tauri::command]
+pub fn order_action(ctx: CtxState<'_>, task_id: u64, epoch: u64, action: String) -> bool {
+    use mika_core::work_order::{Stamp, TaskId};
+    let stamp = Stamp {
+        task_id: TaskId(task_id),
+        epoch,
+    };
+    match action.as_str() {
+        "pause" => ctx.session.orders.pause_order(stamp),
+        "resume" => ctx.session.resume_order(stamp),
+        "cancel" => ctx.session.orders.cancel_from_card(stamp),
+        _ => false,
+    }
+}
+
 /// Answers an open question or starts a reply in the background.
 /// The files attached in the chat go with it (decision 0053).
 #[tauri::command]
-pub fn send_message(app: AppHandle, ctx: CtxState<'_>, text: String) {
-    ctx.end_voice_dialog();
+pub fn send_message(app: AppHandle, ctx: CtxState<'_>, text: String) -> bool {
+    if ctx.session.confirms.pending().is_none() {
+        ctx.end_voice_dialog();
+    }
     let ctx = ctx.inner().clone();
+    if ctx.attachments.is_empty()
+        && crate::task_routes::prompt(&ctx, &text, crate::task_routes::capture(&ctx))
+    {
+        return true;
+    }
     // Session::submit spawns on tokio; run it inside the Tauri runtime.
     tauri::async_runtime::spawn(async move {
         if let Some(view) = crate::attachments::send_with_files(&ctx, &text) {
             crate::attachments::changed(&app, &view);
         }
     });
+    false
 }
 
 /// A click on the avatar: the emotion core shows the reaction for a few seconds.
@@ -244,12 +334,45 @@ pub fn save_llm_settings(
     Ok(())
 }
 
+#[tauri::command]
+pub fn inbox_sources(ctx: CtxState<'_>) -> Vec<mika_core::widget_access::GrantView> {
+    ctx.session.orders.widget_views()
+}
+
+/// IPC may close an existing source. Grants cannot be opened from a string,
+/// notification, template, rule, or model-supplied command.
+#[tauri::command]
+pub fn revoke_inbox_source(ctx: CtxState<'_>, task_id: u64, serial: u64) {
+    ctx.session
+        .orders
+        .revoke_widget_view(mika_core::work_order::TaskId(task_id), serial);
+    ctx.inbox.changed(&ctx);
+}
+
+#[tauri::command]
+pub fn cloud_status(ctx: CtxState<'_>) -> mika_core::disclosure::CloudView {
+    ctx.disclosure().status()
+}
+
+/// Only the local UI can revoke consent or re-enable the question. This
+/// command has no way of granting access.
+#[tauri::command]
+pub fn set_cloud_access(ctx: CtxState<'_>, ask: bool) -> mika_core::disclosure::CloudView {
+    if ask {
+        ctx.disclosure().ask_again();
+    } else {
+        ctx.disclosure().revoke();
+    }
+    ctx.disclosure().status()
+}
+
 /// Milliseconds to the first chunk of a tiny request.
 #[tauri::command]
 pub async fn test_provider(ctx: tauri::State<'_, Arc<crate::app::Ctx>>) -> Result<u64, String> {
     let cfg = ctx.config.lock().llm.clone();
     let provider =
-        mika_providers::build_provider(&cfg, ctx.secrets.as_ref()).map_err(|e| e.to_string())?;
+        mika_providers::build_provider_with(&cfg, ctx.secrets.as_ref(), ctx.disclosure().clone())
+            .map_err(|e| e.to_string())?;
     mika_providers::probe(provider.as_ref())
         .await
         .map(|d| d.as_millis() as u64)
@@ -261,6 +384,7 @@ pub struct UiSettings {
     web_enabled: bool,
     name: String,
     speak_replies: bool,
+    on_call: bool,
     microphone_enabled: bool,
     screen_enabled: bool,
     avatar_in_island: bool,
@@ -278,6 +402,7 @@ pub fn get_ui_settings(ctx: CtxState<'_>) -> UiSettings {
         web_enabled: c.tools.web_enabled,
         name: c.assistant.name.clone(),
         speak_replies: c.voice.speak_replies,
+        on_call: c.voice.on_call,
         microphone_enabled: c.privacy.microphone_enabled,
         screen_enabled: c.privacy.screen_enabled,
         avatar_in_island: c.avatar.in_island,
@@ -387,6 +512,7 @@ pub fn clean_name(value: &str) -> Result<String, String> {
 
 /// Tells every window to read the settings again.
 pub fn settings_changed(app: &AppHandle) {
+    crate::widget_window::mask(app);
     let _ = app.emit(
         crate::tray::UI_CHANNEL,
         serde_json::json!({ "action": "settings_changed" }),
@@ -396,6 +522,7 @@ pub fn settings_changed(app: &AppHandle) {
 /// A setting changed by conversation (decision 0046). Every window reads its
 /// settings again, and an open settings page draws itself anew.
 pub fn settings_changed_by_talk(app: &AppHandle, key: &str) {
+    crate::widget_window::mask(app);
     let _ = app.emit(
         crate::tray::UI_CHANNEL,
         serde_json::json!({ "action": "settings_changed", "by": "talk", "key": key }),

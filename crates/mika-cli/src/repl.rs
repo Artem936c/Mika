@@ -78,6 +78,9 @@ impl Renderer {
             Event::ConfirmResolved { answer, by, .. } => {
                 format!("[confirm] {answer:?} ({})", by.as_str()).to_lowercase()
             }
+            Event::ReminderFired { text, late_s, kind: mika_core::schedule::ReminderKind::Task, .. } => {
+                format!("[offer] {text} (late {late_s} s)")
+            }
             Event::ReminderFired { text, late_s, .. } => {
                 format!("[reminder] {text} (late {late_s} s)")
             }
@@ -85,6 +88,7 @@ impl Renderer {
                 format!("[notification] {app} — {title}: {text}")
             }
             Event::Remark { text, kind } => format!("[{kind}] {text}"),
+            Event::UiGuide {area:[x,y,w,h],..}=>format!("[guide] {x},{y} {w}x{h}"),
             Event::UiTarget { x, y, w, h } => format!("[target] {x},{y} {w}x{h}"),
             Event::Timing { stage, ms } => format!("[time] {stage} {ms} ms"),
             Event::VoicePhrase { levels, .. } => format!("[voice] phrase, {} steps", levels.len()),
@@ -96,6 +100,7 @@ impl Renderer {
                 "[skill] {actions} действия подряд: скажи «сохрани это как навык», чтобы повторять их по имени"
             ),
             Event::AvatarGesture { name, .. } => format!("[gesture] {name}"),
+            Event::OrderUpdated { order } => format!("[order] #{} {:?} · {}", order.task_id.0, order.phase, order.step_id),
             Event::TaskUpdated { task } => {
                 let done = task
                     .steps
@@ -176,6 +181,7 @@ mod tests {
         assert_eq!(
             r.render(&Event::BgJobUpdated {
                 job: mika_core::bgjobs::JobView {
+                    mark: None,
                     id: 3,
                     kind: "video_compress".into(),
                     title: "Сжать «отпуск.mp4»".into(),

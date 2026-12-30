@@ -3,16 +3,29 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import Chat from './lib/Chat.svelte';
+  import Workspace from './lib/widgets/Workspace.svelte';
+  import {games} from './lib/games/session.svelte';
+  import {papers} from './lib/papers/session.svelte';
+  import DeskHost from './lib/widgets/DeskHost.svelte';
+  import {inbox} from './lib/widgets/inbox.svelte';
+  import {graph} from './lib/widgets/load.svelte';
+  import {music} from './lib/widgets/player.svelte';
+  import { desk, type Page, type Tab } from './lib/widgets/board.svelte';
   import ConfirmCard from './lib/ConfirmCard.svelte';
   import Face from './lib/Face.svelte';
   import Island from './lib/Island.svelte';
   import Settings from './lib/Settings.svelte';
   import Welcome from './lib/Welcome.svelte';
   import { isEmotion, reduceEmotion, type Emotion } from './lib/avatar';
+  import {starts} from './lib/flows/starts.svelte';
+  import {studio as commandStudio} from './lib/flows/studio.svelte';
+  import { demonstration } from './lib/flows/demo.svelte';
+  import { jobFeed } from './lib/widgetFeed';
+  import { assignments } from './lib/parallel/tasks.svelte';
   import { listJobs, recordingOf, reduceJobsSeen, reduceRecording, type JobsSeen } from './lib/bgjobs';
   import { addJobs, fromHistory, reduceChat, refreshJobs, takeOffer, type ChatItem } from './lib/chat';
   import { reducePending, showsWhole, untranslated, type Pending } from './lib/confirm';
-  import { selectionFrom, type Selection } from './lib/selection';
+  import { selectionFrom, type Selection, type Rewrite } from './lib/selection';
   import {
     dictationFrom,
     hotkeyNoticeOf,
@@ -50,7 +63,6 @@
   import { EDGES, resizeFrom } from './lib/drag';
   import { layerIn, layerOut } from './lib/layer';
 
-  const CANVAS_WIDTH = 1000;
   const ORDER: AssistantState[] = ['idle', 'listening', 'thinking', 'speaking', 'awaiting_confirm'];
 
   interface UiSettings {
@@ -81,7 +93,11 @@
   /** She sleeps: the pause she was asked for (decision 0050). */
   let sleeping = $state(false);
   let view = $state<View>('island');
-  let settingsStart = $state<'persona' | 'providers' | 'journal'>('persona');
+  const mock=import.meta.env.DEV?new URLSearchParams(location.search).get('mock'):null;
+  const shell=!mock||mock==='home';
+  let page=$state<Page>(shell?'home':'chat');
+  let settingsStart=$state<Tab>('persona');
+  function settings(tab:Tab) {settingsStart=tab;view='settings';}
   let items = $state<ChatItem[]>([]);
   let name = $state('');
   let speak = $state(true);
@@ -149,7 +165,7 @@
     pending ? confirmShape(pending.assessment.target, showsWhole(pending.tool), untranslated(pending, lang())) : null,
   );
   const shape: IslandShape = $derived(
-    view === 'island' ? (asking ?? ISLAND_SHAPES[faceState]) : viewShape(view, current, avatarInIsland),
+    view === 'island' ? (asking ?? ISLAND_SHAPES[faceState]) : viewShape(view, current, avatarInIsland, innerWidth),
   );
   const tone = $derived(
     pending
@@ -160,6 +176,12 @@
         ? 'glow'
         : 'none',
   );
+
+  $effect(()=>{
+    if(pending) for (const dlg of document.querySelectorAll('dialog[data-workspace-sheet][open]')) {
+      dlg.dispatchEvent(new Event('cancel',{cancelable:true}));
+    }
+  });
 
   function answer(a: 'once' | 'always' | 'deny') {
     if (pending) invoke('answer_confirm', { id: pending.id, answer: a });
@@ -193,7 +215,8 @@
   function applyMode(v: boolean) {
     if (v === windowed) return;
     windowed = v;
-    // The ordinary window always shows the chat; the island starts folded.
+    // Preserve old conversations and permission prompts when changing mode.
+    if(v && shell && view==='island' && !pending && !selection && !screenAsk) page='home';
     view = v ? 'chat' : 'island';
   }
 
@@ -208,6 +231,11 @@
   /** Cards for the background jobs that still run: the chat is drawn anew at start and after «new chat». */
   /** Another conversation is open (decision 0052): the chat draws its history and the cards of running jobs. */
   async function showConversation() {
+    void papers.end();
+    games.hide();
+    assignments.reset();
+    void assignments.read();
+    selection = null;
     reply = '';
     task = null;
     screenAsk = null;
@@ -232,26 +260,35 @@
   }
 
   // Click-through rectangle follows the shape: union during the transition, then the new one (decision 0001).
-  let lastShape: IslandShape | null = null;
+  let previousRect: ReturnType<typeof rectForShape> | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     const next = shape;
-    const nextRect = rectForShape(next, CANVAS_WIDTH);
+    const nextRect = rectForShape(next, innerWidth);
     clearTimeout(settleTimer);
-    const value = lastShape ? unionRect(rectForShape(lastShape, CANVAS_WIDTH), nextRect) : nextRect;
+    const value = previousRect ? unionRect(previousRect, nextRect) : nextRect;
     invoke('set_island_rect', { value });
     settleTimer = setTimeout(() => invoke('set_island_rect', { value: nextRect }), 700);
-    lastShape = next;
+    previousRect = nextRect;
   });
 
   function onEvent(payload: unknown) {
+    if ((payload as {type?:string}|null)?.type === 'bg_job_updated') {
+      // A terminal event can overtake both the initial tool answer and the
+      // first snapshot. Never replay an older progress event into the chat.
+      if (!jobFeed.event(payload)) {
+        if (jobFeed.value.masked) recording=reduceRecording(recording,payload);
+        return;
+      }
+    }
     current = reduceState(current, payload);
     paused = reducePaused(paused, payload);
     sleeping = reduceSleeping(sleeping, payload);
     emotion = reduceEmotion(emotion, payload);
     items = reduceChat(items, payload);
     pending = reducePending(pending, payload, Date.now());
-    task = reduceTask(task, payload);
+    assignments.update(payload);
+    if(!jobFeed.value.masked)task = reduceTask(task, payload);
     recording = reduceRecording(recording, payload);
     // A job card comes with the answer of its tool, and an event of the job can be here before it.
     jobsSeen = reduceJobsSeen(jobsSeen, payload);
@@ -289,7 +326,7 @@
     mic = s.microphone_enabled;
     applyMode(s.windowed === true);
     // First run: the welcome screen opens by itself and takes the keyboard.
-    if (s.onboarded === false && view === 'island') {
+    if (s.onboarded === false && (view === 'island' || windowed && view==='chat')) {
       view = 'welcome';
       invoke('focus_island');
     }
@@ -327,9 +364,11 @@
   }
 
   function openPanel() {
-    if (view !== 'island') return;
+    if (view==='welcome') return;
+    page='chat';
+    if (view !== 'island' && !windowed) return;
     settingsStart = needsSetup ? 'providers' : 'persona';
-    view = needsSetup ? 'settings' : 'chat';
+    view = 'chat';
   }
 
   function onIslandClick(e: MouseEvent) {
@@ -342,6 +381,29 @@
   onMount(() => {
     let unlisten: (() => void) | undefined;
     let unlistenUi: (() => void) | undefined;
+    const stopJobs=jobFeed.start();
+    const demoPoll=setInterval(()=>{if(demonstration.live)void demonstration.read();},550);
+    const offJobs=jobFeed.subscribe(feed=>{
+      demonstration.show(feed.ready&&!feed.masked);
+      if(feed.masked)commandStudio.mask();
+      assignments.visible(feed.ready&&!feed.masked);
+      if (feed.masked) {
+        if(feed.ready&&selection){
+          const id=selection.id;
+          selection=null;
+          void invoke('selection_clear',{id}).catch(()=>{});
+        }
+        task=null; jobsSeen={}; return;
+      }
+      const list=[];
+      for (const state of Object.values(feed.runs)) {
+        if (!state.job || state.resync || state.connection !== 'connected') continue;
+        jobsSeen=reduceJobsSeen(jobsSeen,{type:'bg_job_updated',job:state.job});
+        list.push(state.job);
+      }
+      items=refreshJobs(items,jobsSeen);
+      if (feed.online) recording=recordingOf(list);
+    });
     startModelState();
     startVoice();
     startLive();
@@ -367,19 +429,107 @@
     loadIdle();
     // Often enough to follow the player; the weather behind it is cached for half an hour.
     const idleTimer = setInterval(loadIdle, 15_000);
-    listen('mika://event', (e) => onEvent(e.payload)).then((u) => (unlisten = u));
-    listen<{ action?: string }>('mika://ui', (e) => {
+    listen('mika://event', (e) => onEvent(e.payload)).then(async (u) => {
+      unlisten = u;
+      // The subscription comes first. A newer event always wins over this snapshot.
+      await assignments.read();
+      if(!jobFeed.value.masked)for(const entry of assignments.list) task=reduceTask(task,{type:'order_updated',order:entry.order});
+    });
+    listen<{ action?: string; id?:string; offer?:unknown;text?: string; available?: boolean;token?:number|null;game?:'open'|'recap'|'hint'|'next';prompt?:{show:'open'|'period'|'status'|'evidence';period?:string} }>('mika://ui', (e) => {
+      if (e.payload?.action === 'voice_note' && e.payload.available&&!jobFeed.value.masked &&
+          !(windowed&&view==='chat'&&page==='commands'&&commandStudio.pane==='run'&&commandStudio.expansion?.telegram)) openPanel();
+      if(e.payload?.action==='task_offer'&&view!=='welcome'&&!pending&&!desk.masked){
+        void (async()=>{
+          const next=await assignments.receive(e.payload.offer);
+          if(pending||desk.masked)return;
+          if(next){
+            if(!windowed)await setWindowed(true);
+            if(windowed&&!pending&&!desk.masked){page=next;view='chat'}
+          }else if(!windowed&&(assignments.note||assignments.offer)){
+            notice=t(assignments.note?'parallel.'+assignments.note as import('./lib/i18n').MessageKey:'parallel.choose');
+            clearTimeout(noticeTimer);
+            noticeTimer=setTimeout(()=>notice='',NOTICE_MS);
+          }
+        })();
+      }
+      if(e.payload?.action==='flow_changed'&&!desk.masked)void starts.read();
+      if(e.payload?.action==='flow_route'&&e.payload.token&&view!=='welcome'&&!pending&&!desk.masked){
+        const id=e.payload.token;
+        void (async()=>{
+          if(!windowed)await setWindowed(true);
+          if(!windowed||pending||desk.masked)return;
+          await starts.receive(id);
+          if(windowed&&!pending&&!desk.masked){
+            page='commands';view='chat';
+          }else starts.mask();
+        })();
+      }
+      if(e.payload?.action==='game_prompt'&&e.payload.game&&view!=='welcome'&&!pending&&!desk.masked){
+        const {token,game}=e.payload;
+        void (async()=>{
+          if(game==='open'&&!windowed)await setWindowed(true);
+          if(game!=='open')await games.prompt(token??null,game);
+          if(windowed&&!pending&&!desk.masked&&(game==='open'||(page==='chat'&&token===games.view?.task))){
+            page='games';view='chat';
+          }
+        })();
+      }
+      if(e.payload?.action==='report_prompt'&&e.payload.prompt&&view!=='welcome'&&!pending&&!desk.masked){
+        const {prompt,token}=e.payload;
+        void (async()=>{
+          if(!windowed)await setWindowed(true);
+          const destination=await papers.prompt(token??null,prompt.show,prompt.period);
+          if(destination&&windowed&&!pending&&!desk.masked){page=destination;view='chat'}
+        })();
+      }
+      if(e.payload?.action==='inbox' &&view!=='welcome'&&!pending&&!desk.masked){
+        void (async()=>{
+          if(!windowed)await setWindowed(true);
+          if(windowed){page='home';view='chat';inbox.display();}
+        })();
+      }
+      if(e.payload?.action==='load_chart'&&view!=='welcome'&&!pending&&desk.known){
+        void (async()=>{
+          if(!windowed)await setWindowed(true);
+          if(windowed){page='home';view='chat';graph.open=true;}
+        })();
+      }
+      if(e.payload?.action==='player_call'&&view!=='welcome'&&!pending&&!desk.masked){
+        void (async()=>{
+          if(!windowed)await setWindowed(true);
+          if(windowed){page='home';view='chat';music.display(true);}
+        })();
+      }
+      if(e.payload?.action==='workday' && view!=='welcome'&&!pending){
+        const open=async()=>{
+          if(!windowed)await setWindowed(true);
+          if(windowed){desk.workday=true;page='places';view='chat';}
+        };
+        void open();
+      }
+      if (e.payload?.action === 'open_mic_lesson') { page='chat'; view='chat'; }
+      if (e.payload?.action === 'mic_lesson' && e.payload.available) openPanel();
+      if (e.payload?.action === 'voice_draft' && typeof e.payload.text === 'string') {
+        draft = draft ? draft + ' ' + e.payload.text : e.payload.text;
+        openPanel();
+      }
       if (e.payload?.action === 'open_chat') openPanel();
+      if(e.payload?.action==='selection_revoked'&&selection?.id===e.payload.id)selection=null;
       const picked = selectionFrom(e.payload);
       if (picked) {
-        selection = picked;
-        openPanel();
+        if(jobFeed.value.ready && jobFeed.value.masked){
+          void invoke('selection_clear',{id:picked.id}).catch(()=>{});
+        }else{
+          selection = picked;
+          if(!(windowed&&view==='chat'&&page==='commands'&&commandStudio.pane==='run'&&commandStudio.expansion?.selection))openPanel();
+        }
       }
       const dictated = dictationFrom(e.payload);
       if (dictated !== undefined) dictation = dictated;
       const asked = screenAskFrom(e.payload);
       if (asked && screenAskLands(view, needsSetup) === 'chat') {
         screenAsk = asked;
+        page='chat';
         // From the settings too: the card lives in the chat.
         view = 'chat';
       } else if (asked) {
@@ -393,7 +543,11 @@
       }
       // The app threw the picture away (five minutes, the screen switch or the action off).
       if (screenAskGone(e.payload)) screenAsk = null;
-      if (e.payload?.action === 'settings_changed') loadUi();
+      if (e.payload?.action === 'jobs_refresh'){void jobFeed.refresh();void assignments.read();}
+      if (e.payload?.action === 'settings_changed') {
+        void jobFeed.refresh(true);
+        loadUi();
+      }
     }).then((u) => (unlistenUi = u));
 
     const onKey = (e: KeyboardEvent) => {
@@ -409,6 +563,10 @@
     return () => {
       removeEventListener('blur', onBlur);
       removeEventListener('focus', onFocus);
+      assignments.visible(false);
+      offJobs();
+      stopJobs();
+      clearInterval(demoPoll);demonstration.show(false);
       clearInterval(idleTimer);
       clearTimeout(noticeTimer);
       unlisten?.();
@@ -422,7 +580,18 @@
 
 <svelte:window bind:innerWidth />
 
+{#snippet permissionLayer()}
+  {#if pending}
+    <div class="access-layer" role="dialog" aria-modal="true" aria-label={pending.assessment.summary}>
+      <div class="access-sheet">
+        <ConfirmCard {pending} onanswer={answer} compact />
+      </div>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet settingsPanel()}
+  <div class="config-panel" inert={!!pending}>
   <Settings
     {name}
     {emotion}
@@ -436,9 +605,12 @@
       if (crashed) loadCrash();
     }}
   />
+  </div>
+  {@render permissionLayer()}
 {/snippet}
 
 {#snippet welcomePanel()}
+  <div class="config-panel" inert={!!pending}>
   <Welcome
     {name}
     ondone={() => {
@@ -447,6 +619,8 @@
       loadUi();
     }}
   />
+  </div>
+  {@render permissionLayer()}
 {/snippet}
 
 {#snippet chatPanel()}
@@ -462,12 +636,13 @@
     {task}
     {emotion}
     {windowed}
-    wide={avatarInIsland && (!windowed || innerWidth >= WIDE_FROM)}
+    wide={avatarInIsland && innerWidth >= WIDE_FROM+(shell&&windowed?220:0)}
     {needsSetup}
     {crashed}
     onjournal={openJournal}
     oncrashclose={closeCrash}
     onanswer={answer}
+    onreport={()=>{page='docs';view='chat'}}
     onsend={(text) => invoke('send_message', { text })}
     onskill={(id) => {
       items = takeOffer(items, id);
@@ -500,18 +675,24 @@
     onmic={setMic}
     onlisten={() => invoke('voice_listen')}
     onwindowed={setWindowed}
-    {selection}
-    onselection={(action) => invoke('selection_action', { action })}
-    onselectionpaste={() => invoke('selection_paste')}
-    onselectionclose={() => {
-      selection = null;
-      invoke('selection_clear');
+    selection={$jobFeed.ready&&!$jobFeed.masked?selection:null}
+    onselection={(id, action) => invoke<Rewrite | null>('selection_action', { id, action })}
+    onselectionpaste={(id, preview) => invoke<void>('selection_paste', { id, preview })}
+    onselectionclose={(id) => {
+      if (selection?.id === id) selection = null;
+      invoke('selection_clear', { id });
     }}
     {screenAsk}
     onscreenaskclose={() => (screenAsk = null)}
   />
 {/snippet}
 
+<DeskHost {task} {idle} onreveal={async key=>{
+  if(view==='welcome'||pending)return;
+  if(!windowed) await setWindowed(true);
+  page=key==='places'?'places':key==='game'?'games':'home';view='chat';desk.focus=key==='places'||key==='game'?null:key;
+  await invoke('focus_island');
+}}/>
 {#if windowed}
   <div class="win">
     {#if recording !== null}
@@ -522,6 +703,13 @@
       {@render welcomePanel()}
     {:else if view === 'settings'}
       {@render settingsPanel()}
+    {:else if shell}
+      <div class="shell" inert={!!pending && page!=='chat'}>
+        <Workspace bind:page bind:draft selection={$jobFeed.ready&&!$jobFeed.masked?selection:null} {settings} {name} {mic} {emotion} {task} status={current} paused={paused||sleeping}
+          disabled={!!pending} chat={chatPanel} send={text=>invoke<boolean>('send_message',{text})}
+          hideTask={()=>task=null} pin={()=>setWindowed(false)} stop={()=>invoke('stop')}/>
+      </div>
+      {#if page!=='chat'}{@render permissionLayer()}{/if}
     {:else}
       {@render chatPanel()}
     {/if}
@@ -559,9 +747,9 @@
           {tool}
           {emotion}
           {speak}
-          weather={idle.weather}
-          timer={idle.reminder}
-          track={idle.track}
+          weather={desk.masked?null:idle.weather}
+          timer={desk.masked?null:idle.reminder}
+          track={desk.masked?null:idle.track}
           dictation={dictation?.phase ?? null}
           {paused}
           {sleeping}
@@ -574,9 +762,22 @@
 {/if}
 
 <style>
+  .config-panel { width: 100%; height: 100%; }
+  .access-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    display: grid;
+    place-items: center;
+    overflow: auto;
+    background: rgb(2 3 10 / 67%);
+    backdrop-filter: blur(4px);
+  }
+  .access-sheet { width: min(100%, 490px); min-width: 0; }
   /* Each form keeps its final size while the island springs to it. */
   /* Ordinary window: the chat or the settings fill it. The window itself is
      transparent and frameless, so the page draws the rounded edge. */
+  .shell {height:100%;}
   .win {
     position: fixed;
     inset: 0;

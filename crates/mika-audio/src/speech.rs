@@ -1671,6 +1671,7 @@ mod tests {
     fn task_with(finished: bool, ok: bool) -> Event {
         Event::TaskUpdated {
             task: mika_core::task::Task {
+                owner: None,
                 title: "Задача".into(),
                 steps: Vec::new(),
                 finished,

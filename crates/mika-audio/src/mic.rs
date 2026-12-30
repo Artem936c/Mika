@@ -268,6 +268,30 @@ impl SystemMicrophone {
             .unwrap_or_default()
     }
 
+    /// Metadata for a guided level test. If a named input has disappeared,
+    /// do not report the default microphone in its place.
+    pub fn inputs(&self) -> (Vec<(String, String)>, String) {
+        let host = cpal::default_host();
+        let wanted = self.wanted.read().clone();
+        let devices: Vec<_> = host
+            .input_devices()
+            .into_iter()
+            .flatten()
+            .filter_map(|device| Some((device_name(&device)?, device.id().ok()?.to_string())))
+            .collect();
+        let selected = if wanted.trim().is_empty() {
+            host.default_input_device()
+                .as_ref()
+                .and_then(device_name)
+                .unwrap_or_default()
+        } else if devices.iter().any(|(n, _)| n == &wanted) {
+            wanted
+        } else {
+            String::new()
+        };
+        (devices, selected)
+    }
+
     fn device(&self) -> Option<cpal::Device> {
         let host = cpal::default_host();
         let wanted = self.wanted.read().clone();
@@ -297,6 +321,30 @@ impl SystemMicrophone {
     /// Sound flows while the returned stream lives.
     pub fn open(&self, tx: mpsc::Sender<Vec<f32>>) -> Result<(cpal::Stream, u32), MicError> {
         let device = self.device().ok_or(MicError::NoDevice)?;
+        Self::open_input(device, tx)
+    }
+
+    pub fn open_exact(
+        &self,
+        name: &str,
+        identity: &str,
+        tx: mpsc::Sender<Vec<f32>>,
+    ) -> Result<(cpal::Stream, u32), MicError> {
+        let device = self.device().ok_or(MicError::NoDevice)?;
+        if name.is_empty()
+            || identity.is_empty()
+            || device_name(&device).as_deref() != Some(name)
+            || device.id().ok().is_none_or(|id| id.to_string() != identity)
+        {
+            return Err(MicError::NoDevice);
+        }
+        Self::open_input(device, tx)
+    }
+
+    fn open_input(
+        device: cpal::Device,
+        tx: mpsc::Sender<Vec<f32>>,
+    ) -> Result<(cpal::Stream, u32), MicError> {
         let config = device.default_input_config().map_err(failed)?;
         let channels = config.channels() as usize;
         let rate = config.sample_rate();

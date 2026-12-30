@@ -33,7 +33,11 @@ try {
 // The click-target frame loads it with `?view=target`.
 const view = params.get('view');
 const { default: Root } =
-  view === 'avatar'
+  view === 'desk'
+    ? await import('./DesktopWidget.svelte')
+    : view === 'control-lab'
+    ? await import('./ControlLab.svelte')
+    : view === 'avatar'
     ? await import('./AvatarWindow.svelte')
     : view === 'target'
       ? await import('./TargetFrame.svelte')

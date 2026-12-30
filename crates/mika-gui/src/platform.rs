@@ -9,7 +9,7 @@ use mika_core::paths::{config_path, data_dir, logs_dir, models_dir, motions_dir}
 use mika_core::secrets::SecretStore;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = "Mika";
+const RUN_VALUE: &str = mika_core::paths::PROFILE_NAME;
 const WINDOWS_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 
 /// Opens the journal of the app in the logs folder and makes it the sink of
@@ -93,17 +93,22 @@ pub fn windows_build() -> String {
 /// Holds the named mutex for the life of the process.
 pub struct InstanceGuard(#[allow(dead_code)] isize);
 
-/// Name of the single-instance mutex. A separate data folder (`MIKA_DATA_DIR`, used
+/// Name of the single-instance mutex. A separate data folder (the profile override, used
 /// for test profiles) is a separate assistant and gets its own name.
 pub fn instance_name(data_dir: Option<&str>) -> String {
+    let prefix = if mika_core::paths::DEVELOPMENT {
+        "Local\\MikaDevAssistantSingleInstance"
+    } else {
+        "Local\\MikaAssistantSingleInstance"
+    };
     match data_dir.filter(|d| !d.is_empty()) {
         Some(dir) => {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             dir.to_lowercase().hash(&mut h);
-            format!("Local\\MikaAssistantSingleInstance-{:016x}", h.finish())
+            format!("{prefix}-{:016x}", h.finish())
         }
-        None => "Local\\MikaAssistantSingleInstance".into(),
+        None => prefix.into(),
     }
 }
 
@@ -111,7 +116,7 @@ pub fn instance_name(data_dir: Option<&str>) -> String {
 pub fn single_instance() -> Option<InstanceGuard> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let dir = std::env::var("MIKA_DATA_DIR").ok();
+    let dir = std::env::var(mika_core::paths::DATA_OVERRIDE).ok();
     let name: Vec<u16> = format!("{}\0", instance_name(dir.as_deref()))
         .encode_utf16()
         .collect();
@@ -250,6 +255,8 @@ mod tests {
     #[test]
     fn test_profiles_get_their_own_instance() {
         let main = instance_name(None);
+        assert_eq!(main, "Local\\MikaDevAssistantSingleInstance");
+        assert_eq!(RUN_VALUE, "Mika Dev");
         assert_eq!(main, instance_name(Some("")));
         let a = instance_name(Some(r"C:\tmp\a"));
         assert_ne!(a, main);

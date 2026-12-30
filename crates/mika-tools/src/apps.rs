@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::desktop_route::{focus as take_focus, verified};
 use async_trait::async_trait;
 use mika_core::gate::Approval;
 use mika_core::llm::ToolSpec;
@@ -11,6 +12,7 @@ use mika_core::policy::blind::{is_blind_title, BLIND_REFUSAL};
 use mika_core::tools::{
     arg_str, arg_str_opt, spec, Assessment, RiskLevel, Tool, ToolError, ToolOutput,
 };
+use mika_core::work_order::{captured, current};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -114,9 +116,44 @@ impl OpenAppTool {
         }
     }
 
+    /// Do not use partial executable names or a .url shortcut to open the
+    /// Telegram client. A browser, uninstall entry or helper is not a chat.
+    pub(crate) fn telegram_target(&self) -> Option<String> {
+        let valid = |title: &str| {
+            matches!(
+                title.trim().to_lowercase().as_str(),
+                "telegram" | "telegram desktop" | "телеграм"
+            )
+        };
+        self.shortcut_dirs
+            .iter()
+            .flat_map(|dir| shortcuts_in(dir, 4))
+            .find(|file| {
+                file.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+                    && file
+                        .file_stem()
+                        .is_some_and(|s| valid(&s.to_string_lossy()))
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| {
+                self.launcher
+                    .start_apps()
+                    .into_iter()
+                    .find(|(name, id)| valid(name) && !id.trim().is_empty())
+                    .map(|(_, id)| format!("shell:AppsFolder\\{id}"))
+            })
+    }
+
     /// (display name, what to open)
-    fn resolve(&self, name: &str) -> Option<(String, String)> {
+    pub(crate) fn resolve(&self, name: &str) -> Option<(String, String)> {
         let n = name.trim().to_lowercase();
+        if matches!(
+            n.as_str(),
+            "телеграм" | "telegram" | "telegram.exe" | "telegram desktop"
+        ) {
+            return self.telegram_target().map(|path| ("telegram".into(), path));
+        }
         if let Some((_, target)) = ALIASES.iter().find(|(a, _)| *a == n) {
             return Some((n.clone(), (*target).to_string()));
         }
@@ -177,6 +214,15 @@ impl OpenAppTool {
     fn running(&self, name: &str) -> Option<WindowInfo> {
         let windows = self.windows.as_ref()?;
         let n = name.trim().to_lowercase();
+        if matches!(
+            n.as_str(),
+            "телеграм" | "telegram" | "telegram.exe" | "telegram desktop"
+        ) {
+            return windows
+                .list()
+                .into_iter()
+                .find(|w| crate::telegram_desktop::is_client(&w.process) && !w.title.is_empty());
+        }
         let hint = SHORTCUT_HINTS
             .iter()
             .find(|(a, _)| *a == n)
@@ -224,6 +270,15 @@ impl Tool for OpenAppTool {
 
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
         let name = arg_str(args, "name")?;
+        if current().is_some() && self.running(name).is_some() {
+            return Ok(Assessment::new(
+                RiskLevel::Low,
+                "Проверить запущенную программу",
+                name,
+                "Окно останется в фоне",
+            )
+            .with_scope(name));
+        }
         let Some((display, target)) = self.resolve(name) else {
             let w = self
                 .running(name)
@@ -252,12 +307,17 @@ impl Tool for OpenAppTool {
         _c: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let name = arg_str(&args, "name")?;
+        if current().is_some() && self.running(name).is_some() {
+            return Ok(ToolOutput::new(format!(
+                "Программа «{name}» уже открыта. Фокус оставила у пользователя."
+            )));
+        }
         let Some((display, target)) = self.resolve(name) else {
             let w = self
                 .running(name)
                 .ok_or_else(|| failed(format!("не нашла программу «{name}»")))?;
             if let Some(windows) = &self.windows {
-                crate::sys::focus(windows, w.id).await.map_err(failed)?;
+                let _lease = take_focus(windows, w.id, "Программа уже открыта.").await?;
             }
             return Ok(ToolOutput::new(format!(
                 "«{name}» уже открыта: переключила на окно «{}» ({}). Дальше ui_read или ui_click с window.",
@@ -269,7 +329,15 @@ impl Tool for OpenAppTool {
             .as_ref()
             .map(|w| w.list().into_iter().map(|w| w.id).collect())
             .unwrap_or_default();
+        if current().is_some_and(|c| c.goal().is_none()) {
+            return Err(ToolError::Cancelled);
+        }
         self.launcher.open(&target, None).map_err(failed)?;
+        if current().is_some() {
+            return Ok(ToolOutput::new(format!(
+                "Запросила запуск «{display}». Для чтения выбери новое окно."
+            )));
+        }
         if self.windows.is_none() {
             return Ok(ToolOutput::new(format!("Запущено: {display}.")));
         }
@@ -495,7 +563,7 @@ struct TabsRead {
 
 async fn read_tabs(ui: &Arc<dyn Ui>, window: u64) -> Result<TabsRead, String> {
     let ui = ui.clone();
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(captured(move || {
         let tabs = ui.tabs(window)?;
         Ok(TabsRead {
             tabs: tabs
@@ -507,7 +575,7 @@ async fn read_tabs(ui: &Arc<dyn Ui>, window: u64) -> Result<TabsRead, String> {
                 .collect(),
             cut: ui.tabs_cut(window),
         })
-    })
+    }))
     .await
     .map_err(|e| e.to_string())?
 }
@@ -955,6 +1023,12 @@ impl Tool for ListWindowsTool {
         // A browser that did not answer: its other windows are not asked.
         let mut gave_up = false;
         for w in &list {
+            if current().is_some() && verified(&*self.windows, w.id).is_err() {
+                if !w.process.is_empty() {
+                    lines.push(format!("{} · окно не выбрано", w.process));
+                }
+                continue;
+            }
             lines.push(format!("{} — {}", w.title, w.process));
             let Some(ui) = ui.filter(|_| is_browser(w)) else {
                 continue;
@@ -1057,11 +1131,27 @@ impl FocusWindowTool {
             pick,
             blind,
         } = found;
+        let _lease = if current().is_some() {
+            if pick.more > 0 {
+                return Err(failed(
+                    "Несколько вкладок с таким названием. Уточни вкладку.",
+                ));
+            }
+            take_focus(
+                &self.windows,
+                w.id,
+                "Чтобы переключить вкладку, нужно активировать её окно.",
+            )
+            .await?
+        } else {
+            None
+        };
         let name = tab_label(&pick.name);
         let chosen = pick.selected != Some(true);
         if chosen {
             let (ui, id, index) = (ui.clone(), w.id, pick.index);
-            tokio::task::spawn_blocking(move || ui.select_tab(id, index))
+            verified(&*self.windows, id)?;
+            tokio::task::spawn_blocking(captured(move || ui.select_tab(id, index)))
                 .await
                 .map_err(|e| failed(e.to_string()))?
                 .map_err(|why| {
@@ -1071,15 +1161,28 @@ impl FocusWindowTool {
                     ))
                 })?;
         }
-        crate::sys::focus(&self.windows, w.id)
-            .await
-            .map_err(|why| {
-                failed(if chosen {
-                    format!("Вкладку {name} открыла, но окно вперёд не вышло: {why}")
-                } else {
-                    format!("Вкладка {name} уже открыта, но окно вперёд не вышло: {why}")
-                })
-            })?;
+        if let Some(ctx) = current() {
+            let old = ctx
+                .orders
+                .source(ctx.stamp, w.id)
+                .ok_or(ToolError::Cancelled)?;
+            let fresh = crate::observation::probe(&*self.windows, w.id)
+                .filter(|s| s.id == old.id)
+                .ok_or_else(|| failed("Не удалось подтвердить выбранное окно."))?;
+            if old != fresh {
+                return Ok(ToolOutput::new(format!("Запросила вкладку {name}. Документ изменился. Подтверди окно для дальнейшего чтения.")));
+            }
+        } else {
+            crate::sys::focus(&self.windows, w.id)
+                .await
+                .map_err(|why| {
+                    failed(if chosen {
+                        format!("Вкладку {name} открыла, но окно вперёд не вышло: {why}")
+                    } else {
+                        format!("Вкладка {name} уже открыта, но окно вперёд не вышло: {why}")
+                    })
+                })?;
+        }
         // The title of a browser window is the title of its open tab: it
         // changed with the tab.
         let title = self
@@ -1144,6 +1247,28 @@ impl FocusWindowTool {
     }
 }
 
+/// A title may identify one selected window, never a suite of open
+/// documents. The legacy best-match behavior stays available outside orders.
+fn unique_window(
+    windows: &dyn Windows,
+    query: &str,
+    try_browser: bool,
+) -> Result<WindowInfo, ToolError> {
+    let list = windows.list();
+    let mut candidates = best_windows(&list, query);
+    if candidates.is_empty() && try_browser {
+        candidates = list.into_iter().filter(is_browser).collect();
+    }
+    if candidates.len() != 1 {
+        return Err(failed(if candidates.is_empty() {
+            "Укажи открытое окно."
+        } else {
+            "Подходят несколько окон. Уточни заголовок."
+        }));
+    }
+    Ok(candidates.remove(0))
+}
+
 #[async_trait]
 impl Tool for FocusWindowTool {
     fn spec(&self) -> ToolSpec {
@@ -1176,6 +1301,24 @@ impl Tool for FocusWindowTool {
 
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
         let q = arg_str(args, "query")?;
+        if current().is_some() {
+            let w = unique_window(&*self.windows, q, self.ui.is_some())?;
+            let source = crate::observation::select(&*self.windows, &w)
+                .map_err(|e| failed(e.to_string()))?;
+            let tab = tab_arg(args).or_else(|| (score(&w, q) == 0 && is_browser(&w)).then_some(q));
+            let target = tab.map_or_else(
+                || label(&w),
+                |t| format!("{} · вкладка «{}»", label(&w), truncate(t, 60)),
+            );
+            return Ok(Assessment::new(
+                RiskLevel::Low,
+                "Переключить окно",
+                target,
+                "Только выбранное окно",
+            )
+            .with_scope(if tab.is_some() { "tab" } else { "*" })
+            .for_window(source, true));
+        }
         // The calls that read tabs and open one get a rule of their own
         // (`tab`): "always" for a plain switch was given before tabs were
         // known here, and must not cover them.
@@ -1217,7 +1360,13 @@ impl Tool for FocusWindowTool {
         if tab.is_some() && self.ui.is_none() {
             return Err(failed(TABS_OFF));
         }
-        let list = self.windows.list();
+        let list = if current().is_some() {
+            let w = unique_window(&*self.windows, q, self.ui.is_some())?;
+            verified(&*self.windows, w.id)?;
+            vec![w]
+        } else {
+            self.windows.list()
+        };
         let best = best_windows(&list, q);
         let (Some(ui), false) = (&self.ui, tab.is_none() && !best.is_empty()) else {
             // A plain switch. Of equal windows the last one, as before tabs
@@ -1225,9 +1374,12 @@ impl Tool for FocusWindowTool {
             let w = best
                 .last()
                 .ok_or_else(|| failed(format!("нет окна «{q}»")))?;
-            crate::sys::focus(&self.windows, w.id)
-                .await
-                .map_err(failed)?;
+            let _lease = take_focus(
+                &self.windows,
+                w.id,
+                "Для переключения нужно передать фокус этому окну.",
+            )
+            .await?;
             return Ok(ToolOutput::new(format!("Переключила на «{}».", w.title)));
         };
         // With a window: its tabs. Without one: a browser shows only its open
@@ -1273,6 +1425,19 @@ impl Tool for CloseAppTool {
 
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
         let name = arg_str(args, "name")?;
+        if current().is_some() {
+            let w = unique_window(&*self.0, name, false)?;
+            let source =
+                crate::observation::select(&*self.0, &w).map_err(|e| failed(e.to_string()))?;
+            return Ok(Assessment::new(
+                RiskLevel::High,
+                "Закрыть выбранное окно",
+                label(&w),
+                "Несохранённая работа может пропасть",
+            )
+            .with_scope(name.trim().to_lowercase())
+            .for_window(source, false));
+        }
         Ok(Assessment::new(
             RiskLevel::Medium,
             format!("Закрыть «{name}»"),
@@ -1289,6 +1454,12 @@ impl Tool for CloseAppTool {
         _c: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let name = arg_str(&args, "name")?;
+        if current().is_some() {
+            let w = unique_window(&*self.0, name, false)?;
+            verified(&*self.0, w.id)?;
+            self.0.close(w.id).map_err(failed)?;
+            return Ok(ToolOutput::new("Запросила закрытие выбранного окна."));
+        }
         let list = self.0.list();
         let best = list.iter().map(|w| score(w, name)).max().unwrap_or(0);
         if best == 0 {
@@ -1316,7 +1487,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("Google")).unwrap();
         for n in names {
-            std::fs::write(dir.path().join(n), b"").unwrap();
+            std::fs::write(
+                dir.path()
+                    .join(n.replace('\\', std::path::MAIN_SEPARATOR_STR)),
+                b"",
+            )
+            .unwrap();
         }
         let t = OpenAppTool {
             launcher: e.launcher,
@@ -1482,6 +1658,49 @@ mod tests {
         run(&t, json!({"query": "список"})).await.unwrap();
         assert_eq!(*f.focused.lock(), vec![2]);
         assert!(run(&t, json!({"query": "word"})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn desktop_tools_do_not_expose_titles_or_switch_a_window_without_a_lease() {
+        use mika_core::work_order::{Goal, OrderContext, Scope, WorkOrders};
+        let (e, data) = env();
+        data.windows.lock().extend([
+            win(2, "Задачи", "notepad.exe"),
+            win(3, "Скрытая надпись", "chrome.exe"),
+        ]);
+        data.window_bounds
+            .lock()
+            .insert(2, crate::testing::FAKE_RECT);
+        let orders = WorkOrders::new(e.shared.bus.clone());
+        let id = orders.begin(Goal::new("открой блокнот"), Scope::default());
+        let stamp = orders.stamp(id).unwrap();
+        OrderContext {
+            orders: orders.clone(),
+            stamp,
+        }
+        .during(async {
+            let list = list_tool(&e);
+            let focus = focus_tool(&e);
+            let close = CloseAppTool(e.windows.clone());
+            let args = json!({"query":"notepad"});
+            let a = focus.assess(&args).unwrap();
+            let initial = run(&list, json!({"tabs":true})).await.unwrap().text;
+            assert!(!initial.contains("Задачи") && !initial.contains("Скрытая надпись"));
+            assert!(data.tab_reads.lock().is_empty());
+            assert!(run(&focus, args.clone()).await.is_err());
+            assert!(data.focused.lock().is_empty());
+            assert!(orders.allow_source(stamp, a.window.unwrap()));
+            assert!(orders.allow_focus(stamp));
+            run(&focus, args.clone()).await.unwrap();
+            assert_eq!(*data.focused.lock(), vec![2]);
+            let visible = run(&list, json!({})).await.unwrap().text;
+            assert!(visible.contains("Задачи") && !visible.contains("Скрытая надпись"));
+            data.windows.lock().push(win(4, "Задачи", "notepad.exe"));
+            assert!(run(&close, json!({"name":"notepad"})).await.is_err());
+            assert!(focus.assess(&args).is_err());
+            assert!(data.closed.lock().is_empty());
+        })
+        .await;
     }
 
     fn focus_tool(e: &crate::sys::ToolEnv) -> FocusWindowTool {

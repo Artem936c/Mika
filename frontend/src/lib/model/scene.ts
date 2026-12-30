@@ -41,16 +41,17 @@ import {
 import { fingerAxes, fingerTurn, palmOf, type FingerAxes, type Vec } from './fingers';
 import { motionOf, toRig, type Quat } from './idle';
 import { smoothOpen } from './lips';
+import { ClipGuard, poseForGuide, releaseWeight, type BodyTrack } from './behavior';
 import {
   BODY_TAU_MS,
   EMOTION_BODY,
+  FREE_ARMS,
   END_CUES,
   GESTURES,
   IDLE_ACTIONS,
   STATE_BODY,
   autoPosePause,
   beatOffset,
-  beats,
   bodyState,
   endCue,
   idleActionPause,
@@ -94,6 +95,8 @@ export interface SceneInput {
   windowShown: boolean;
   /** The system asks for less motion: the face lives, the body stands. */
   still: boolean;
+  track?: BodyTrack;
+  amount?: number;
   /** Her state and whether a tool is at work. */
   state?: string;
   working?: boolean;
@@ -125,6 +128,7 @@ export interface Scene {
   set(input: SceneInput): void;
   setProfile(profile: Profile): void;
   gesture(kind: Emotion | 'poke'): void;
+  interrupt(): void;
   /** The part of her under a point of the window; null when the point misses her. */
   touch(clientX: number, clientY: number): TouchPart | null;
   /** Her body answers a click on `part`, after the face it brought when known. */
@@ -185,6 +189,7 @@ class LiveScene implements Scene {
 
   /** Turns about X and Z go the other way on a VRM 0.x rig. */
   private readonly sign: 1 | -1;
+  private readonly reach: number;
   // Bones of the normalized rig: every one of them rests at zero rotation.
   private readonly bones: Partial<Record<RigBone, THREE.Object3D>> = {};
   private readonly euler = new THREE.Euler();
@@ -244,6 +249,8 @@ class LiveScene implements Scene {
     nodes: THREE.Object3D[];
   } | null = null;
   private readonly held = new THREE.Quaternion();
+  private readonly clipGuard = new ClipGuard();
+  private release: { at: number; frame: { node: THREE.Object3D; q: THREE.Quaternion; p: THREE.Vector3 }[] } | null = null;
   /** The animation she loops at rest (decision 0041): asked for, and loaded. */
   private idleWant: string | null = null;
   private idle: {
@@ -303,6 +310,11 @@ class LiveScene implements Scene {
     this.hipsRestX = this.bones.hips?.position.x ?? 0;
     this.hipsRestZ = this.bones.hips?.position.z ?? 0;
     this.measureFingers();
+    // Neutral rig, before we lower the arms. Leave room for extended
+    // fingers even on a model with longer arms than the built-in figure.
+    this.reach = Math.max(...[this.bones.leftHand, this.bones.rightHand].map(
+      hand => hand ? Math.abs(hand.getWorldPosition(this.at).x) : 0,
+    ));
     this.applyRig(this.body);
     this.measure();
     const now = performance.now();
@@ -437,37 +449,47 @@ class LiveScene implements Scene {
       this.autoRest = nextAutoPose(this.autoRest, Math.random(), among);
       this.autoAt = now + autoPosePause(Math.random());
     }
-    return REST_POSES[this.autoRest];
+    return this.autoRest === 'relaxed' ? FREE_ARMS : REST_POSES[this.autoRest];
   }
 
   /** The body of this frame: rest, emotion, state, slow life, movements, hands of speech. */
   private bodyNow(now: number, dt: number): RigPose {
-    const { emotion, still, talking } = this.input;
+    const { emotion, still, talking, amount = 1 } = this.input;
     const state = bodyState(this.input.state ?? 'idle', this.input.working ?? false);
     this.wantIdle();
     const manner = mannerOf(this.input.persona);
-    let target = mix({ ...ZERO_TRUNK, ...this.restNow(now) }, EMOTION_BODY[emotion], 1);
-    if (state) target = mix(target, STATE_BODY[state], 1);
+    const track = this.input.track;
+    const cue = track?.at(now, still);
+    const pointing = cue && poseForGuide(cue);
+    const busyArm = !still && now - (track?.stateAt ?? now) < 2750;
+    // A face may last minutes. Her wrists and shoulders answer just once.
+    let target = { ...ZERO_TRUNK, ...this.restNow(now) };
+    if (!still && (!cue || cue.cue === emotion)) target = mix(target, EMOTION_BODY[emotion], 1);
+    if (state && !still) {
+      const active = STATE_BODY[state];
+      target = mix(target, busyArm ? active : { ...FREE_ARMS, head: active.head! }, 1);
+    }
+    if (cue?.cue === 'show') target = mix(target, { ...(pointing ?? FREE_ARMS), head: [0, 0, 0] }, 1);
     // How her character holds her head, over whatever else turns it.
     target = add(target, { head: manner.carriage }, 1);
     this.body = mix(this.body, target, 1 - Math.exp(-dt / BODY_TAU_MS));
     let pose = this.body;
     if (still) return pose;
     // The idle animation moves on its own; without it, the slow life of the layers.
-    pose = this.idle && !this.restOverride ? add(pose, motionOf(this.idleAt(now, this.idle.ms, this.idle.tracks), this.idle.first), 1) : add(pose, idleOffset(now, this.seed), manner.sway);
+    pose = this.idle && !this.restOverride ? add(pose, motionOf(this.idleAt(now, this.idle.ms, this.idle.tracks), this.idle.first), amount) : add(pose, idleOffset(now, this.seed), manner.sway * amount);
     // Thinking, her finger taps her chin.
-    if (state === 'thinking') pose = add(pose, { rightIndexProximal: [0, 0, 16 * Math.max(0, Math.sin(now / 90))] }, 1);
+    if (state === 'thinking' && busyArm && !pointing) pose = add(pose, { rightIndexProximal: [0, 0, 16 * Math.max(0, Math.sin(now / 90))] }, 1);
 
     // She nods to a message the user sent.
     const sent = this.input.sentAt ?? -Infinity;
     if (sent > this.lastSent) {
-      if (Number.isFinite(this.lastSent) || now - sent < 1500) this.moves.push({ tl: END_CUES.nod, start: now });
+      if (now - sent < 500 && cue?.cue !== 'stop' && !pointing) this.moves.push({ tl: END_CUES.nod, start: now });
       this.lastSent = sent;
     }
     // Now and then an idle action, when nothing else goes on.
     if (now >= this.actionAt) {
       this.actionAt = now + idleActionPause(Math.random()) * manner.actionPause;
-      const busy = talking || voice.playing || state !== null || this.moves.length > 0 || this.input.idleActions === false;
+      const busy = talking || voice.playing || cue?.cue === 'show' || state !== null || this.moves.length > 0 || this.input.idleActions === false;
       if (!busy) {
         const names = manner.actions.length ? manner.actions : (Object.keys(IDLE_ACTIONS) as IdleAction[]);
         this.moves.push({
@@ -476,6 +498,7 @@ class LiveScene implements Scene {
         });
       }
     }
+    if (cue?.cue === 'show') return pose;
     this.speechMoves(now);
     for (const m of this.moves) {
       const s = sampleTimeline(m.tl, now - m.start);
@@ -485,7 +508,7 @@ class LiveScene implements Scene {
     if (this.beat) {
       const ms = now - this.beat.start;
       if (ms > 600) this.beat = null;
-      else pose = add(pose, beatOffset(ms, this.beat.side, speechStrength(emotion) * manner.hands), 1);
+      else pose = add(pose, beatOffset(ms, this.beat.side, speechStrength(emotion) * manner.hands * amount), 1);
     }
     return pose;
   }
@@ -500,7 +523,7 @@ class LiveScene implements Scene {
       if (cue) this.moves.push({ tl: END_CUES[cue], start: now });
       this.phraseAt = at;
       this.phraseText = p?.text ?? '';
-      this.beatTimes = p ? beats(p.levels, p.frameMs) : [];
+      this.beatTimes = p?.accents ?? [];
       this.beatIndex = 0;
     }
     if (!p) return;
@@ -508,7 +531,8 @@ class LiveScene implements Scene {
     while (this.beatIndex < this.beatTimes.length && this.beatTimes[this.beatIndex] <= since) {
       this.beatIndex += 1;
       this.beatSide = this.beatSide === 'left' ? 'right' : 'left';
-      this.beat = { start: now, side: this.beatSide };
+      const start = p.startedAt + this.beatTimes[this.beatIndex - 1];
+      if (now - start < 500) this.beat = { start, side: this.beatSide };
     }
   }
 
@@ -531,6 +555,11 @@ class LiveScene implements Scene {
 
   private aim(view: ModelFrame, aspect: number) {
     const f = frameFor(view, this.frame.headY, this.frame.hipsY, this.frame.topY);
+    if (view === 'full' && aspect >= 0.92 && Number.isFinite(this.reach)) {
+      const height = Math.max(f.height, Math.min(f.height * 1.44, this.reach * 2.5 / aspect));
+      f.centerY -= (height - f.height) * 0.46;
+      f.height = height;
+    }
     const distance = f.height / 2 / Math.tan(rad(FOV) / 2);
     this.camera.aspect = aspect;
     this.camera.position.set(0, f.centerY, distance);
@@ -547,6 +576,7 @@ class LiveScene implements Scene {
     this.renderer.setPixelRatio(Math.min((window.devicePixelRatio || 1) * zoom, MAX_PIXEL_RATIO));
     this.renderer.setSize(w, h, false);
     this.aim(this.input.frame ?? 'full', w / h);
+    this.invalidateStatic();
   }
 
   attach(
@@ -575,17 +605,35 @@ class LiveScene implements Scene {
       hooks.onFail('context_lost');
       return;
     }
+    document.addEventListener('visibilitychange', this.documentChanged);
     host.appendChild(this.canvas);
     this.observer.observe(host);
     this.resize();
-    if (!this.raf) {
+    this.visibility();
+  }
+
+  private readonly documentChanged = () => {
+    this.input.track?.discardMotion(performance.now());
+    this.visibility();
+  };
+
+  private readonly visibility = () => {
+    if (!this.host || document.hidden || !this.input.windowShown) {
+      this.interrupt(false);
+      this.release = null;
+      this.body = { ...ZERO_TRUNK, ...this.restNow(performance.now()) };
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    } else if (!this.raf) {
       this.last = performance.now();
       this.raf = requestAnimationFrame(this.tick);
     }
-  }
+  };
 
   detach(host: HTMLElement) {
     if (this.host !== host) return;
+    document.removeEventListener('visibilitychange', this.documentChanged);
+    this.interrupt(false);
     this.observer.unobserve(host);
     this.canvas.remove();
     this.host = null;
@@ -596,16 +644,23 @@ class LiveScene implements Scene {
 
   set(input: SceneInput) {
     const reframe = (input.frame ?? 'full') !== (this.input.frame ?? 'full');
+    const visibilityChanged = input.windowShown !== this.input.windowShown || input.still !== this.input.still;
+    if (visibilityChanged) input.track?.discardMotion(performance.now());
+    if (input.still && !this.input.still) this.interrupt(false);
     // A character with a face of her own wears it while nothing goes on.
     this.input = { ...input, emotion: restingEmotion(input.emotion, input.state ?? 'idle', mannerOf(input.persona)) };
+    if (visibilityChanged) this.visibility();
     if (reframe) this.resize();
+    else this.invalidateStatic();
   }
 
   setProfile(profile: Profile) {
     this.profile = profile;
+    this.invalidateStatic();
   }
 
   gesture(kind: Emotion | 'poke') {
+    if (this.input.still || !this.input.windowShown || document.hidden) return;
     this.gestureKind = kind;
     this.gestureStart = performance.now();
   }
@@ -633,11 +688,12 @@ class LiveScene implements Scene {
   react(part: TouchPart, emotion?: Emotion) {
     // The face the click brought decides how her body answers (decision 0055).
     const tl = emotion ? reactionFor(part, emotion) : REACTION[part];
-    if (tl && !this.input.still) this.moves.push({ tl, start: performance.now() });
+    if (tl && !this.input.still && this.input.windowShown && !document.hidden) this.moves.push({ tl, start: performance.now() });
   }
 
   probe(clientX: number, clientY: number, answer: (alpha: number) => void) {
     this.prober.ask(clientX, clientY, answer);
+    this.invalidateStatic();
   }
 
   /** Answers an asked point with the opacity of the frame just drawn; nothing is read when nobody asked. */
@@ -656,9 +712,11 @@ class LiveScene implements Scene {
   }
 
   perform(gesture: { name: string; motion: string | null }) {
+    if (!this.host || this.input.still || !this.input.windowShown || document.hidden) return;
+    const ready = this.clipGuard.begin(performance.now());
     if (gesture.motion) {
       this.loadClip(gesture.motion)
-        .then((clip) => this.startClip(clip))
+        .then((clip) => { if (ready(performance.now())) this.startClip(clip); })
         .catch(() => {
           // An animation that does not load is not played; the model stays.
         });
@@ -666,6 +724,35 @@ class LiveScene implements Scene {
     }
     const tl = (GESTURES as Record<string, Timeline>)[gesture.name];
     if (tl) this.moves.push({ tl, start: performance.now() });
+  }
+
+  /** Preserve the displayed joints, including any loaded clip, then fade
+   * those transforms out over the new pose. Never resume a cancelled clip. */
+  interrupt(blend = true) {
+    const now = performance.now();
+    const nodes = new Set([...Object.values(this.bones), ...(this.clip?.nodes ?? [])]);
+    this.release = blend && this.host && !this.input.still && this.input.windowShown && !document.hidden ? {
+      at: now, frame: [...nodes].map(node => ({ node, q: node.quaternion.clone(), p: node.position.clone() })),
+    } : null;
+    this.clipGuard.cancel();
+    if (this.clip) {
+      this.clip.action.stop();
+      this.restClipBones(this.clip.nodes);
+      this.clip = null;
+    }
+    this.gestureKind = null;
+    this.moves = [];
+    this.lastSent = now;
+    this.beat = null;
+    this.beatTimes = [];
+    this.beatIndex = 0;
+    this.phraseAt = -1;
+    this.phraseText = '';
+    this.vowel = null;
+    this.opening = 0;
+    this.wander = null;
+    this.wanderAt = now + gesturePause(Math.random());
+    this.actionAt = now + idleActionPause(Math.random());
   }
 
   private async loadClip(id: string): Promise<THREE.AnimationClip> {
@@ -743,8 +830,14 @@ class LiveScene implements Scene {
     this.drift.vx = vx;
   }
 
+  private invalidateStatic() {
+    if (!this.raf && this.input.still && this.host && this.input.windowShown && !document.hidden) {
+      this.raf = requestAnimationFrame(this.tick);
+    }
+  }
+
   private readonly tick = (now: number) => {
-    this.raf = requestAnimationFrame(this.tick);
+    this.raf = this.input.still ? 0 : requestAnimationFrame(this.tick);
     if (
       !shouldRender({
         attached: this.host !== null,
@@ -755,7 +848,7 @@ class LiveScene implements Scene {
       this.last = now;
       return;
     }
-    if (!frameDue(now, this.last)) return;
+    if (!this.input.still && !frameDue(now, this.last)) return;
     // After a pause she does not leap: a step is never longer than a tenth of a second.
     const dt = Math.min(100, now - this.last);
     this.last = now;
@@ -775,6 +868,18 @@ class LiveScene implements Scene {
   private step(now: number, dt: number) {
     const { emotion, talking, still } = this.input;
     const slot = this.profile.slots[emotion];
+    if (still) {
+      // One frame per actual change. Skip all speech, idle and clip layers.
+      this.emo.clear();
+      this.applyExpressions(slotWeights(slot, this.expressions));
+      const rest = this.input.pose === 'auto' ? FREE_ARMS : restPoseOf(this.input.pose ?? 'relaxed');
+      this.body = { ...ZERO_TRUNK, ...(this.restOverride ?? rest) };
+      this.vrm.scene.position.x = 0;
+      this.applyPose(slotPose(emotion), 0, null, this.body);
+      this.applyGaze(slot.gaze?.[0] ?? 0, slot.gaze?.[1] ?? 0);
+      this.vrm.update(0);
+      return;
+    }
 
     // The emotion comes in and the previous one goes out.
     // While she speaks the emotion softens, so its mouth does not fight the lips.
@@ -824,7 +929,7 @@ class LiveScene implements Scene {
     this.applyExpressions(out);
 
     // What she looks at: the head and body turn to it, the eyes do the rest.
-    const eyes = this.aimNow(dt, slot.gaze ?? null);
+    const eyes = this.aimNow(now, dt, slot.gaze ?? null);
 
     // Head and spine of the emotion, breathing, a one-off gesture.
     const want = slotPose(emotion);
@@ -851,8 +956,16 @@ class LiveScene implements Scene {
       },
       1,
     );
-    this.applyPose(this.pose, still ? 0 : breath(now), move, turned);
+    this.applyPose(this.pose, breath(now) * (this.input.amount ?? 1), move, turned);
     this.applyClip(now);
+    if (this.release) {
+      const weight = releaseWeight(now - this.release.at);
+      if (!weight) this.release = null;
+      else for (const { node, q, p } of this.release.frame) {
+        node.quaternion.slerp(q, weight);
+        node.position.lerp(p, weight);
+      }
+    }
 
     // The eyes: where the emotion looks, or now and then aside.
     if (now >= this.wanderAt) {
@@ -886,12 +999,16 @@ class LiveScene implements Scene {
    * eyes look past the head; null when the eyes keep their own way (the
    * gaze of the emotion or a glance aside).
    */
-  private aimNow(dt: number, emotionGaze: [number, number] | null): [number, number] | null {
+  private aimNow(now: number, dt: number, emotionGaze: [number, number] | null): [number, number] | null {
     const state = bodyState(this.input.state ?? 'idle', this.input.working ?? false);
     const source = pickGaze({ state: state !== null, emotion: emotionGaze !== null });
     let want = { headYaw: 0, headPitch: 0, eyeYaw: 0, eyePitch: 0, bodyYaw: 0 };
     let eyes: [number, number] | null = null;
-    if (source === 'state' && state) {
+    const guide = this.input.track?.at(now, this.input.still).gaze;
+    if (guide) {
+      want = aimAt(...guide);
+      eyes = [guide[0] * 0.35, guide[1] * 0.48];
+    } else if (source === 'state' && state && !this.input.still) {
       const [yaw, pitch] = STATE_GAZE[state];
       want = aimAt(yaw * 0.5, pitch * 0.5);
       eyes = [yaw * 0.5, pitch * 0.5];
@@ -969,6 +1086,8 @@ class LiveScene implements Scene {
   }
 
   dispose() {
+    document.removeEventListener('visibilitychange', this.documentChanged);
+    this.interrupt(false);
     cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.observer.disconnect();

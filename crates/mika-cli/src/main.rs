@@ -65,6 +65,18 @@ fn init_logging() {
 }
 
 fn main() {
+    // Setup commands and even the terminal journal read this profile.
+    if mika_core::paths::DEVELOPMENT {
+        use mika_core::upgrade::{check_development_profile, ProfileBlock};
+        if let Err(reason) = check_development_profile(&database_path()) {
+            let key = match reason {
+                ProfileBlock::PreviousRelease => "error.previous_profile",
+                ProfileBlock::Unverified => "error.unverified_profile",
+            };
+            eprintln!("[error] {}", mika_core::i18n::tr(key));
+            std::process::exit(1);
+        }
+    }
     init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(result) = setup::run(&args) {
@@ -145,8 +157,10 @@ async fn run() {
     // as told, and the app would not say it again.
     costs.on_pause(Arc::new(|pause| eprintln!("{}", pause_line(&pause))));
     mika_core::costs::install(costs);
-    let provider = mika_providers::build_or_placeholder(&config.llm, secrets.as_ref());
     let confirms = Confirmations::new(bus.clone(), state.clone());
+    let access = mika_core::disclosure::Disclosure::new(confirms.clone());
+    let provider =
+        mika_providers::build_or_placeholder_with(&config.llm, secrets.as_ref(), access.clone());
     let gate = PolicyGate::new(
         RuleStore::new(db.clone()),
         AuditLog::new(db.clone()),
@@ -163,9 +177,14 @@ async fn run() {
         ))),
         mic_allowed: Arc::new(move || mic_switch.lock().privacy.microphone_enabled),
     };
-    let live = Live::new(shared_config, secrets);
+    let selection = shared_config.clone();
+    let live = Live::new(shared_config, secrets).with_disclosure(access.clone());
     let memory = Memory::new(db.clone(), Some(Arc::new(live.clone())));
-    let docs = mika_tools::docs::DocIndex::new(db.clone(), Some(Arc::new(live.clone())));
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+    let docs = mika_tools::docs::DocIndex::new(db.clone(), Some(Arc::new(live.clone())))
+        .with_folders(move || {
+            mika_tools::docs::folder_paths(&selection.lock().docs.folders, &profile)
+        });
     let task_board = mika_core::task::TaskBoard::new(bus.clone());
     let env = mika_tools::ToolEnv::windows(
         db.clone(),
@@ -176,6 +195,7 @@ async fn run() {
             home_city: Arc::new(RwLock::new(config.island.city.clone())),
             memory: memory.clone(),
             vision: Arc::new(live.clone()),
+            voice_notes: Default::default(),
             stt: Arc::new(live.clone()),
             text_model: Arc::new(live.clone()),
             images: Arc::new(live),
@@ -193,7 +213,7 @@ async fn run() {
             av_outputs: Default::default(),
             triggers: mika_core::triggers::TriggerStore::new(db.clone()),
             waits: Default::default(),
-            jobs: mika_core::bgjobs::JobBoard::new(bus.clone()),
+            jobs: mika_core::bgjobs::JobBoard::new(bus.clone()).with_disclosure(access),
             rec,
             research: Arc::new(RwLock::new(config.research.clone())),
             research_runs: Default::default(),
@@ -245,30 +265,27 @@ async fn run() {
             .and_then(|a| mika_tools::tool_hints(&a.registry()))
     }));
     let session = Session::new(agent, confirms, bus.clone());
+    let windows = env.windows.clone();
+    session.set_window_probe(Arc::new(move |id| {
+        mika_tools::observation::probe(&*windows, id)
+    }));
+    let _desktop_stop =
+        mika_tools::win::DesktopStop::install(session.orders.clone()).map_err(|e| {
+            session.orders.disable_control();
+            eprintln!("Управление компьютером отключено. Двойной Esc недоступен ({e}).");
+            e
+        });
     let commands = CommandStore::new(db.clone());
     session.set_commands(commands.clone());
     session.set_skills(mika_core::skills::SkillStore::new(db.clone()));
-    let tasks = session.clone();
     // Fired reminders and finished tasks go into the day log.
     tokio::spawn(mika_core::daylog::run_recorder(
         mika_core::daylog::DayLog(db.clone()),
         bus.clone(),
     ));
-    tokio::spawn(run_scheduler(
-        ReminderStore::new(db),
-        bus.clone(),
-        // With the budget reached a scheduled task is printed and not run.
-        move |text| {
-            if mika_core::costs::unattended_allowed() {
-                tasks.submit_task(&text);
-            } else {
-                log::info!(target: "jobs", "scheduled task not started: the budget is reached");
-            }
-        },
-    ));
-    // Scenarios by event and "wait and tell" (decision 0031): a scenario runs
-    // as a task, what she watched for is printed as a line of her own.
-    let scenarios = session.clone();
+    tokio::spawn(run_scheduler(ReminderStore::new(db), bus.clone()));
+    // An event can suggest a command. Only explicit input starts a turn.
+    let offers = bus.clone();
     let told = bus.clone();
     let events_config = config.events.clone();
     let windows_on = !config.tools.disabled_groups.iter().any(|g| g == "windows");
@@ -280,10 +297,15 @@ async fn run() {
         waits: env.shared.waits.clone(),
         config: Arc::new(move || events_config.clone()),
         windows_on: Arc::new(move || windows_on),
-        paid_allowed: Arc::new(mika_core::costs::unattended_allowed),
+        offers_allowed: Arc::new(|| true),
         // The debug client has no stop word: it never pauses (decision 0045).
         paused: Arc::new(|_: &str| false),
-        on_task: Arc::new(move |shown: &str, full: &str| scenarios.submit_task_as(shown, full)),
+        on_offer: Arc::new(move |label, draft| {
+            offers.publish(Event::Remark {
+                text: format!("{label} · {draft}"),
+                kind: "offer".into(),
+            });
+        }),
         on_tell: Arc::new(move |text: &str, kind: &str| {
             told.publish(Event::Remark {
                 text: text.into(),

@@ -65,9 +65,13 @@ impl Tool for VolumeTool {
         &self,
         args: Value,
         _a: Approval,
-        _c: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let (level, muted) = self.0.get().map_err(failed)?;
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        crate::devices::ensure_control().map_err(failed)?;
         let action = arg_str(&args, "action")?;
         let target = match action {
             "set" => arg_u64(&args, "level").unwrap_or(level as u64).min(100) as u8,
@@ -95,6 +99,7 @@ impl Tool for VolumeTool {
         };
         self.0.set(target).map_err(failed)?;
         if muted && target > 0 {
+            crate::devices::ensure_control().map_err(failed)?;
             self.0.set_mute(false).map_err(failed)?;
         }
         Ok(
@@ -215,13 +220,14 @@ impl Tool for AppVolumeTool {
         &self,
         args: Value,
         _a: Approval,
-        _c: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let volume = self.0.clone();
-        let apps = tokio::task::spawn_blocking(move || volume.apps())
-            .await
-            .map_err(|e| failed(e.to_string()))?
-            .map_err(failed)?;
+        let apps =
+            tokio::task::spawn_blocking(mika_core::work_order::captured(move || volume.apps()))
+                .await
+                .map_err(|e| failed(e.to_string()))?
+                .map_err(failed)?;
         let action = arg_str(&args, "action")?;
         let line = |a: &crate::sys::AppVolume| {
             format!(
@@ -275,10 +281,17 @@ impl Tool for AppVolumeTool {
                 _ => (None, None),
             };
             let (volume, pid) = (self.0.clone(), a.pid);
-            tokio::task::spawn_blocking(move || volume.set_app(pid, level, mute))
-                .await
-                .map_err(|e| failed(e.to_string()))?
-                .map_err(failed)?;
+            let cancel = cancel.clone();
+            tokio::task::spawn_blocking(mika_core::work_order::captured(move || {
+                if cancel.is_cancelled() {
+                    return Err("Управление остановлено.".into());
+                }
+                crate::devices::ensure_control()?;
+                volume.set_app(pid, level, mute)
+            }))
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .map_err(failed)?;
             let now = crate::sys::AppVolume {
                 level: level.unwrap_or(a.level),
                 muted: mute.unwrap_or(a.muted),
@@ -297,8 +310,7 @@ pub struct Ducker {
     own_pid: u32,
     /// Share of the old level that stays while ducked.
     keep: f32,
-    /// (pid, level before, level set).
-    saved: parking_lot::Mutex<Vec<(u32, u8, u8)>>,
+    saved: parking_lot::Mutex<Vec<crate::live_widgets::player::Receipt>>,
 }
 
 impl Ducker {
@@ -316,43 +328,47 @@ impl Ducker {
         self.saved.try_lock().is_none_or(|s| !s.is_empty())
     }
 
-    /// Lowers every other program that has sound and is not muted. Blocking.
+    /// Only an unambiguous dedicated player can be safely ducked. Shared
+    /// browser audio, conferencing applications and meetings are untouched.
     pub fn duck(&self) {
-        // Held for the whole call: a second call waits and then sees the first.
+        self.duck_while(|_| true);
+    }
+
+    /// Recheck the request while serialised with restore, after enumeration.
+    pub fn duck_while(&self, allowed: impl Fn(&str) -> bool) {
         let mut saved = self.saved.lock();
         if !saved.is_empty() {
             return;
         }
-        let Ok(apps) = self.volume.apps() else {
+        let Ok(apps) = self.volume.audio_sessions() else {
             return;
         };
-        for a in apps {
-            if a.pid == self.own_pid || a.muted || a.level == 0 {
+        for a in apps
+            .into_iter()
+            .filter(|a| a.pid != self.own_pid && !a.muted && a.gain > 0.0)
+            .take(64)
+        {
+            if !allowed(&a.process) {
                 continue;
             }
-            let low = ((a.level as f32) * self.keep).round() as u8;
-            if self.volume.set_app(a.pid, Some(low), None).is_ok() {
-                saved.push((a.pid, a.level, low));
+            let low = (f32::from(a.percent()) * self.keep).round() as u8;
+            if let Ok(receipt) = crate::live_widgets::player::lower_for_call(&*self.volume, &a, low)
+            {
+                saved.push(receipt);
             }
         }
     }
-
-    /// Puts back the levels changed by `duck`. Blocking.
     pub fn restore(&self) {
+        self.restore_if(|| true);
+    }
+    pub fn restore_if(&self, current: impl FnOnce() -> bool) {
         let mut slot = self.saved.lock();
-        let saved = std::mem::take(&mut *slot);
-        if saved.is_empty() {
+        if !current() {
             return;
         }
-        let now = self.volume.apps().unwrap_or_default();
-        for (pid, before, set) in saved {
-            // Changed by the user while ducked, or gone: leave it.
-            match now.iter().find(|a| a.pid == pid) {
-                Some(a) if a.level == set => {
-                    let _ = self.volume.set_app(pid, Some(before), None);
-                }
-                _ => {}
-            }
+        for receipt in slot.drain(..) {
+            let _ =
+                crate::live_widgets::player::restore_volume_if_unchanged(&*self.volume, receipt);
         }
     }
 }
@@ -890,6 +906,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_hardware_write_is_admitted_from_a_retired_worker() {
+        let (e, f) = env();
+        let ctx = crate::testing::desktop_order();
+        let old = *f.volume.lock();
+        let old_radios = *f.radios.lock();
+        *f.app_volumes.lock() = vec![app(2, "telegram.exe", 50)];
+        assert_eq!(ctx.orders.stop_control(), 1);
+        ctx.during(async {
+            assert!(run(
+                &AppVolumeTool(e.volume.clone()),
+                json!({"action":"mute","app":"Telegram"})
+            )
+            .await
+            .is_err());
+            assert!(run(&VolumeTool(e.volume.clone()), json!({"action":"up"}))
+                .await
+                .is_err());
+            assert!(run(
+                &crate::devices::RadioTool(e.radios.clone()),
+                json!({"device":"wifi","action":"off"})
+            )
+            .await
+            .is_err());
+        })
+        .await;
+        assert!(!f.app_volumes.lock()[0].muted);
+        assert_eq!(*f.volume.lock(), old);
+        assert_eq!(*f.radios.lock(), old_radios);
+    }
+
+    #[tokio::test]
     async fn app_volume_finds_the_program_by_name_or_alias() {
         let (e, f) = env();
         *f.app_volumes.lock() = vec![app(1, "chrome.exe", 80), app(2, "telegram.exe", 50)];
@@ -918,10 +965,40 @@ mod tests {
     }
 
     #[test]
+    fn ducker_never_dips_a_meeting_or_a_browser_playing_unknown_audio() {
+        let (e, f) = env();
+        *f.app_volumes.lock() = vec![
+            app(1, "ms-teams.exe", 91),
+            app(2, "chrome.exe", 82),
+            app(3, "zoom.exe", 62),
+        ];
+        let initial = f.app_volumes.lock().clone();
+        let d = Ducker::new(e.volume.clone(), 22);
+        d.duck();
+        assert_eq!(*f.app_volumes.lock(), initial);
+        assert!(!d.ducked());
+    }
+
+    #[test]
+    fn cancelled_volume_job_cannot_write_or_undo_another_turn() {
+        let (e, f) = env();
+        *f.app_volumes.lock() = vec![app(1, "vlc.exe", 80)];
+        let d = Ducker::new(e.volume.clone(), 2);
+        d.duck_while(|_| false);
+        assert_eq!(f.app_volumes.lock()[0].level, 80);
+        d.duck_while(|source| source == "vlc.exe");
+        assert_eq!(f.app_volumes.lock()[0].level, 24);
+        d.restore_if(|| false);
+        assert_eq!(f.app_volumes.lock()[0].level, 24);
+        d.restore();
+        assert_eq!(f.app_volumes.lock()[0].level, 80);
+    }
+
+    #[test]
     fn ducker_lowers_others_and_puts_back_what_the_user_left() {
         let (e, f) = env();
         *f.app_volumes.lock() = vec![
-            app(1, "chrome.exe", 80),
+            app(1, "vlc.exe", 80),
             app(2, "mika.exe", 100),
             app(3, "spotify.exe", 50),
         ];

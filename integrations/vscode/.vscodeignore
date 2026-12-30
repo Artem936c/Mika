@@ -1,0 +1,10 @@
+.vscodeignore
+.gitignore
+src/**
+*.vsix
+node_modules/**
+tsconfig.json
+package-lock.json
+out/*.test.js
+.vscode-test/**
+host.cjs

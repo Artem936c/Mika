@@ -7,8 +7,8 @@
 //! the search result is opened: the name must appear there only after. So the
 //! query typed into the search box, which may reach into the strip, never
 //! passes for the header. When the screen may not be read, or the check fails,
-//! the chat is only opened and the user is asked; a second call with
-//! `chat_open` sends.
+//! this legacy route stops. In a work order the actual account, visible
+//! contact and header must still agree even when chat_open was requested.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,12 +21,12 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::cliphist::ClipLoan;
+use crate::desktop_route::Step;
 use crate::screen::ScreenEnv;
 use crate::sys::WindowInfo;
+use crate::telegram_desktop::{recipient, Recipient};
 use crate::util::{arg_bool, failed};
-
-/// Telegram Desktop and its forks, by the start of the executable name.
-const TELEGRAM: [&str; 3] = ["telegram", "ayugram", "kotatogram"];
+use mika_core::work_order::current;
 
 const VK_ESCAPE: u16 = 0x1B;
 const VK_RETURN: u16 = 0x0D;
@@ -59,13 +59,18 @@ fn text_arg(args: &Value) -> String {
 pub fn attachment_in(text: &str) -> Option<(String, PathBuf)> {
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = PATH.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?i)[a-z]:\\[^\[\]\n"«»<>|?*]*?\.(jpe?g|png|gif|webp|bmp|mp4|mov|avi|mp3|ogg|pdf|docx?|xlsx?|pptx?|zip|rar|7z|txt)\b"#,
-        )
+        let start = if cfg!(windows) { r"[a-z]:\\" } else { r"(?:[a-z]:\\|/)" };
+        regex::Regex::new(&format!(
+            r#"(?i){start}[^\[\]\n"«»<>|?*]*?\.(jpe?g|png|gif|webp|bmp|mp4|mov|avi|mp3|ogg|pdf|docx?|xlsx?|pptx?|zip|rar|7z|txt)\b"#,
+        ))
         .expect("path pattern")
     });
     let m = re.find(text)?;
-    let path = PathBuf::from(m.as_str().trim());
+    let path = PathBuf::from(
+        m.as_str()
+            .trim()
+            .replace('\\', std::path::MAIN_SEPARATOR_STR),
+    );
     let rest = format!("{}{}", &text[..m.start()], &text[m.end()..]);
     let rest = rest
         .trim()
@@ -162,15 +167,25 @@ fn crop(png: &[u8], left: f32, top: f32, right: f32, bottom: f32) -> Option<Vec<
     Some(out)
 }
 
+fn search_allowed() -> Result<(), ToolError> {
+    if let Some(ctx) = mika_core::work_order::current() {
+        if ctx.goal().ok_or(ToolError::Cancelled)?.no_search {
+            return Err(failed(
+                "Поручение запрещает поиск. Для просмотра списка доступен только telegram_scroll.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl MessengerSendTool {
     fn telegram(&self) -> Option<WindowInfo> {
-        self.0.ui.windows.list().into_iter().find(|w| {
-            let p = w.process.to_lowercase();
-            TELEGRAM.iter().any(|t| p.starts_with(t))
-        })
+        crate::telegram_desktop::unique(&self.0).ok().flatten()
     }
 
-    async fn keys(&self, keys: &[u16], pause_ms: u64) -> Result<(), ToolError> {
+    async fn keys(&self, w: &WindowInfo, keys: &[u16], pause_ms: u64) -> Result<(), ToolError> {
+        search_allowed()?;
+        Step::prepare(&self.0.ui, w.id)?.ready(None)?;
         self.0.ui.input.chord(keys).map_err(failed)?;
         tokio::time::sleep(Duration::from_millis(pause_ms)).await;
         Ok(())
@@ -202,6 +217,21 @@ impl MessengerSendTool {
         text: &str,
         file: Option<&PathBuf>,
     ) -> Result<(), ToolError> {
+        search_allowed()?;
+        if current().is_some() {
+            return Err(failed("Не указан проверенный собеседник."));
+        }
+        self.send_checked(w, text, file, None).await
+    }
+
+    async fn send_checked(
+        &self,
+        w: &WindowInfo,
+        text: &str,
+        file: Option<&PathBuf>,
+        to: Option<&Recipient>,
+    ) -> Result<(), ToolError> {
+        search_allowed()?;
         let ui = &self.0.ui;
         let key = match file {
             Some(f) => format!("{}\n{text}", f.display()),
@@ -214,25 +244,43 @@ impl MessengerSendTool {
                 ));
             }
         }
-        crate::sys::focus(&ui.windows, w.id).await.map_err(failed)?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Some(recipient) = to {
+            recipient.check(&self.0, w.id).await?;
+        } else if current().is_none() {
+            crate::sys::focus(&ui.windows, w.id).await.map_err(failed)?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        } else {
+            return Err(ToolError::Cancelled);
+        }
         let mut loan = None;
         if let Some(f) = file {
             let clipboard = ui
                 .clipboard
                 .clone()
                 .ok_or_else(|| failed("буфер обмена недоступен"))?;
+            Step::prepare(ui, w.id)?.ready(None)?;
             loan = Some(ClipLoan::start(clipboard.clone(), &ui.clips));
             clipboard
                 .set_files(std::slice::from_ref(f))
                 .map_err(failed)?;
-            self.keys(&[VK_CONTROL, VK_V], 1500).await?;
+            self.keys(w, &[VK_CONTROL, VK_V], 1500).await?;
         }
         if !text.is_empty() {
+            if let Some(recipient) = to {
+                recipient.check(&self.0, w.id).await?;
+            }
             ui.type_text(text).await?;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        self.keys(&[VK_RETURN], 600).await?;
+        if let Some(recipient) = to {
+            recipient.check(&self.0, w.id).await?;
+        }
+        // The keystroke may already have left the process when the
+        // confirmation is interrupted. Never automatically try it twice.
+        if to.is_some() {
+            *ui.sent.lock() = Some((w.id, key.clone(), std::time::Instant::now()));
+        }
+        self.keys(w, &[VK_RETURN], 600).await?;
         drop(loan);
         *ui.sent.lock() = Some((w.id, key, std::time::Instant::now()));
         Ok(())
@@ -243,6 +291,18 @@ impl MessengerSendTool {
     /// instead of `file`, or into both: such a path never goes into the chat,
     /// and a path to an existing file becomes the file.
     fn parts(&self, args: &Value) -> Result<(String, Option<PathBuf>), ToolError> {
+        // The Win32 text adapter maps tabs and newlines to physical keys.
+        // Validate raw values before trimming or looking for attachments.
+        for name in ["contact", "text"] {
+            if args.get(name).and_then(Value::as_str).is_some_and(|s| {
+                s.chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            }) {
+                return Err(ToolError::BadArguments(
+                    "Имя и текст должны быть однострочными и без управляющих символов.".into(),
+                ));
+            }
+        }
         let text = text_arg(args);
         let found = attachment_in(&text);
         if let Some(file) = self.file_arg(args)? {
@@ -278,16 +338,14 @@ impl Tool for MessengerSendTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "messenger_send",
-            "Написать человеку в Telegram: сама находит чат через поиск по всем чатам и отправляет текст, картинку или файл. \
-Для Telegram используй её, а не ui_click, ui_type и screen_click: скрепку нажимать не нужно, файл передаётся в file. \
-Если она ответила, что чат открыт, но не проверен, спроси пользователя, тот ли это чат, и после «да» вызови снова с chat_open=true.",
+            "Текст, картинка или файл в проверенный личный чат Telegram. Использует поиск, если чат ещё не открыт. При запрете поиска недоступен. Для просмотра списка без отправки есть telegram_scroll. Аргумент chat_open требует повторной проверки заголовка.",
             json!({
                 "type": "object",
                 "properties": {
                     "contact": { "type": "string", "description": "Имя чата или человека, как в Telegram" },
                     "text": { "type": "string", "description": "Текст сообщения так, как его написал бы пользователь: без оговорок и обрывов распознанной речи («по- они» → «они»), со знаками препинания и заглавной буквы. Известную фразу или мем пиши в его настоящем виде («они не понимают это другое» → «Вы не понимаете, это другое»). Смысл и тон не меняй, ничего от себя не добавляй" },
                     "file": { "type": "string", "description": "Полный путь к картинке или файлу, которые нужно отправить; text тогда — подпись, можно пустую. Путь не пиши в text" },
-                    "chat_open": { "type": "boolean", "description": "Нужный чат уже открыт и пользователь это подтвердил: отправить в него" }
+                    "chat_open": { "type": "boolean", "description": "Указанный чат уже открыт. Проверить его перед вводом" }
                 },
                 "required": ["contact"]
             }),
@@ -295,6 +353,7 @@ impl Tool for MessengerSendTool {
     }
 
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
+        search_allowed()?;
         let contact = arg_str(args, "contact")?;
         let (text, file) = self.parts(args)?;
         if text.is_empty() && file.is_none() {
@@ -332,6 +391,7 @@ impl Tool for MessengerSendTool {
         _a: Approval,
         _c: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
+        search_allowed()?;
         let contact = arg_str(&args, "contact")?.trim().to_string();
         let (text, file) = self.parts(&args)?;
         let what = match &file {
@@ -351,26 +411,63 @@ impl Tool for MessengerSendTool {
         let w = self.telegram().ok_or_else(|| {
             failed("Telegram не открыт: открой его через open_app («телеграм») и повтори")
         })?;
-        if arg_bool(&args, "chat_open") {
+        let opened = arg_bool(&args, "chat_open");
+        let ui = &self.0.ui;
+        let _lease = if let Some(ctx) = current() {
+            let src =
+                crate::observation::select(&*ui.windows, &w).map_err(|e| failed(e.to_string()))?;
+            ctx.orders
+                .request_window(ctx.stamp, src)
+                .await
+                .map_err(|_| failed("Окно Telegram не разрешено."))?;
+            let step = Step::prepare(ui, w.id)?;
+            step.method(!opened)?;
+            if opened {
+                let to = recipient(&self.0, w.id, &contact).await?;
+                let _hold = step
+                    .foreground("Для ввода сообщения в Telegram нужно активное окно.")
+                    .await?;
+                self.send_checked(&w, &text, file.as_ref(), Some(&to))
+                    .await?;
+                return Ok(ToolOutput::new("Нажала отправку в проверенном чате. Доставка не подтверждена. Не повторяй отправку."));
+            }
+            step.foreground("Для поиска в Telegram нужно активное окно.")
+                .await?
+        } else {
+            None
+        };
+        if opened {
             self.send_here(&w, &text, file.as_ref()).await?;
             return Ok(ToolOutput::new(format!(
                 "Отправила в открытый чат «{contact}»: {what}."
             )));
         }
-        let ui = &self.0.ui;
-        crate::sys::focus(&ui.windows, w.id).await.map_err(failed)?;
+        if _lease.is_none() {
+            crate::sys::focus(&ui.windows, w.id).await.map_err(failed)?;
+        }
         tokio::time::sleep(Duration::from_millis(400)).await;
         // Out of the chat search and the chat itself, then the search of all chats.
-        self.keys(&[VK_ESCAPE], 250).await?;
-        self.keys(&[VK_ESCAPE], 250).await?;
-        self.keys(&[VK_CONTROL, 0x46], 400).await?;
-        self.keys(&[VK_CONTROL, 0x41], 100).await?;
-        self.keys(&[VK_DELETE], 150).await?;
+        self.keys(&w, &[VK_ESCAPE], 250).await?;
+        self.keys(&w, &[VK_ESCAPE], 250).await?;
+        self.keys(&w, &[VK_CONTROL, 0x46], 400).await?;
+        self.keys(&w, &[VK_CONTROL, 0x41], 100).await?;
+        self.keys(&w, &[VK_DELETE], 150).await?;
+        Step::prepare(ui, w.id)?.ready(None)?;
         ui.type_text(&contact).await?;
         // Results come from the server as well: give them a moment.
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let before = self.header(&w).await?;
-        self.keys(&[VK_RETURN], 1200).await?;
+        let before = if current().is_none() {
+            self.header(&w).await?
+        } else {
+            None
+        };
+        self.keys(&w, &[VK_RETURN], 1200).await?;
+        if current().is_some() {
+            let to = recipient(&self.0, w.id, &contact).await?;
+            self.send_checked(&w, &text, file.as_ref(), Some(&to))
+                .await?;
+            return Ok(ToolOutput::new("Нажала отправку в проверенном чате. Доставка не подтверждена. Не повторяй отправку."));
+        }
         let after = self.header(&w).await?;
         // The name must come with the opened chat, not be there already.
         let was_there = before.as_deref().is_some_and(|b| header_names(b, &contact));
@@ -463,6 +560,30 @@ mod tests {
         assert!(!header_names("Избранное", "Алексей Новиков"));
         assert!(!header_names("Алексей Петров", "Алексей Новиков"));
         assert!(!header_names("что угодно", " "));
+    }
+
+    #[tokio::test]
+    async fn message_text_and_recipient_cannot_type_enter_or_tab_before_verification() {
+        let (t, f) = tool();
+        for field in ["contact", "text"] {
+            for c in [
+                '\n', '\r', '\t', '\u{0000}', '\u{001b}', '\u{2028}', '\u{2029}',
+            ] {
+                let mut args =
+                    json!({"contact":"Алексей Новиков","text":"Привет","chat_open":true});
+                args[field] = Value::String(format!("Первая{c}Вторая"));
+                assert!(
+                    matches!(t.assess(&args), Err(ToolError::BadArguments(_))),
+                    "{field} {c:?}"
+                );
+                assert!(matches!(
+                    t.run(args, Approval::for_tests(), CancellationToken::new())
+                        .await,
+                    Err(ToolError::BadArguments(_))
+                ));
+            }
+        }
+        assert!(f.typed.lock().is_empty());
     }
 
     #[test]

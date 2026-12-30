@@ -426,6 +426,7 @@ struct RestoredView {
 
 #[derive(serde::Serialize)]
 pub struct RestoreView {
+    version_change: bool,
     restored: Vec<RestoredView>,
     keys_written: usize,
     keys_failed: Vec<SecretRef>,
@@ -803,6 +804,7 @@ fn restore_pending(
         log::error!("the restored settings are in force but were not written to the file: {e}");
     }
     Ok(RestoreView {
+        version_change: report.version_change,
         restored: report
             .restored
             .iter()
@@ -1132,6 +1134,65 @@ mod tests {
     }
 
     #[test]
+    fn an_old_archive_can_be_picked_from_a_fresh_profile_but_a_database_cannot() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use mika_core::upgrade::{check_development_profile, ProfileBlock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("copy.mikabackup");
+        let database = dir.path().join("mika.db");
+        let release: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../dev/upgrade/mika-0.6.3.fixture.json"
+        ))
+        .unwrap();
+        let bytes = STANDARD
+            .decode(release["backup"].as_str().unwrap())
+            .unwrap();
+        std::fs::write(&archive, &bytes).unwrap();
+        check_development_profile(&database).unwrap();
+        assert!(!database.exists());
+
+        let pc = TestPc::new();
+        let (mut body, header, _) = open_backup(&archive).unwrap();
+        assert_eq!(header.app_version, "0.6.3");
+        let access = backup::unlock(&header, None).unwrap();
+        let seen = backup::preview(
+            &mut body,
+            &header,
+            &access,
+            &pc.stores(),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert!(seen.version_change);
+        assert!(seen
+            .categories
+            .iter()
+            .any(|c| c.id == Category::Commands && c.selected));
+        assert!(seen
+            .categories
+            .iter()
+            .filter(|c| matches!(c.id, Category::Tasks | Category::RulesAllow))
+            .all(|c| !c.available));
+        drop(body);
+
+        // Synthetic schema stamp for the Windows picker. The portable core
+        // trial additionally compares all original release bytes and records.
+        let previous = mika_core::storage::rusqlite::Connection::open(&database).unwrap();
+        previous.pragma_update(None, "user_version", 9).unwrap();
+        drop(previous);
+        let before = std::fs::read(&database).unwrap();
+        assert_eq!(
+            check_development_profile(&database),
+            Err(ProfileBlock::PreviousRelease)
+        );
+        assert!(open_backup(&database).is_err());
+        assert!(std::fs::read(&database).unwrap() == before);
+        assert!(std::fs::read(&archive).unwrap() == bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn a_backup_is_written_next_to_its_name_and_renamed_at_the_end() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("copy.mikabackup");
@@ -1306,6 +1367,7 @@ mod tests {
         );
         // The view of the result has the shape the interface reads.
         let view = RestoreView {
+            version_change: done.version_change,
             restored: done
                 .restored
                 .iter()
@@ -1330,6 +1392,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&view).unwrap(),
             serde_json::json!({
+                "version_change": true,
                 "restored": [{ "id": "notes", "count": 1 }, { "id": "secrets", "count": 1 }],
                 "keys_written": 1,
                 "keys_failed": [{ "kind": "telegram", "name": null }],
@@ -1369,6 +1432,7 @@ mod tests {
             json["categories"].as_array().unwrap().len(),
             Category::ALL.len()
         );
+        assert_eq!(json["version_change"], true);
         assert_eq!(json["categories"][3]["id"], "notes");
         assert_eq!(json["categories"][3]["in_file"], 1);
         assert_eq!(json["file"]["name"], "copy.mikabackup");

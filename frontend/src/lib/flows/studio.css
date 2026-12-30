@@ -1,0 +1,82 @@
+/* Visual command library, canvas and inspector. */
+.workspace .studio{display:grid;gap:13px;min-width:0;grid-template-columns:minmax(0,1fr);container-type:inline-size;container-name:studio;line-height:1.44;font-size:13px;overflow-wrap:anywhere}
+.studio .bar,.studio .switch,.studio .offline,.studio .symbol,.studio button:not(.demo *){
+  display:flex;align-items:center;gap:8px;min-width:0}
+.studio .bar{flex-wrap:wrap}
+.studio .stack,.studio label:not(.bar){display:grid;align-content:start;gap:10px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.studio label:not(.bar){gap:5px;color:var(--sub);font-size:12px}
+.studio .switch{border-radius:12px;gap:2px;background:var(--panel);padding:3px}
+.studio .switch button:not(.demo *){border-color:transparent;background:transparent;flex:1 0 auto;white-space:nowrap}
+.studio .switch.tabs button:not(.demo *){flex:1 0 auto}
+.studio .switch.tabs button:last-of-type:not(.demo *){flex:0 0 auto}
+.studio .switch button[aria-pressed=true]:not(.demo *){background:rgba(var(--v-rgb),.22);color:var(--ink-v)}
+.studio .flex1{flex:1 1 124px;min-width:0}
+.studio .title{display:grid;gap:3px;min-width:0}
+.studio .title small,.studio .title b{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.studio .hint,.studio small:not(.demo *){color:var(--sub);font-size:12px}
+.studio .hint{font-size:13px}
+.studio b{font-weight:680}
+.studio h2:not(.demo *),.studio h3{margin:0;font-size:16px;font-weight:680;letter-spacing:-.02em;color:var(--ink)}
+.studio h3{font-size:14px}
+.studio :where(button,input:not([type=checkbox]),select,textarea[data-telegram-body],textarea[data-telegram-owner]):not(.demo *){
+  box-sizing:border-box;max-width:100%;min-width:0;margin:0;padding:8px 11px;border-radius:10px;border:1px solid var(--line2);
+  min-height:35px;font-family:inherit;color:var(--ink);background:var(--panel);font-size:12.5px;font-weight:550}
+.studio input[type=checkbox]{accent-color:var(--ink-v)}
+.studio select{cursor:pointer}
+.studio select option{background:var(--raised);color:var(--ink)}
+.studio :where(input,select,button,textarea):focus-visible{outline:2px solid var(--ink-v);outline-offset:1px}
+.studio :is(input,textarea)::placeholder{color:var(--sub);opacity:.9}
+.studio button:not(.demo *){
+  cursor:pointer;font-weight:640;text-align:center;justify-content:center;background-color:var(--line);color:var(--ink2);line-height:1.28;
+  transition:background-color .15s,border-color .15s}
+.studio button.plain:not(.demo *){background:none;border:1px solid transparent;justify-content:flex-start;text-align:left}
+.studio button:not(:disabled):hover:not(.demo *),.studio button[aria-pressed=true]:not(.demo *){background-color:var(--line2);color:var(--ink);border-color:var(--ink-v)}
+.studio button:disabled:not(.demo *){cursor:default;opacity:.52}
+.studio button.primary:not(.demo *){background-color:rgba(var(--v-rgb),.2);color:var(--ink-v);border-color:#b596ec52}
+.studio .demo button.primary.use{margin:0 0 12px}
+.studio .demo .show{margin:0}
+.studio .demo .show:has(+button){margin-bottom:10px}
+.studio .symbol,.studio .count,.studio .tag,.studio .tinyid{padding:6px;border-radius:8px;background:rgba(var(--v-rgb),.14);color:var(--ink-v);font-size:11px;font-weight:650}
+.studio .count,.studio .tag{padding:4px 9px;border-radius:18px}
+.studio .symbol{background:rgba(var(--v-rgb),.16);padding:10px;border-radius:13px}
+.studio .offline,.studio .good{color:var(--ok);gap:5px}
+.studio .warn,.studio button.warn:not(.demo *),.studio .caution{color:color-mix(in srgb,#e7a443,var(--ink) 28%);background:#bd803412;border:1px solid #bd80343d;padding:9px 12px;border-radius:12px}
+.studio .caution{padding:4px 9px}
+.studio button.danger:not(.demo *){color:var(--bad-hi);background:#fc667915}
+.studio .reverse{display:flex;transform:scaleX(-1)}
+.studio .create,.studio .entry,.studio .card,.studio .inspector{background-color:var(--surface);border-radius:18px;border:1px solid var(--line);padding:16px}
+.studio .create{display:grid;gap:13px;padding:clamp(14px,1.6vw,24px);background:radial-gradient(ellipse at top left,rgba(var(--v-rgb),.14),transparent 81%),var(--surface)}
+.studio .create h2{font-size:19px}
+.studio .prompt{padding:7px;background:var(--panel);border:1px solid var(--line2);border-radius:15px}
+.studio .prompt input:not(.demo *){border:0;font-size:14px;flex-basis:235px}
+.studio .shelf{padding-top:6px;gap:12px}
+.studio .examples{display:grid;gap:9px;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr))}
+.studio .examples button:not(.demo *){padding:13px;justify-content:flex-start;background-color:var(--surface);border-radius:13px;text-align:left;gap:10px;border-color:var(--line)}
+.studio .examples button .icon{color:var(--ink-v)}
+.studio .examples button:nth-child(1) .icon{color:var(--ok)}
+.studio .examples button:nth-child(3) .icon{color:#4faee0}
+.studio .examples button:nth-child(4) .icon{color:#faad78}
+.studio .entry{padding:8px 12px;border-radius:14px}
+.studio .entry .plain .flex1{flex-basis:75px}
+.studio .card .entry,.studio .inspector .card{background-color:var(--panel)}
+.studio .inspector{align-self:start;padding:13px;gap:12px;max-height:max(400px,61vh);overflow:auto}
+.studio .inspector .card{padding:11px;border-radius:14px}
+.studio .inspector .card input:not([type=checkbox]),.studio .inspector .card select{background:var(--surface)}
+.studio .editing .name{font-size:16px;font-weight:700;border-color:transparent;background:transparent;flex-basis:192px}
+.studio .editing .name:hover{border-color:var(--line)}
+.studio .editing .tools{gap:7px}
+.studio .editing .tools form{flex-basis:310px}
+.studio .split{display:grid;gap:14px;grid-template-columns:minmax(0,1.72fr) minmax(300px,1fr)}
+.studio .pair{display:grid;gap:7px;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}
+@container studio (max-width:760px){
+  .studio .split{grid-template-columns:minmax(0,1fr)}
+  .studio .inspector{max-height:none}
+  .studio .editing .tools form{flex-basis:100%}
+  .studio .examples{grid-template-columns:repeat(auto-fit,minmax(min(148px,100%),1fr))}
+  .studio .prompt input:not(.demo *){flex-basis:100%}
+}
+@container studio (max-width:400px){
+  .studio .pair{grid-template-columns:minmax(0,1fr)}
+  .studio .editing .name{flex-basis:155px}
+  .studio .editing .tools form{flex-wrap:wrap}
+}

@@ -12,7 +12,8 @@
   import { noticeOf, reduceState, type AssistantState } from './lib/island';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { model, startModelState } from './lib/model/state.svelte';
-  import { live as signals, locate, probeAt, pushScene, react, startLive } from './lib/model/live.svelte';
+  import { bodyTrack, live as signals, locate, onLiveEvent, probeAt, pushScene, react, startLive } from './lib/model/live.svelte';
+  import { hitFigure } from './lib/model/figurePaint';
   import { isOnFigure, wheelDue } from './lib/model/touch';
   import { startVoice, talkingNow } from './lib/model/voice.svelte';
 
@@ -68,18 +69,29 @@
 
   /** Tells Rust whether the cursor is over her, when that changes. */
   function setOver(now: boolean) {
+    if (signals.shelter) now = false;
     if (now === over) return;
     over = now;
     invoke('avatar_hover', { over }).catch(() => {});
   }
+
+  $effect(() => {
+    if (signals.shelter) {
+      pressed = null;
+      setOver(false);
+    }
+  });
 
   /**
    * Whether the cursor is on her: the opacity of a living model under it,
    * read from her next frame, or the middle of a picture.
    */
   function check(x: number, y: number) {
+    if (signals.shelter) return setOver(false);
     if (probeAt(x, y, (alpha) => setOver(isOnFigure(alpha)))) return;
     if (!fig) return setOver(false);
+    const part = hitFigure(fig, x, y);
+    if (part !== undefined) return setOver(part !== null);
     const r = fig.getBoundingClientRect();
     const side = r.width / 8;
     setOver(x >= r.left + side && x <= r.right - side && y >= r.top && y <= r.bottom);
@@ -99,6 +111,7 @@
   let pressed: { x: number; y: number } | null = null;
 
   function onpointerdown(e: PointerEvent) {
+    if (fig && hitFigure(fig, e.clientX, e.clientY) === null) return;
     if (e.button === 0) pressed = { x: e.screenX, y: e.screenY };
   }
 
@@ -120,14 +133,17 @@
   function onpointerup(e: PointerEvent) {
     if (!pressed) return;
     pressed = null;
-    const part = locate(e.clientX, e.clientY);
+    const hit = fig && hitFigure(fig, e.clientX, e.clientY);
+    if (hit === null) return;
+    const part = hit ?? locate(e.clientX, e.clientY);
     // The emotion core picks her face by her character; her body follows that face (decision 0055).
+    const when = bodyTrack.cuts;
     invoke<Emotion>('poke_avatar', { part })
       .then((face) => {
-        if (part) react(part, isEmotion(face) ? face : undefined);
+        if (part && when === bodyTrack.cuts) react(part, isEmotion(face) ? face : undefined);
       })
       .catch(() => {
-        if (part && part !== 'other') react(part);
+        if (when === bodyTrack.cuts && part && part !== 'other') react(part);
       });
   }
 
@@ -152,6 +168,7 @@
       getCurrentWindow()
         .onMoved(({ payload }) => {
         const t = performance.now();
+        if (signals.shelter || bodyTrack.at(t).cue === 'show') onLiveEvent({ type: 'motion_reset' }, t);
         const k = window.devicePixelRatio || 1;
         if (last && t > last.t) {
           const ms = t - last.t;
@@ -189,7 +206,7 @@
 </script>
 
 <!-- The window grows with the size from the settings; what is in it grows the same. -->
-<div class="stage" style:zoom={model.look.scale}>
+<div class="stage" class:tucked={!!signals.shelter} class:left={signals.shelter < 0} style:zoom={model.look.scale}>
   <div class="bbl" class:on={text !== ''}>{shownText}</div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="cmp" bind:this={fig} {onpointerdown} {onpointermove} {onpointerup} {onwheel}>
@@ -213,6 +230,28 @@
     touch-action: none;
     filter: drop-shadow(0 20px 40px rgba(0, 0, 0, 0.5));
     animation: rise 0.7s var(--spring) backwards;
+  }
+  .cmp:has(:global(canvas[data-mika-figure])) { right: 47px; }
+  .cmp:has(:global(.mview.whole)) { right: 64px; }
+  .stage:has(:global(.mview.whole)) .bbl { right: 310px; }
+  .stage:has(:global(canvas[data-mika-figure])) .bbl { right: 309px; }
+  .stage.tucked .cmp {
+    transform: scale(.38);
+    transform-origin: bottom right;
+    right: 24px;
+    bottom: 4px;
+    pointer-events: none;
+    animation: none;
+    filter: none;
+  }
+  .stage.tucked.left .cmp {
+    transform-origin: bottom left;
+    left: 24px;
+    right: auto;
+  }
+  .stage.tucked .bbl { display: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .cmp { animation: none; }
   }
   @keyframes rise {
     from {

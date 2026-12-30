@@ -1,0 +1,5 @@
+<idea-plugin>
+  <extensions defaultExtensionNs="mika.editor.local">
+    <module implementation="mika.editor.PhpTools"/>
+  </extensions>
+</idea-plugin>

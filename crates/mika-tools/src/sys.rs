@@ -1,6 +1,7 @@
 //! Narrow interfaces to the operating system. Tools use only these,
 //! so tests replace them with fakes.
 
+use crate::live_widgets::player::{ChangeWatch, Channel, Stream, Switch};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -35,6 +36,15 @@ pub struct AppVolume {
 }
 
 pub trait Volume: Send + Sync {
+    fn audio_sessions(&self) -> Result<Vec<Channel>, String> {
+        Err("sessions".into())
+    }
+    fn monitor_session(&self, _: &Channel) -> Result<ChangeWatch, String> {
+        Err("monitor".into())
+    }
+    fn change_session(&self, _: &Channel, _: f32, _: &ChangeWatch) -> Result<Channel, String> {
+        Err("session".into())
+    }
     /// Level 0..=100 and mute flag.
     fn get(&self) -> Result<(u8, bool), String>;
     fn set(&self, level: u8) -> Result<(), String>;
@@ -86,13 +96,26 @@ pub enum Placement {
 /// forward at once is waited for, up to a second and a half.
 pub(crate) async fn focus(windows: &Arc<dyn Windows>, id: u64) -> Result<(), String> {
     let windows = windows.clone();
-    tokio::task::spawn_blocking(move || windows.focus(id))
+    tokio::task::spawn_blocking(mika_core::work_order::captured(move || windows.focus(id)))
         .await
         .map_err(|e| e.to_string())?
 }
 
 pub trait Windows: Send + Sync {
+    /// Never infer a grant from the title, executable name or HWND alone.
+    fn identity(&self, _id: u64) -> Option<mika_core::work_order::WindowId> {
+        None
+    }
     fn list(&self) -> Vec<WindowInfo>;
+    /// Query only this handle during revalidation.
+    fn details(&self, id: u64) -> Option<WindowInfo> {
+        self.list().into_iter().find(|w| w.id == id)
+    }
+    /// Window surface in physical pixels. Unlike DWM's visible bounds this
+    /// includes the invisible resize border, as does PrintWindow.
+    fn surface(&self, id: u64) -> Option<Rect> {
+        self.bounds(id)
+    }
     /// Brings the window to the front and checks that it came. It may wait:
     /// async code calls it through `focus` above.
     fn focus(&self, id: u64) -> Result<(), String>;
@@ -110,6 +133,10 @@ pub trait Windows: Send + Sync {
     fn to_monitor(&self, _id: u64, _n: usize) -> Result<(), String> {
         Err("перенос между мониторами здесь недоступен".into())
     }
+    /// Check the actual top-level recipient, not just a rectangular hit.
+    fn owns_point(&self, _id: u64, _x: i32, _y: i32) -> bool {
+        false
+    }
     /// Where the window is, physical pixels; `None` when it is minimized,
     /// hidden or closed.
     fn bounds(&self, _id: u64) -> Option<Rect> {
@@ -119,6 +146,30 @@ pub trait Windows: Send + Sync {
     /// left to right.
     fn monitor_bounds(&self) -> Vec<Rect> {
         Vec::new()
+    }
+    /// Stable display tokens and physical work areas, primary display first.
+    fn work_areas(&self) -> Vec<crate::workspace::Display> {
+        self.monitor_bounds()
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| crate::workspace::Display {
+                id: format!("screen-{i}"),
+                full: [r.x, r.y, r.w, r.h],
+                work: [r.x, r.y, r.w, r.h],
+                scale: (self.monitor_scale(r) * 100.0).round() as u16,
+            })
+            .collect()
+    }
+    fn repositionable(&self, _id: u64) -> bool {
+        false
+    }
+    /// Compare and move in the background. No foreground, minimize or close.
+    fn reposition(&self, _id: u64, _expected: Rect, _target: Rect) -> bool {
+        false
+    }
+    /// Display metadata only. Never apply this factor to physical input.
+    fn monitor_scale(&self, _bounds: Rect) -> f64 {
+        1.0
     }
     /// Every window that is on the screen now, with its title and its place:
     /// main windows and the dialogs they own alike, in front or under other
@@ -143,6 +194,60 @@ pub struct Rect {
 impl Rect {
     pub fn center(self) -> (i32, i32) {
         (self.x + self.w / 2, self.y + self.h / 2)
+    }
+}
+
+/// Structural evidence about a visible list. Values are supplied by the UIA
+/// provider, never parsed from a display name or a message preview.
+#[derive(Clone, Default)]
+pub struct ListMetadata {
+    pub at_start: bool,
+    pub at_end: bool,
+    /// One-based number of the first visible row and the size of the set.
+    pub position: Option<(u32, u32)>,
+    pub item_types: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+impl ListMetadata {
+    /// Positions must form one contiguous slice. A provider reporting only
+    /// one side of an ordinal is ambiguous, even if its scrollbar is at 100%.
+    pub(crate) fn from_uia(
+        item_types: Vec<String>,
+        positions: &[(i32, i32)],
+        scroll: Option<(bool, f64, f64)>,
+    ) -> Result<Self, String> {
+        const INVALID: &str = "Не удалось подтвердить границы списка.";
+        if item_types.len() != positions.len() || positions.is_empty() || positions.len() > 400 {
+            return Err(INVALID.into());
+        }
+        let mut info = Self {
+            item_types,
+            ..Default::default()
+        };
+        if positions.iter().any(|&(pos, size)| pos > 0 || size > 0) {
+            let (first, total) = positions[0];
+            if first < 1
+                || total < 1
+                || positions.iter().enumerate().any(|(i, &(p, t))| {
+                    t != total || p > t || first.checked_add(i as i32) != Some(p)
+                })
+            {
+                return Err(INVALID.into());
+            }
+            info.position = Some((first as u32, total as u32));
+            info.at_start = first == 1;
+            info.at_end = positions.last().is_some_and(|(p, _)| *p == total);
+        } else if let Some((scrollable, pct, visible)) = scroll {
+            if scrollable && (0.0..=100.0).contains(&pct) && visible > 0.0 && visible < 100.0 {
+                info.at_start = pct == 0.0;
+                info.at_end = pct == 100.0;
+            } else if !scrollable && pct == -1.0 && visible == 100.0 {
+                info.at_start = true;
+                info.at_end = true;
+            }
+        }
+        Ok(info)
     }
 }
 
@@ -172,15 +277,77 @@ pub struct TabInfo {
 /// UI Automation: the tree of a window and actions on its elements.
 /// Element numbers come from the last `tree` call for that window.
 pub trait Ui: Send + Sync {
+    /// Only a validated local session can construct an operation.
+    fn replay(&self, _op: crate::replay::Operation) -> Result<crate::replay::Reply, String> {
+        Err("UI Automation недоступна.".into())
+    }
+    /// A bounded, read-only scan. Never modifies the action/element cache.
+    fn indicators(&self, _window: u64) -> Result<Vec<crate::widget_region::Indicator>, String> {
+        Err("Недоступно чтение индикаторов".into())
+    }
+    /// Read only Notepad's controls, without collecting the document or
+    /// exposing a toggle to a general-purpose tool.
+    fn notepad_wrap(
+        &self,
+        _window: u64,
+        _intent: crate::word_wrap::Operation,
+    ) -> Result<crate::word_wrap::Reading, String> {
+        Err("Блокнот не сообщает состояние переноса строк.".into())
+    }
+    /// A transient identity at a physical point. Refuse a stale indexed target.
+    fn hit(
+        &self,
+        window: u64,
+        target: crate::pointer::Hit,
+    ) -> Result<crate::pointer::Identity, String>;
     fn tree(&self, window: u64) -> Result<Vec<UiNode>, String>;
     fn rect(&self, window: u64, n: u32) -> Result<Rect, String>;
     /// Presses, toggles, selects or expands the element. Returns what it did,
     /// or `Ok(None)` when the element has no such action and needs a mouse click.
     fn invoke(&self, window: u64, n: u32) -> Result<Option<&'static str>, String>;
+    fn list_metadata(
+        &self,
+        _window: u64,
+        _list: u32,
+        _rows: &[u32],
+    ) -> Result<ListMetadata, String> {
+        Ok(ListMetadata::default())
+    }
+    /// Read only visible vertical ranges. No field or row contents.
+    fn scroll_regions(
+        &self,
+        _window: u64,
+    ) -> Result<Vec<mika_core::target_grid::scroll::RegionInfo>, String> {
+        Err("Программа не показала области прокрутки.".into())
+    }
+    /// Recheck the identified range on the UIA thread immediately before
+    /// each movement. A provider error consumes the operation.
+    fn move_region(
+        &self,
+        _window: u64,
+        _region: mika_core::target_grid::scroll::RegionInfo,
+        _lines: i8,
+    ) -> Result<(), String> {
+        Err("Нет фоновой прокрутки.".into())
+    }
+    /// Return false only when no scroll action has been performed.
+    fn scroll(&self, _window: u64, _n: u32, _lines: i32) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Replaces the text of an edit field. `Ok(false)` when the element takes
     /// no text this way and needs focus plus typing.
     fn set_text(&self, window: u64, n: u32, text: &str) -> Result<bool, String>;
     fn focus(&self, window: u64, n: u32) -> Result<(), String>;
+    /// A single UI Automation text range in the foreground. If a previous
+    /// key is given, the same field and both endpoints must still be selected.
+    fn selected_text(&self, _window: u64, _previous: Option<u64>) -> Result<(u64, String), String> {
+        Err("Программа не показывает выделение через UI Automation.".into())
+    }
+    /// Independent readback at the original range after one paste. Providers
+    /// that cannot prove both endpoints must not report success.
+    fn confirms_paste(&self, _window: u64, _key: u64, _expected: &str) -> bool {
+        false
+    }
     /// Whether the keyboard focus is in a password field. `None` when it
     /// cannot be told (no answer in time, an error): the caller must then
     /// treat the field as one it may not type into.
@@ -215,9 +382,12 @@ pub trait Input: Send + Sync {
     /// Presses virtual keys together: modifiers first, the main key last.
     fn chord(&self, keys: &[u16]) -> Result<(), String>;
     fn text(&self, text: &str) -> Result<(), String>;
-    fn click(&self, x: i32, y: i32, button: MouseButton, double: bool) -> Result<(), String>;
-    /// Positive `lines` scroll down.
-    fn wheel(&self, x: i32, y: i32, lines: i32) -> Result<(), String>;
+    fn pointer(
+        &self,
+        point: crate::pointer::Point,
+        motion: crate::pointer::Motion,
+        check: &mut crate::pointer::Check<'_>,
+    ) -> Result<(), String>;
     /// Whether Ctrl, Alt, Shift or Win is held now.
     fn modifiers_down(&self) -> bool {
         false
@@ -249,9 +419,17 @@ pub struct OcrWord {
 }
 
 pub trait Screen: Send + Sync {
-    /// A window, or the whole primary screen. `max_side` shrinks the picture
+    /// With a window id the backend must obtain just that window, never
+    /// composite desktop pixels or silently widen the capture on failure.
+    /// Without an id this explicitly captures the whole primary screen.
+    /// `max_side` shrinks the picture
     /// so that its longer side fits; 0 keeps the real size.
     fn capture(&self, window: Option<u64>, max_side: u32) -> Result<Shot, String>;
+    /// Window-relative, unscaled physical pixels. A backend without an
+    /// isolated window capture must refuse instead of copying the desktop.
+    fn fragment(&self, _window: u64, _surface: Rect, _area: Rect) -> Result<Vec<u8>, String> {
+        Err("Недоступно чтение фрагмента".into())
+    }
     /// The window as it is seen on the screen now, pixel for pixel where a
     /// click lands. For a window brought to the front before clicking.
     fn capture_visible(&self, window: u64, max_side: u32) -> Result<Shot, String> {
@@ -285,6 +463,12 @@ pub struct Track {
 }
 
 pub trait Media: Send + Sync {
+    fn streams(&self) -> Result<Vec<Stream>, String> {
+        Err("sources".into())
+    }
+    fn switch(&self, _: &Stream, _: Switch) -> Result<(), String> {
+        Err("session".into())
+    }
     fn control(&self, action: MediaAction) -> Result<(), String>;
     fn now_playing(&self) -> Result<Option<Track>, String>;
 }
@@ -311,8 +495,18 @@ pub struct SavedClip {
 }
 
 pub trait Clipboard: Send + Sync {
+    /// Changes on each copy, including non-text formats.
+    fn sequence(&self) -> Option<u32> {
+        None
+    }
     fn get(&self) -> Result<String, String>;
     fn set(&self, text: &str) -> Result<(), String>;
+    /// Compare the clipboard sequence and keep the clipboard exclusively
+    /// open through backup and replacement. Return the sequence of our copy.
+    fn stage_text(&self, expected: u32, text: &str) -> Result<(SavedClip, u32), String>;
+    /// An intervening copy by the user wins, including one made while waiting
+    /// to acquire the clipboard. Check the sequence inside the critical section.
+    fn restore_staged(&self, expected: u32, saved: &SavedClip) -> Result<(), String>;
     /// Files, as Explorer copies them: a program pastes them as attachments.
     fn set_files(&self, _paths: &[PathBuf]) -> Result<(), String> {
         Err("копирование файлов в буфер здесь недоступно".into())
@@ -469,6 +663,9 @@ pub struct ProcessInfo {
 }
 
 pub trait SystemProbe: Send + Sync {
+    fn load(&self) -> crate::live_widgets::load::Counters {
+        Default::default()
+    }
     fn facts(&self) -> SystemFacts;
     fn processes(&self) -> Vec<ProcessInfo>;
     /// Charge in percent and whether it charges; `None` without a battery.
@@ -539,6 +736,8 @@ pub struct Shared {
     pub ffmpeg_path: Arc<RwLock<String>>,
     /// Speech recognition, the same as for the microphone.
     pub stt: Arc<dyn SpeechToText>,
+    /// Isolated, in-memory personal voice notes. No bot or microphone route.
+    pub voice_notes: crate::voice_note::Notes,
     /// Files the video and sound tools made: only these open from the chat card.
     pub av_outputs: crate::ffmpeg::Outputs,
     /// Scenarios by event: the one store of the process.

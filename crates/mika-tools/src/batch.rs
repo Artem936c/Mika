@@ -252,13 +252,9 @@ pub fn checked_path(raw: &str, profile: &str) -> Result<PathBuf, ToolError> {
     }
     let p = resolve_path(s, profile);
     let dots = p
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(n) => Some(n.to_string_lossy()),
-            std::path::Component::ParentDir => Some("..".into()),
-            _ => None,
-        })
-        .any(|n| n.chars().all(|c| c == '.'));
+        .to_string_lossy()
+        .split(['\\', '/'])
+        .any(|n| !n.is_empty() && n.chars().all(|c| c == '.'));
     if dots {
         return Err(ToolError::BadArguments(format!(
             "в пути «{s}» многоточие вместо части пути: пиши путь полностью, без сокращений"
@@ -522,7 +518,10 @@ mod tests {
         .unwrap()
         .text;
         assert!(deep.starts_with("Всего 2:"), "{deep}");
-        assert!(deep.contains("sub\\c.PDF") && !deep.contains("b.jpg"));
+        assert!(
+            deep.contains(&format!("sub{}c.PDF", std::path::MAIN_SEPARATOR))
+                && !deep.contains("b.jpg")
+        );
     }
 
     #[tokio::test]

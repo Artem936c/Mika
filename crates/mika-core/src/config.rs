@@ -10,6 +10,7 @@ pub struct Config {
     pub assistant: AssistantConfig,
     pub i18n: crate::i18n::I18nConfig,
     pub window: WindowConfig,
+    pub places: crate::workplace::Profiles,
     pub voice: VoiceConfig,
     pub privacy: PrivacyConfig,
     pub llm: LlmConfig,
@@ -22,6 +23,10 @@ pub struct Config {
     pub embedding: EmbeddingConfig,
     pub updates: UpdatesConfig,
     pub notifications: NotificationsConfig,
+    #[serde(skip_serializing_if = "crate::widget_spec::WidgetTemplate::is_default")]
+    pub inbox_template: crate::widget_spec::WidgetTemplate,
+    #[serde(skip_serializing_if = "crate::widget_spec::personal::Library::is_empty")]
+    pub personal_widgets: crate::widget_spec::personal::Library,
     pub events: EventsConfig,
     pub briefing: BriefingConfig,
     pub rhythm: RhythmConfig,
@@ -584,10 +589,12 @@ impl BriefingConfig {
     }
 }
 
-/// The update file of the project on GitHub, which every release points at
-/// its installer: every copy looks there unless the user gives another address.
-pub const DEFAULT_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/Artem936c/Mika/main/updates/latest.json";
+/// Development builds should never pick up the public installer by default.
+pub const DEFAULT_MANIFEST_URL: &str = if crate::paths::DEVELOPMENT {
+    ""
+} else {
+    "https://raw.githubusercontent.com/Artem936c/Mika/main/updates/latest.json"
+};
 
 /// Where to look for new versions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -601,7 +608,19 @@ pub struct UpdatesConfig {
 }
 
 impl UpdatesConfig {
-    /// The address looked at: the user's own, else the project's releases.
+    /// An RC may reuse a development profile with an existing custom URL.
+    /// Never contact that channel automatically during candidate testing.
+    pub fn automatic_checks_allowed() -> bool {
+        !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.")
+    }
+
+    pub fn should_check_at_start(&self) -> bool {
+        Self::automatic_checks_allowed()
+            && self.check_at_start
+            && !self.effective_manifest_url().is_empty()
+    }
+
+    /// The custom address, the release channel, or empty for unconfigured dev builds.
     pub fn effective_manifest_url(&self) -> &str {
         match self.manifest_url.trim() {
             "" => DEFAULT_MANIFEST_URL,
@@ -614,7 +633,7 @@ impl Default for UpdatesConfig {
     fn default() -> Self {
         Self {
             manifest_url: String::new(),
-            check_at_start: true,
+            check_at_start: !crate::paths::DEVELOPMENT,
         }
     }
 }
@@ -731,6 +750,8 @@ pub struct AvatarConfig {
     pub frame: String,
     /// A model does something now and then when nothing goes on.
     pub idle_actions: bool,
+    /// Independent of the voice profile. Zero disables movement.
+    pub motion_percent: u8,
     /// Id of the user's animation a model loops at rest (decision 0041);
     /// empty: the rest pose.
     pub idle_motion: String,
@@ -749,6 +770,7 @@ impl Default for AvatarConfig {
             scale: 1.0,
             frame: "full".into(),
             idle_actions: true,
+            motion_percent: normal_motion(),
             idle_motion: String::new(),
             position: None,
         }
@@ -771,6 +793,10 @@ pub fn clamp_avatar_scale(v: f32) -> f32 {
     }
 }
 
+fn normal_motion() -> u8 {
+    100
+}
+
 /// How a model looks and moves, as the «Персонаж» page sets it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AvatarLook {
@@ -778,6 +804,8 @@ pub struct AvatarLook {
     pub scale: f32,
     pub frame: String,
     pub idle_actions: bool,
+    #[serde(default = "normal_motion")]
+    pub motion_percent: u8,
     /// Empty: no animation at rest.
     #[serde(default)]
     pub idle_motion: String,
@@ -797,6 +825,7 @@ impl AvatarConfig {
             scale: clamp_avatar_scale(self.scale),
             frame: known(&self.frame, &AVATAR_FRAMES, "full"),
             idle_actions: self.idle_actions,
+            motion_percent: self.motion_percent.min(125),
             idle_motion: if crate::avatar::is_model_id(&self.idle_motion) {
                 self.idle_motion.clone()
             } else {
@@ -820,6 +849,7 @@ impl AvatarConfig {
         self.scale = look.scale;
         self.frame = look.frame;
         self.idle_actions = look.idle_actions;
+        self.motion_percent = look.motion_percent.min(125);
         self.idle_motion = look.idle_motion;
         let fixed = self.look();
         self.pose = fixed.pose;
@@ -871,12 +901,22 @@ pub struct VoiceConfig {
     pub speech_base_url: String,
     /// Name of the recording device; empty means the Windows default.
     pub input_device: String,
+    pub on_call: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_input: Option<crate::coaching::Preference>,
     /// Listen for the wake phrase while the microphone is allowed.
     pub wake_enabled: bool,
     /// Who hears the name and the stop words (decision 0048).
     pub wake_engine: WakeEngineChoice,
     /// After an answer to a spoken question, listen again for a few seconds.
     pub follow_up: bool,
+    /// Retain the conversation over silent turns. Off unless explicitly enabled.
+    pub continuous: bool,
+    /// Require local speech recognition even if a provider has been configured.
+    pub local_recognition: bool,
+    pub tiny_asr: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spellings: Vec<crate::conversation::Spelling>,
     /// Other programs get quieter while she listens and speaks.
     pub duck_media: bool,
     /// The voice in words for the provider: age, timbre, manner. Sent as
@@ -896,6 +936,8 @@ pub struct VoiceConfig {
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
+            on_call: false,
+            home_input: None,
             speak_replies: true,
             voice: String::new(),
             rate: 1.0,
@@ -910,6 +952,10 @@ impl Default for VoiceConfig {
             wake_enabled: false,
             wake_engine: WakeEngineChoice::Auto,
             follow_up: true,
+            continuous: false,
+            local_recognition: false,
+            tiny_asr: false,
+            spellings: Vec::new(),
             duck_media: true,
             tts_style: String::new(),
             tone_by_mood: true,
@@ -1314,7 +1360,7 @@ impl Config {
             ("documents", !self.docs.folders.is_empty()),
             ("embeddings", !self.embedding.model.trim().is_empty()),
             ("pictures", !self.image.model.trim().is_empty()),
-            ("update_check", self.updates.check_at_start),
+            ("update_check", self.updates.should_check_at_start()),
             ("journal_texts", self.log.content),
         ];
         switches
@@ -1330,12 +1376,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_empty_update_address_means_the_releases_of_the_project() {
+    fn an_empty_update_address_uses_the_current_build_channel() {
         let fresh = UpdatesConfig::default();
         assert_eq!(fresh.effective_manifest_url(), DEFAULT_MANIFEST_URL);
-        assert!(DEFAULT_MANIFEST_URL.starts_with("https://"));
-        assert!(DEFAULT_MANIFEST_URL.ends_with("/updates/latest.json"));
-        // A copy installed before kept an empty address: it now looks there too.
+        assert_eq!(fresh.should_check_at_start(), !crate::paths::DEVELOPMENT);
+        if !crate::paths::DEVELOPMENT {
+            assert!(DEFAULT_MANIFEST_URL.starts_with("https://"));
+            assert!(DEFAULT_MANIFEST_URL.ends_with("/updates/latest.json"));
+        }
         let old: UpdatesConfig = toml::from_str("manifest_url = \"  \"").unwrap();
         assert_eq!(old.effective_manifest_url(), DEFAULT_MANIFEST_URL);
         let own = UpdatesConfig {
@@ -1343,6 +1391,10 @@ mod tests {
             check_at_start: true,
         };
         assert_eq!(own.effective_manifest_url(), "https://example.org/m.json");
+        assert_eq!(
+            own.should_check_at_start(),
+            !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.")
+        );
     }
 
     #[test]
@@ -1668,6 +1720,27 @@ idle_actions = false
     }
 
     #[test]
+    fn motion_intensity_is_local_bounded_and_independent_of_quiet() {
+        let (_d, p) = tmp();
+        let mut c = Config::default();
+        let mut legacy: AvatarLook = serde_json::from_str(
+            r#"{"pose":"relaxed","scale":1.0,"frame":"full","idle_actions":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.motion_percent, 100);
+        c.voice.on_call = true;
+        legacy.motion_percent = 0;
+        c.avatar.set_look(legacy.clone());
+        c.save(&p).unwrap();
+        let reloaded = Config::load(&p).unwrap();
+        assert_eq!(reloaded.avatar.look().motion_percent, 0);
+        assert!(reloaded.voice.on_call && reloaded.avatar.idle_actions);
+        legacy.motion_percent = 255;
+        c.avatar.set_look(legacy);
+        assert_eq!(c.avatar.motion_percent, 125);
+    }
+
+    #[test]
     fn the_scale_of_the_avatar_stays_in_bounds() {
         assert_eq!(clamp_avatar_scale(0.1), 0.6);
         assert_eq!(clamp_avatar_scale(9.0), 1.6);
@@ -1683,6 +1756,7 @@ idle_actions = false
             scale: 3.0,
             frame: "feet".into(),
             idle_actions: false,
+            motion_percent: 100,
             idle_motion: "../motions".into(),
         });
         let look = avatar.look();
@@ -1696,6 +1770,7 @@ idle_actions = false
             scale: 0.8,
             frame: "close".into(),
             idle_actions: true,
+            motion_percent: 100,
             idle_motion: "0123456789abcdef".into(),
         });
         assert_eq!(avatar.look().pose, "auto");

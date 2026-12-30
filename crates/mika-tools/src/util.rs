@@ -56,6 +56,30 @@ pub fn resolve_path(raw: &str, user_profile: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix('~') {
         s = format!("{user_profile}{rest}");
     }
+    // Keep real host paths usable in portable tests. Windows fixture paths
+    // (including a drive and an expanded tilde) retain Windows semantics.
+    #[cfg(not(windows))]
+    {
+        if s.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(mika_core::policy::paths::normalize_path(&s));
+        }
+        if s.starts_with('/') || (user_profile.starts_with('/') && !s.starts_with("\\\\")) {
+            let mut path = PathBuf::new();
+            for part in PathBuf::from(user_profile)
+                .join(s.replace('\\', "/"))
+                .components()
+            {
+                match part {
+                    std::path::Component::ParentDir => {
+                        path.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => path.push(other),
+                }
+            }
+            return path;
+        }
+    }
     let p = PathBuf::from(&s);
     let p = if p.is_absolute() || s.starts_with("\\\\") {
         p

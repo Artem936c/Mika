@@ -557,6 +557,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_audio_is_never_mistaken_for_the_microphone() {
+        let t = av();
+        let env = t.av();
+        let tool = in_background(AvTranscribeTool(env.clone()), &env);
+        let input = sound(&t, "лекция.mp3", 20.0);
+        *t.f.run_write.lock() = Some(super::super::wav::slice_wav(&[0u8; 32000], 0., 1.));
+        *t.f.stt_text.lock() = "лекция".into();
+        let args = json!({"path":input,"background":true});
+        tool.assess(&args).unwrap();
+        let out = tool
+            .run(args, Approval::for_tests(), CancellationToken::new())
+            .await
+            .unwrap();
+        let id = out.data.unwrap()["job"]["id"].as_u64().unwrap();
+        let ended = env.jobs.wait(id, WAIT).await.unwrap();
+        assert_eq!(ended.state, JobState::Done, "{}", ended.text);
+        assert_eq!(*t.f.media_sources.lock(), [format!("медиафайл «{input}»")]);
+    }
+
+    #[tokio::test]
     async fn a_long_call_answers_at_once_and_ends_with_the_tool_s_card() {
         let t = av();
         let env = t.av();

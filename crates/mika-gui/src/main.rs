@@ -5,22 +5,49 @@ mod attachments;
 mod avatar_model;
 mod backup;
 mod bgjobs;
+mod body;
 mod bridge;
 mod catalog;
+mod coaching;
 mod companion;
+mod control_lab;
 mod conversations;
 mod costs;
 mod dayend;
+mod demonstration;
+mod document_editor;
+mod document_review;
 mod events_page;
 mod everyday;
 mod ffmpeg_get;
 mod file_dialog;
+mod flow_editor;
+mod flow_runner;
+mod flow_starts;
+mod game_notes;
 mod hotkey_actions;
 mod hotkeys;
+mod ide_bridge;
+mod inbox;
 mod journal;
 mod lang;
+mod live;
+mod load;
+mod papers;
 mod persona;
+mod personal_telegram;
+mod personal_widgets;
+mod places;
+mod planner;
 mod platform;
+mod player;
+mod project_changes;
+mod project_checks;
+mod project_drafts;
+mod project_inspection;
+mod project_publish;
+mod projects;
+mod replay;
 mod research;
 mod rhythm;
 mod selection;
@@ -28,10 +55,15 @@ mod settings;
 mod sherpa;
 mod strings;
 mod talk_settings;
+mod target_grid;
+mod task_routes;
 mod theme;
 mod tray;
 mod update;
+mod voice_notes;
 mod vosk;
+mod widget_field;
+mod widget_window;
 mod window;
 
 use std::sync::Arc;
@@ -69,16 +101,39 @@ fn spawn_notifier(app: tauri::AppHandle, bus: EventBus, ctx: Arc<app::Ctx>) {
                     let name = ctx.config.lock().assistant.name.clone();
                     tray::show_state(&app, &name, to);
                 }
-                Ok(Event::BgJobUpdated { job }) if job.live => {
+                Ok(Event::BgJobUpdated { job }) => {
+                    if !job.silent
+                        && !job.remote
+                        && job.state == mika_core::bgjobs::JobState::Done
+                        && !job.incomplete()
+                    {
+                        if let Some(mark) = &job.mark {
+                            let _ = mika_tools::day_widgets::Planner::new(ctx.db.clone())
+                                .record_pass(&mark.run);
+                        }
+                    }
+                    if !job.live {
+                        continue;
+                    }
                     // The board, not the event, says whether a recording runs: an event can be late.
                     let on = bgjobs::recording(&ctx.jobs).is_some();
                     let name = ctx.config.lock().assistant.name.clone();
                     tray::set_recording(&app, &name, ctx.state(), on);
                 }
+                Ok(Event::UiGuide { task, area, bounds }) => {
+                    let orders = ctx.session.orders.clone();
+                    let windows = ctx.tool_env().windows.clone();
+                    let valid = move || {
+                        mika_tools::word_wrap::guide_visible(&orders, task, &*windows, bounds, area)
+                    };
+                    if let Err(e) = window::show_frame(&app, area, Some(Box::new(valid))) {
+                        log::warn!("guide frame failed: {e}");
+                    }
+                }
                 Ok(Event::UiTarget { x, y, w, h }) => {
                     // First, before the frame waits for the main thread.
                     window::pass_clicks_at(x, y, w, h);
-                    if let Err(e) = window::flash_target(&app, x, y, w, h) {
+                    if let Err(e) = window::show_frame(&app, [x, y, w, h], None) {
                         log::warn!("target frame failed: {e}");
                     }
                 }
@@ -129,11 +184,18 @@ fn take_dropped_files(app: tauri::AppHandle, window: &tauri::WebviewWindow, ctx:
 }
 
 fn main() {
+    // This explicit, bounded worker owns no desktop state or application log.
+    if let Some(status) = mika_tools::project_inspect::worker_exit() {
+        std::process::exit(status);
+    }
     // Before the journal: the copy that is already running owns its files.
     let Some(_instance) = platform::single_instance() else {
         eprintln!("Mika is already running");
         return;
     };
+    if !app::check_profile() {
+        std::process::exit(1);
+    }
     platform::init_logging();
     log::info!(
         target: "app",
@@ -194,14 +256,89 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(state)
         .manage(ctx)
+        .manage(document_review::Review::default())
+        .manage(widget_window::Desktop::default())
+        .manage(control_lab::Lab::default())
+        .manage(mika_tools::project_snapshot::ProjectReviews::default())
+        .manage(mika_tools::ide_bridge::IdeBridge::default())
+        .manage(mika_tools::ide_bridge::WindowPicker::default())
         .manage(rect.clone())
         .manage(emotions.handle())
         .invoke_handler(tauri::generate_handler![
             bridge::get_state,
+            bridge::active_orders,
+            bridge::order_snapshot,
+            bridge::inbox_sources,
+            bridge::revoke_inbox_source,
+            bridge::order_action,
             bridge::debug_set_state,
             bridge::set_island_rect,
             bridge::send_message,
+            personal_telegram::personal_telegram_status,
+            personal_telegram::personal_telegram_connect,
+            personal_telegram::personal_telegram_password,
+            personal_telegram::personal_telegram_disconnect,
+            coaching::mic_lesson,
+            body::mic_hint,
+            coaching::mic_action,
+            coaching::mic_preference,
+            coaching::mic_profile,
+            widget_window::desk_sync,
+            widget_window::desk_frame,
+            widget_window::desk_gesture,
+            demonstration::demonstration,
+            replay::replay_task,
+            replay::replay_verify,
+            flow_editor::flow_library,
+            flow_editor::flow_dictate,
+            flow_runner::flow_execute,
+            flow_runner::telegram_open,
+            flow_runner::telegram_preview,
+            flow_runner::telegram_execute,
+            flow_runner::telegram_close,
+            flow_starts::flow_starts,
+            flow_runner::flow_cancel,
+            personal_widgets::personal_widgets,
+            personal_widgets::widget_design,
+            personal_widgets::widget_dictate,
+            widget_field::widget_verify,
+            widget_field::widget_windows,
+            widget_field::widget_forget,
+            widget_field::widget_open,
+            widget_field::widget_field,
+            widget_field::widget_fragment,
+            target_grid::target_grid_frame,
+            target_grid::target_grid_painted,
+            voice_notes::voice_note_preview,
+            voice_notes::voice_note_discard,
+            voice_notes::voice_note_retake,
             attachments::pick_attachments,
+            papers::paper_task,
+            document_editor::editor_task,
+            game_notes::game_task,
+            task_routes::task_route,
+            document_review::review_documents,
+            document_review::cancel_document_review,
+            control_lab::open_control_lab,
+            control_lab::control_lab,
+            ide_bridge::ide_connect,
+            ide_bridge::ide_status,
+            ide_bridge::ide_action,
+            ide_bridge::ide_disconnect,
+            ide_bridge::ide_window_choices,
+            ide_bridge::ide_window_read,
+            ide_bridge::ide_window_cancel,
+            projects::review_project,
+            projects::project_is_open,
+            projects::project_excerpt,
+            projects::close_project,
+            project_checks::project_exercise,
+            project_changes::project_changes,
+            project_inspection::project_inspection,
+            project_publish::project_publish,
+            project_checks::project_checks,
+            project_drafts::project_draft,
+            project_drafts::project_preview,
             attachments::attach_bytes,
             attachments::remove_attachment,
             attachments::list_attachments,
@@ -224,6 +361,8 @@ fn main() {
             bridge::get_llm_settings,
             bridge::save_llm_settings,
             bridge::test_provider,
+            bridge::cloud_status,
+            bridge::set_cloud_access,
             bridge::get_ui_settings,
             bridge::set_speak_replies,
             bridge::answer_confirm,
@@ -294,6 +433,9 @@ fn main() {
             settings::test_embedding,
             settings::list_reminders,
             settings::cancel_reminder,
+            settings::preview_flow_sources,
+            settings::link_flow_sources,
+            settings::unlink_flow_source,
             settings::list_commands,
             settings::save_command,
             settings::delete_command,
@@ -330,6 +472,8 @@ fn main() {
             settings::install_sherpa,
             settings::set_wake_engine,
             settings::set_follow_up,
+            settings::set_conversation,
+            settings::edit_spelling,
             settings::set_quick_commands,
             settings::set_duck_media,
             settings::set_notifications,
@@ -362,6 +506,8 @@ fn main() {
             research::set_research_settings,
             settings::save_update_settings,
             bgjobs::bg_jobs_list,
+            bgjobs::bg_jobs_snapshot,
+            bgjobs::bg_job_journal,
             bgjobs::bg_job_stop,
             settings::check_update,
             backup::backup_export,
@@ -377,6 +523,17 @@ fn main() {
             events_page::set_trigger_enabled,
             events_page::delete_trigger,
             events_page::stop_wait,
+            selection::selection_recipes,
+            planner::day_widget,
+            live::reference_widget,
+            load::load_widget,
+            inbox::inbox_review,
+            inbox::inbox_attention,
+            inbox::inbox_original,
+            player::music_sessions,
+            player::music_action,
+            places::desk_places,
+            places::desk_profile,
             selection::selection_action,
             selection::selection_paste,
             hotkeys::hotkeys_get,
@@ -428,6 +585,16 @@ fn main() {
                 window::set_desktop_avatar(app.handle(), true)?;
             }
             tray::install(app.handle(), &name)?;
+            let orders = &background.session.orders;
+            match mika_tools::win::DesktopStop::install(orders.clone()) {
+                Ok(stop) => {
+                    app.manage(stop);
+                }
+                Err(e) => {
+                    orders.disable_control();
+                    log::error!("desktop control disabled: physical stop unavailable: {e}");
+                }
+            }
             hotkeys::register_all(app.handle(), &background);
             let _ = background.app.set(app.handle().clone());
             // Her settings change by conversation the way the pages change them (decision 0046).
@@ -467,6 +634,14 @@ fn main() {
                 // files are removed before the process ends. This waits for them,
                 // so from here on nothing asks this thread to redraw the tray.
                 tray::closing();
+                let reviews = app.state::<mika_tools::project_snapshot::ProjectReviews>();
+                let closed = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), reviews.shutdown())
+                        .await
+                });
+                if !matches!(closed, Ok(Ok(()))) {
+                    log::warn!("temporary project cleanup could not be confirmed on exit");
+                }
                 app.state::<Arc<crate::app::Ctx>>().shutdown_media();
                 // Programs quietened for her voice get their sound back.
                 app.state::<Arc<crate::app::Ctx>>().restore_media();

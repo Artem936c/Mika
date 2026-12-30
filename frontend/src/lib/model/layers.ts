@@ -203,7 +203,7 @@ interface Move {
   ms: number;
 }
 
-// The same movements as the built-in pictures make (`MOTIONS` in avatar.ts):
+// Motion of the original VRM poses in world units.
 // one pixel there is 0.0025 of her height here, a sideways shake is a small roll.
 const MOVES: Partial<Record<Emotion | 'poke', Move>> = {
   poke: { y: [0, 0.03, 0], roll: [0, 0, 0], ms: 450 },

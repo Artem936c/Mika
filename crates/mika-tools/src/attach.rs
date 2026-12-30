@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mika_core::attach::{
-    clean_name, conversation_dir, folder_name, is_image_name, truncate_text, IMAGE_SIDE,
-    MAX_FILE_BYTES, MAX_IMAGE_BYTES,
+    clean_name, conversation_dir, folder_name, is_image_name, truncate_text, MAX_FILE_BYTES,
+    MAX_IMAGE_BYTES,
 };
 use mika_core::i18n::tr_args;
 use mika_core::llm::{Attachment, AttachmentKind};
@@ -163,13 +163,20 @@ pub fn from_bytes(
     kept
 }
 
+#[cfg(not(windows))]
+fn keep_picture(_: Vec<u8>, _: String, _: &Path, _: &str) -> Result<Kept, AttachError> {
+    // This build can test the document paths but has no Windows image decoder.
+    Err(AttachError::BadPicture)
+}
+
+#[cfg(windows)]
 fn keep_picture(
     bytes: Vec<u8>,
     name: String,
     root: &Path,
     conversation: &str,
 ) -> Result<Kept, AttachError> {
-    let png = crate::win::picture::to_png(bytes, IMAGE_SIDE).map_err(|e| {
+    let png = crate::win::picture::to_png(bytes, mika_core::attach::IMAGE_SIDE).map_err(|e| {
         log::info!(
             target: "tool",
             "attached picture not read: error={}",
@@ -198,19 +205,35 @@ fn keep_text(
     root: &Path,
     conversation: &str,
 ) -> Result<Kept, AttachError> {
-    let pages = crate::docs::extract(src).map_err(|e| {
-        if e == "в файле не текст" {
+    use crate::document_probe::Skip;
+    let (pages, notice) = crate::document_probe::read_selected(src).map_err(|e| match e {
+        Skip::NoText => AttachError::NoText,
+        Skip::ByteLimit => AttachError::TooBig {
+            limit_mb: megabytes(
+                mika_core::document_scope::Format::of(src)
+                    .max_bytes()
+                    .unwrap_or(MAX_FILE_BYTES),
+            ),
+        },
+        Skip::Unsupported => AttachError::NotSupported,
+        Skip::Unreadable
+            if mika_core::document_scope::Format::of(src)
+                == mika_core::document_scope::Format::Unknown =>
+        {
             AttachError::NotSupported
-        } else {
-            AttachError::Failed(e)
         }
+        _ => AttachError::Failed(e.label().to_owned()),
     })?;
     let numbered = pages.len() > 1;
+    let slides =
+        mika_core::document_scope::Format::of(src) == mika_core::document_scope::Format::Pptx;
     let text = pages
         .into_iter()
         .filter(|(_, t)| !t.trim().is_empty())
         .map(|(n, t)| {
-            if numbered {
+            if slides {
+                format!("[слайд {n}]\n{}", t.trim_end())
+            } else if numbered {
                 format!("[страница {n}]\n{}", t.trim_end())
             } else {
                 t.trim_end().to_string()
@@ -222,7 +245,10 @@ fn keep_text(
     if text.trim().is_empty() {
         return Err(AttachError::NoText);
     }
-    let (text, cut) = truncate_text(text);
+    let (text, cut) = match notice {
+        Some(note) => (truncate_text(&format!("{note}\n{text}")).0, true),
+        None => truncate_text(text),
+    };
     let (dir, folder) = folder(root, conversation)?;
     let id = new_id();
     std::fs::write(dir.join(format!("{id}.txt")), text.as_bytes())
@@ -281,6 +307,7 @@ mod tests {
         std::fs::read_to_string(resolve(root, &a.path).unwrap()).unwrap()
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_pasted_picture_becomes_a_smaller_png() {
         let (_d, root) = root();
@@ -297,6 +324,7 @@ mod tests {
         assert_eq!((reader.info().width, reader.info().height), (1067, 1600));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_picture_without_its_extension_is_known_by_its_bytes() {
         let (_d, root) = root();
@@ -360,7 +388,8 @@ mod tests {
         assert_eq!(kept.attachment.name, "Договор.docx");
         assert_eq!(kept_text(&root, &kept.attachment), "Договор");
         let kept = from_bytes("Отчёт.xlsx", crate::docs::tests::xlsx(), &root, "c").unwrap();
-        assert!(kept_text(&root, &kept.attachment).starts_with("## Итоги & план\nМесяц\tСумма"));
+        assert!(kept_text(&root, &kept.attachment)
+            .starts_with("Итоги & план!A1\tМесяц\nИтоги & план!B1\tСумма"));
     }
 
     #[test]

@@ -14,13 +14,63 @@ type CtxState<'a> = tauri::State<'a, Arc<Ctx>>;
 /// when its chat is drawn anew.
 #[tauri::command]
 pub fn bg_jobs_list(ctx: CtxState<'_>) -> Vec<JobView> {
-    ctx.jobs.active()
+    let mut jobs = ctx.jobs.active();
+    if ctx.config.lock().voice.on_call {
+        for job in &mut jobs {
+            job.redact_for_call();
+        }
+    }
+    jobs
+}
+
+#[derive(serde::Serialize)]
+pub struct Snapshot {
+    quiet: bool,
+    jobs: Vec<JobView>,
+}
+
+/// Recover missed events, including a terminal event for a job that has
+/// already left the active queue. Private details stay out of call mode.
+#[tauri::command]
+pub fn bg_jobs_snapshot(window: tauri::WebviewWindow, ctx: CtxState<'_>) -> Result<Snapshot, ()> {
+    if window.label() != "island" {
+        return Err(());
+    }
+    let quiet = ctx.config.lock().voice.on_call;
+    let jobs = if quiet { vec![] } else { ctx.jobs.list() };
+    crate::personal_widgets::jobs(&ctx, &jobs);
+    if ctx.config.lock().voice.on_call {
+        return Ok(Snapshot {
+            quiet: true,
+            jobs: vec![],
+        });
+    }
+    Ok(Snapshot { quiet, jobs })
+}
+
+#[tauri::command]
+pub fn bg_job_journal(
+    window: tauri::WebviewWindow,
+    ctx: CtxState<'_>,
+    id: JobId,
+    run: String,
+) -> Option<mika_core::bgjobs::JobTrail> {
+    if window.label() != "island" || ctx.config.lock().voice.on_call {
+        return None;
+    }
+    ctx.jobs.trail(id, &run)
 }
 
 /// The stop button of a job card. A waiting job leaves the queue, a working one
 /// is told to stop, a recording is saved. The card follows `bg_job_updated`.
 #[tauri::command]
-pub fn bg_job_stop(ctx: CtxState<'_>, id: JobId) -> Result<(), String> {
+pub fn bg_job_stop(ctx: CtxState<'_>, id: JobId, run: Option<String>) -> Result<(), String> {
+    if let Some(key) = run {
+        let current = ctx.jobs.get(id).and_then(|j| j.mark);
+        if current.is_none_or(|mark| mark.run != key) {
+            return Err(tr("error.bgjob_gone"));
+        }
+    }
     stop(&ctx.jobs, id)
 }
 

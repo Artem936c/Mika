@@ -31,6 +31,7 @@ pub trait Sensors: Send + Sync {
 }
 
 /// How long after her own input Windows may still stamp it, milliseconds.
+#[cfg(any(windows, test))]
 const OWN_SLACK_MS: u32 = 500;
 
 /// Tells the user's input from the input Mika sends herself.
@@ -42,6 +43,7 @@ const OWN_SLACK_MS: u32 = 500;
 /// last input, whatever she sent since. Times are `GetTickCount` values
 /// (milliseconds, wrapping), so the arithmetic is tested without Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg(any(windows, test))]
 pub(crate) struct OwnInput {
     /// The user's last input known when she last sent something.
     real: u32,
@@ -52,10 +54,12 @@ pub(crate) struct OwnInput {
 }
 
 /// `a` is later than `b`, for tick counts that wrap.
+#[cfg(any(windows, test))]
 fn later(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < u32::MAX / 2
 }
 
+#[cfg(any(windows, test))]
 impl OwnInput {
     pub(crate) const fn new() -> Self {
         Self {

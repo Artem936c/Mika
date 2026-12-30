@@ -8,6 +8,9 @@ const MB: u64 = 1024 * 1024;
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 impl SystemProbe for SysinfoProbe {
+    fn load(&self) -> crate::live_widgets::load::Counters {
+        super::load::sample()
+    }
     fn facts(&self) -> SystemFacts {
         let mut sys = System::new();
         sys.refresh_cpu_usage();

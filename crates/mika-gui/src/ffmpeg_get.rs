@@ -363,7 +363,7 @@ mod tests {
     #[ignore = "downloads 161 MB"]
     fn live_ffmpeg_download() {
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("MIKA_DATA_DIR", dir.path());
+        std::env::set_var(mika_core::paths::DATA_OVERRIDE, dir.path());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

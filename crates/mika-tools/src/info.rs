@@ -50,25 +50,40 @@ fn money(v: f64, small: bool) -> String {
 /// Lines for the asked currencies from the Central Bank answer.
 pub fn format_rates(body: &str, codes: &[String]) -> Result<String, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("непонятный ответ ЦБ: {e}"))?;
-    let date = v["Date"].as_str().unwrap_or("");
-    let mut lines = vec![format!("Курсы ЦБ РФ на {}:", &date[..10.min(date.len())])];
+    let date = v["Date"]
+        .as_str()
+        .and_then(|dt| chrono::DateTime::parse_from_rfc3339(dt).ok())
+        .ok_or_else(|| "ответ с курсами без проверяемой даты".to_string())?;
+    let mut lines = vec![format!("Курсы ЦБ РФ на {}:", date.date_naive())];
     for code in codes {
-        match v["Valute"].get(code) {
-            Some(c) => {
-                let nominal = c["Nominal"].as_f64().unwrap_or(1.0).max(1.0);
-                let value = c["Value"].as_f64().unwrap_or_default() / nominal;
-                let prev = c["Previous"].as_f64().unwrap_or_default() / nominal;
-                let diff = value - prev;
+        let Some(row) = v["Valute"].get(code) else {
+            lines.push(format!("{code}: нет в списке ЦБ"));
+            continue;
+        };
+        let valid = row["Nominal"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .zip(row["Value"].as_f64().filter(|n| *n > 0.0));
+        let Some((units, price)) = valid else {
+            lines.push(format!("{code}: нет данных"));
+            continue;
+        };
+        let nominal = units as f64;
+        let value = price / nominal;
+        let change = row["Previous"]
+            .as_f64()
+            .filter(|n| *n > 0.0)
+            .map(|previous| {
+                let diff = value - previous / nominal;
                 let sign = if diff >= 0.0 { "+" } else { "−" };
-                lines.push(format!(
-                    "{code} ({}): {} ₽ ({sign}{} за день)",
-                    c["Name"].as_str().unwrap_or(""),
-                    money(value, value < 1.0),
-                    money(diff.abs(), value < 1.0)
-                ));
-            }
-            None => lines.push(format!("{code}: нет в списке ЦБ")),
-        }
+                format!(" ({sign}{} за день)", money(diff.abs(), value < 1.0))
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "{code} ({}): {} ₽{change}",
+            row["Name"].as_str().unwrap_or(code),
+            money(value, value < 1.0)
+        ));
     }
     Ok(lines.join("\n"))
 }

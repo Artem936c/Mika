@@ -26,6 +26,12 @@ use crate::tools::{
     spec, with_progress_handle, Assessment, Progress, RiskLevel, Tool, ToolError, ToolOutput,
 };
 
+mod routing;
+mod trail;
+#[cfg(test)]
+use trail::TRAIL_LIMIT;
+pub use trail::{JobCounts, JobTrail, RunMark, RunPoint};
+
 pub type JobId = u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +72,9 @@ fn is_false(b: &bool) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobView {
+    /// Missing in cards saved before the introduction of per-run sequencing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<RunMark>,
     pub id: JobId,
     /// Name of the tool that started it: "video_compress", "av_folder", "screen_record".
     pub kind: String,
@@ -94,6 +103,22 @@ pub struct JobView {
     /// interface: it stays out of the JSON.
     #[serde(skip)]
     pub remote: bool,
+}
+
+impl JobView {
+    /// Keep the recording indicator and the job's identity working during calls.
+    /// The original board entry remains available after the call ends.
+    pub fn redact_for_call(&mut self) {
+        self.kind = "background".into();
+        self.title.clear();
+        self.note.clear();
+        self.text.clear();
+        self.data = None;
+        self.share = 0;
+        if let Some(mark) = &mut self.mark {
+            mark.counts = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -231,6 +256,7 @@ pub struct Submitted {
 }
 
 struct Job {
+    points: VecDeque<RunPoint>,
     view: JobView,
     cancel: CancellationToken,
     grace: Duration,
@@ -292,6 +318,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct JobBoard {
     inner: Arc<Inner>,
+    disclosure: Option<crate::disclosure::Disclosure>,
 }
 
 type Outcome = Result<Result<ToolOutput, ToolError>, Box<dyn std::any::Any + Send>>;
@@ -299,6 +326,7 @@ type Outcome = Result<Result<ToolOutput, ToolError>, Box<dyn std::any::Any + Sen
 impl JobBoard {
     pub fn new(bus: EventBus) -> Self {
         Self {
+            disclosure: None,
             inner: Arc::new(Inner {
                 bus,
                 board: Mutex::new(Board::default()),
@@ -306,6 +334,11 @@ impl JobBoard {
                 ended: tokio::sync::watch::channel(0).0,
             }),
         }
+    }
+
+    pub fn with_disclosure(mut self, disclosure: crate::disclosure::Disclosure) -> Self {
+        self.disclosure = Some(disclosure);
+        self
     }
 
     /// Sets who says whether the turn that runs now came from Telegram. A
@@ -319,10 +352,11 @@ impl JobBoard {
 
     /// Tells everyone the state of a job. Called with the board locked, so
     /// events come in the order of the changes.
-    fn publish(&self, view: &JobView) {
-        self.inner
-            .bus
-            .publish(Event::BgJobUpdated { job: view.clone() });
+    fn publish(&self, job: &mut Job) {
+        job.record();
+        self.inner.bus.publish(Event::BgJobUpdated {
+            job: job.view.clone(),
+        });
     }
 
     /// Changes a job that still works; publishes when `f` says it changed.
@@ -335,15 +369,38 @@ impl JobBoard {
             return;
         }
         if f(&mut job.view) {
-            self.publish(&job.view);
+            self.publish(job);
         }
     }
 
     /// Needs a tokio runtime. A queue job waits for its turn; a live job starts at once.
     pub fn submit(&self, spec: JobSpec, work: JobWork) -> Result<Submitted, JobError> {
+        self.enqueue(spec, work, false)
+    }
+
+    /// A desktop action reports its own result. A simultaneous Telegram or
+    /// chat turn must not supply its destination or its disclosure rights.
+    pub fn submit_local(&self, spec: JobSpec, work: JobWork) -> Result<Submitted, JobError> {
+        self.enqueue(spec, work, true)
+    }
+
+    fn enqueue(&self, spec: JobSpec, work: JobWork, local: bool) -> Result<Submitted, JobError> {
+        let origin = if local {
+            None
+        } else {
+            self.disclosure
+                .as_ref()
+                .and_then(crate::disclosure::Disclosure::conversation)
+        };
+        let work: JobWork = Box::new(move |ctx| {
+            Box::pin(crate::disclosure::in_job(
+                origin,
+                async move { work(ctx).await },
+            ))
+        });
         // Asked before the board is locked: the answer comes from the session.
         let asks = self.inner.remote.lock().clone();
-        let remote = asks.is_some_and(|remote| remote());
+        let remote = !local && asks.is_some_and(|remote| remote());
         let (view, ahead, start) = {
             let mut b = self.inner.board.lock();
             if b.closed {
@@ -362,7 +419,9 @@ impl JobBoard {
                 0
             };
             let mut job = Job {
+                points: VecDeque::new(),
                 view: JobView {
+                    mark: Some(RunMark::new()),
                     id,
                     kind: spec.kind,
                     title: spec.title,
@@ -376,7 +435,7 @@ impl JobBoard {
                     note: String::new(),
                     text: String::new(),
                     data: None,
-                    silent: false,
+                    silent: local,
                     remote,
                 },
                 cancel: CancellationToken::new(),
@@ -395,9 +454,9 @@ impl JobBoard {
                 }
                 Some(work)
             };
+            self.publish(&mut job);
             let view = job.view.clone();
             b.jobs.insert(id, job);
-            self.publish(&view);
             (view, ahead, start)
         };
         // The title is the summary of the call and may name a file: the
@@ -448,7 +507,7 @@ impl JobBoard {
                     job.taken.elapsed().as_millis()
                 );
                 job.taken = Instant::now();
-                self.publish(&job.view);
+                self.publish(job);
                 next = Some((id, work));
                 break;
             }
@@ -568,7 +627,7 @@ impl JobBoard {
                 view.data = partial_data;
             }
         }
-        self.publish(view);
+        self.publish(job);
         b.keep_finished(id);
         self.inner.ended.send_modify(|n| *n += 1);
     }
@@ -621,8 +680,8 @@ impl JobBoard {
                     job.view.state = JobState::Stopped;
                     job.view.text = STOPPED_TEXT.to_string();
                     let work = job.work.take();
+                    self.publish(job);
                     let view = job.view.clone();
-                    self.publish(&view);
                     b.queue.retain(|q| *q != id);
                     b.keep_finished(id);
                     self.inner.ended.send_modify(|n| *n += 1);
@@ -632,7 +691,7 @@ impl JobBoard {
                     log::info!("job asked to stop: id={id} kind={}", job.view.kind);
                     job.view.state = JobState::Stopping;
                     job.cancel.cancel();
-                    self.publish(&job.view);
+                    self.publish(job);
                     (job.view.clone(), None)
                 }
                 JobState::Stopping => (job.view.clone(), None),
@@ -799,6 +858,9 @@ fn job_line(job: &JobView) -> String {
         JobState::Running if job.live => format!("№{id} идёт запись: {title}{note}"),
         JobState::Running => format!("№{id} идёт, {}%: {title}{note}", job.share),
         JobState::Stopping => format!("№{id} останавливается: {title}{note}"),
+        JobState::Done if job.incomplete() => {
+            format!("№{id} выполнено частично · {title}{outcome}")
+        }
         JobState::Done => format!("№{id} готово: {title}{outcome}"),
         JobState::Failed => format!("№{id} не получилось: {title}{outcome}"),
         JobState::Stopped => format!("№{id} остановлено: {title}{outcome}"),
@@ -974,6 +1036,107 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
+    #[tokio::test]
+    async fn widget_run_trail_is_exact_bounded_and_contains_no_titles_or_notes() {
+        let (b, mut rx) = board();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let go = Arc::new(tokio::sync::Notify::new());
+        let gate = go.clone();
+        let work: JobWork = Box::new(move |ctx| {
+            Box::pin(async move {
+                ctx.handle.set_note("SECRET-REPORT.mp4");
+                ctx.handle.set_counts(47, 0, 48);
+                ctx.handle.set_counts(47, 0, 48);
+                ctx.handle.set_counts(48, 1, 48); // impossible
+                ctx.handle.set_counts(45, 0, 48); // regresses
+                ctx.handle.set_counts(47, 0, 49); // a different total
+                let _ = ready.send(());
+                gate.notified().await;
+                ctx.handle.set_counts(48, 0, 48);
+                Ok(ToolOutput::new("SECRET-OUT"))
+            })
+        });
+        let s = b
+            .submit(JobSpec::queued("av_folder", "SECRET-TITLE"), work)
+            .unwrap();
+        started.await.unwrap();
+        let first = s.job.mark.unwrap();
+        let id = s.job.id;
+        assert_eq!(first.seq, 1);
+        assert!(!first.run.is_empty());
+        let snapshot = b.get(id).unwrap();
+        let mid = snapshot.mark.unwrap();
+        assert_eq!(mid.run, first.run);
+        assert_eq!(mid.seq, 3);
+        assert_eq!(
+            mid.counts.unwrap(),
+            JobCounts {
+                passed: 47,
+                failed: 0,
+                total: 48
+            }
+        );
+        assert!(b.trail(id, "different-run").is_none());
+        go.notify_one();
+        let finished = b.wait(id, WAIT).await.unwrap();
+        assert_eq!(finished.mark.as_ref().unwrap().counts.unwrap().passed, 48);
+        let trail = b.trail(id, &first.run).unwrap();
+        assert_eq!(trail.points.len(), 5);
+        let mut seq = 0;
+        while let Ok(event) = rx.try_recv() {
+            if let Event::BgJobUpdated { job } = event {
+                let mark = job.mark.unwrap();
+                seq += 1;
+                assert_eq!(mark.seq, seq);
+                assert_eq!(mark.run, trail.run);
+                let p = &trail.points[(seq - 1) as usize];
+                assert_eq!(
+                    (p.seq, p.updated_ms, p.counts, p.state),
+                    (seq, mark.updated_ms, mark.counts, job.state)
+                );
+            }
+        }
+        assert_eq!(seq, 5);
+        let wire = serde_json::to_string(&trail).unwrap();
+        assert!(!wire.contains("SECRET"));
+        let (other, _) = board();
+        let next = other
+            .submit(
+                JobSpec::queued("av_folder", "SECRET"),
+                quick(Ok(ToolOutput::new("ok"))),
+            )
+            .unwrap();
+        assert_eq!(next.job.id, id);
+        assert_ne!(next.job.mark.unwrap().run, first.run);
+        assert!(other.trail(id, &first.run).is_none());
+        assert!(other.wait(id, WAIT).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn widget_large_run_has_a_bounded_trail_and_keeps_partial_counts() {
+        let (b, _) = board();
+        let work: JobWork = Box::new(move |ctx| {
+            Box::pin(async move {
+                for i in 0..400 {
+                    ctx.handle.set_note(&format!("private {i}"))
+                }
+                ctx.handle.set_counts(47, 1, 48);
+                Ok(ToolOutput::new("partial"))
+            })
+        });
+        let first = b
+            .submit(JobSpec::queued("av_folder", "private"), work)
+            .unwrap()
+            .job;
+        let end = b.wait(first.id, WAIT).await.unwrap();
+        let mark = end.mark.unwrap();
+        assert!(b.get(first.id).unwrap().incomplete());
+        let trail = b.trail(first.id, &mark.run).unwrap();
+        assert_eq!(trail.points.len(), TRAIL_LIMIT);
+        assert_eq!(trail.omitted + trail.points.len() as u64, mark.seq);
+        assert_eq!(trail.points.last().unwrap().counts.unwrap().failed, 1);
+        assert!(trail.points.windows(2).all(|v| v[0].seq + 1 == v[1].seq));
+    }
     fn board() -> (JobBoard, tokio::sync::broadcast::Receiver<Event>) {
         let bus = EventBus::new(256);
         let rx = bus.subscribe();
@@ -1669,6 +1832,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_project_started_on_desktop_never_follows_a_telegram_turn() {
+        let (board, mut events) = board();
+        board.follow_origin(|| true);
+        let local = board
+            .submit_local(
+                JobSpec::queued("project_checks", "Local checks"),
+                quick(Ok(ToolOutput::new("48/48"))),
+            )
+            .unwrap()
+            .job;
+        assert!(!local.remote && local.silent);
+        assert_eq!(
+            board.wait(local.id, WAIT).await.unwrap().state,
+            JobState::Done
+        );
+        while let Ok(event) = events.try_recv() {
+            if let Event::BgJobUpdated { job } = event {
+                assert!(!job.remote && job.silent);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_job_remembers_whether_its_turn_came_from_telegram() {
         let (b, mut rx) = board();
         // Nobody says: a job of this computer.
@@ -1721,6 +1907,7 @@ mod tests {
     #[test]
     fn job_view_json_skips_empty_fields() {
         let mut v = JobView {
+            mark: None,
             id: 3,
             kind: "video_compress".into(),
             title: "Сжать «отпуск.mp4»".into(),
@@ -1755,6 +1942,16 @@ mod tests {
         assert_eq!(j["text"], "Готово.");
         assert_eq!(j["data"]["kind"], "av_files");
         assert_eq!(j["silent"], true);
+        v.live = true;
+        v.redact_for_call();
+        assert!(v.live);
+        assert_eq!(v.id, 3);
+        assert_eq!(v.state, JobState::Done);
+        let quiet = serde_json::to_string(&v).unwrap();
+        for disclosure in ["отпуск", "клип", "Готово", "av_files", "video_compress"]
+        {
+            assert!(!quiet.contains(disclosure));
+        }
         for s in [
             JobState::Queued,
             JobState::Running,
@@ -1963,6 +2160,7 @@ mod tests {
     #[test]
     fn a_long_outcome_is_cut_in_the_list() {
         let job = JobView {
+            mark: None,
             id: 1,
             kind: "av_transcribe".into(),
             title: "Расшифровать".into(),

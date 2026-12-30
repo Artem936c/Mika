@@ -77,7 +77,11 @@ fn decode(bytes: &[u8], max_side: u32) -> windows::core::Result<Result<Png, Stri
     if pixels.len() != w as usize * h as usize * 4 {
         return Ok(Err("Windows отдал не столько точек, сколько обещал".into()));
     }
-    let turn = orientation(&decoder).unwrap_or(1);
+    let turn = decoder
+        .BitmapProperties()
+        .ok()
+        .and_then(orientation)
+        .unwrap_or(1);
     let (pixels, w, h) = orient(&pixels, w, h, turn);
     Ok(encode(&pixels, w, h).map(|bytes| Png {
         bytes,
@@ -87,15 +91,11 @@ fn decode(bytes: &[u8], max_side: u32) -> windows::core::Result<Result<Png, Stri
 }
 
 /// The EXIF turn of a photo, 1 to 8; `None` when the picture has none.
-fn orientation(decoder: &BitmapDecoder) -> Option<u16> {
+pub(super) fn orientation(
+    properties: windows::Graphics::Imaging::BitmapPropertiesView,
+) -> Option<u16> {
     let keys: windows_collections::IIterable<HSTRING> = vec![HSTRING::from(ORIENTATION)].into();
-    let found = decoder
-        .BitmapProperties()
-        .ok()?
-        .GetPropertiesAsync(&keys)
-        .ok()?
-        .join()
-        .ok()?;
+    let found = properties.GetPropertiesAsync(&keys).ok()?.join().ok()?;
     let value = found
         .Lookup(&HSTRING::from(ORIENTATION))
         .ok()?

@@ -236,7 +236,7 @@ impl Tool for TriggerCreateTool {
         let events: Vec<&str> = TriggerEvent::ALL.iter().map(|e| e.as_str()).collect();
         spec(
             "trigger_create",
-            "Сценарий по событию: когда на компьютере что-то происходит, выполнить сохранённую команду пользователя или поручение. События: audio_connected и audio_disconnected — подключили или отключили звуковое устройство (наушники), filter — часть его названия; app_started и app_closed — запустили или закрыли программу, filter — имя процесса (chrome.exe; исходящее подключение к удалённому рабочему столу — mstsc.exe); rdp_connected и rdp_disconnected — к этому компьютеру подключились по RDP или отключились; session_locked и session_unlocked — компьютер заблокировали или разблокировали; user_away и user_back — пользователя нет idle_min минут или он вернулся. Что делать: command — имя сохранённой команды, или instruction — поручение словами. Действия сценария спрашивают разрешение, как обычно.",
+            "Сценарий по событию: когда на компьютере что-то происходит, предложить пользователю сохранённую команду пользователя или поручение. События: audio_connected и audio_disconnected — подключили или отключили звуковое устройство (наушники), filter — часть его названия; app_started и app_closed — запустили или закрыли программу, filter — имя процесса (chrome.exe; исходящее подключение к удалённому рабочему столу — mstsc.exe); rdp_connected и rdp_disconnected — к этому компьютеру подключились по RDP или отключились; session_locked и session_unlocked — компьютер заблокировали или разблокировали; user_away и user_back — пользователя нет idle_min минут или он вернулся. Что делать: command — имя сохранённой команды, или instruction — поручение словами. Пользователь сам проверяет и запускает команду.",
             json!({
                 "type": "object",
                 "properties": {
@@ -263,11 +263,11 @@ impl Tool for TriggerCreateTool {
                     },
                     "cooldown_s": {
                         "type": "integer",
-                        "description": "Пауза между запусками в секундах, по умолчанию 60"
+                        "description": "Пауза между предложениями в секундах, по умолчанию 60"
                     },
                     "max_per_day": {
                         "type": "integer",
-                        "description": "Не больше стольких запусков в день, по умолчанию 20"
+                        "description": "Не больше стольких предложений в день, по умолчанию 20"
                     }
                 },
                 "required": ["name", "event"]
@@ -313,7 +313,7 @@ impl Tool for TriggerCreateTool {
             RiskLevel::Medium,
             summary,
             target,
-            "сценарий запускается сам, когда тебя может не быть рядом; его действия спросят разрешение, как обычно",
+            "Мика предложит команду и дождётся решения",
         )
         .with_scope(scope(&new, old.as_ref())))
     }
@@ -354,7 +354,7 @@ impl Tool for TriggerListTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "trigger_list",
-            "Показать сценарии по событию: что и когда запускается само.",
+            "Показать сценарии по событию: что и когда Мика предложит.",
             json!({ "type": "object", "properties": {} }),
         )
     }
@@ -505,7 +505,7 @@ mod tests {
             a.target,
             "Пауза 1 мин, не больше 20 раз в день. Когда: подключено звуковое устройство «Sony». Что делать: команда «музыка»: Включи плеер."
         );
-        assert!(a.reason.contains("спросят разрешение"));
+        assert_eq!(a.reason, "Мика предложит команду и дождётся решения");
         assert_eq!(
             a.scope,
             format!(
@@ -514,7 +514,7 @@ mod tests {
             )
         );
 
-        // The whole instruction is on the card: it is all that will run.
+        // The whole instruction is on the card: it is the complete editable suggestion.
         let text = format!("Сделай {}", "я".repeat(MAX_TRIGGER_INSTRUCTION - 7));
         let a = create
             .assess(&json!({"name": "Ушёл", "event": "user_away", "idle_min": 15, "instruction": text, "cooldown_s": 3690, "max_per_day": 3}))

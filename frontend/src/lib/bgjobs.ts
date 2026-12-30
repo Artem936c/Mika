@@ -5,7 +5,24 @@ import type { MessageKey } from './i18n';
 
 export type JobState = 'queued' | 'running' | 'stopping' | 'done' | 'failed' | 'stopped';
 
+export interface Counts { passed: number; failed: number; total: number }
+export interface Mark { run: string; seq: number; updated_ms: number; counts?: Counts }
+
+const whole = (n:unknown):n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+export function parseMark(raw: unknown): Mark|null {
+  if (!raw || typeof raw !== 'object') return null;
+  const {run,seq,updated_ms,counts} = raw as Record<string, unknown>;
+  if (typeof run !== 'string' || !/^[a-zA-Z0-9_-]{1,96}$/.test(run) || !whole(seq) || !seq ||
+      !whole(updated_ms) || updated_ms > 8640000000000000) return null;
+  if (counts === undefined) return {run,seq,updated_ms};
+  if (!counts || typeof counts !== 'object') return null;
+  const {passed,failed,total} = counts as Record<string,unknown>;
+  if (!whole(passed) || !whole(failed) || !whole(total) || !total || passed+failed>total) return null;
+  return {run,seq,updated_ms,counts:{passed,failed,total}};
+}
+
 export interface JobView {
+  mark?: Mark;
   id: number;
   /** Name of the tool that started it. */
   kind: string;
@@ -25,7 +42,7 @@ export interface JobView {
 /** How far along a state is: a job only moves forward through them. */
 const RANK: Record<JobState, number> = { queued: 0, running: 1, stopping: 2, done: 3, failed: 3, stopped: 3 };
 
-const isState = (v: unknown): v is JobState => typeof v === 'string' && Object.prototype.hasOwnProperty.call(RANK, v);
+export const isState = (v: unknown): v is JobState => typeof v === 'string' && Object.prototype.hasOwnProperty.call(RANK, v);
 
 /** A job from an event or a card, or null when the shape is wrong. */
 export function parseJob(v: unknown): JobView | null {
@@ -43,6 +60,11 @@ export function parseJob(v: unknown): JobView | null {
     live: j.live,
     share: Math.max(0, Math.min(100, Math.round(j.share))),
   };
+  if (j.mark !== undefined) {
+    const mark = parseMark(j.mark);
+    if (!mark) return null;
+    job.mark = mark;
+  }
   if (typeof j.note === 'string' && j.note) job.note = j.note;
   if (typeof j.text === 'string' && j.text) job.text = j.text;
   if (j.data !== undefined && j.data !== null) job.data = j.data;
@@ -98,6 +120,8 @@ const SEEN_KEPT = 64;
 export function reduceJobsSeen(seen: JobsSeen, event: unknown): JobsSeen {
   const job = updatedJob(event);
   if (!job) return seen;
+  const known = seen[job.id];
+  if (known && newestJob(known, { [job.id]: job }) === known) return seen;
   const next: Record<number, JobView> = { ...seen, [job.id]: job };
   const ids = Object.keys(next).map(Number);
   if (ids.length > SEEN_KEPT) {
@@ -117,7 +141,13 @@ export function reduceJobsSeen(seen: JobsSeen, event: unknown): JobsSeen {
  */
 export function newestJob(job: JobView, seen: JobsSeen): JobView {
   const known = seen[job.id];
-  if (!known) return job;
+  if (!known || known.id !== job.id) return job;
+  if (job.mark) {
+    if (!known.mark || known.mark.run !== job.mark.run || known.mark.seq <= job.mark.seq ||
+        !jobActive(job) || RANK[known.state] < RANK[job.state]) return job;
+    return known;
+  }
+  if (known.mark) return known;
   if (RANK[known.state] !== RANK[job.state]) return RANK[known.state] > RANK[job.state] ? known : job;
   return job.share > known.share ? job : known;
 }

@@ -41,6 +41,9 @@ pub fn always_pattern(a: &Assessment) -> &str {
 /// classifier, not by text from the arguments, so the `*` check of the scope
 /// does not apply to it. High risk stays refused.
 pub fn forever_block_for(a: &Assessment) -> Option<&'static str> {
+    if a.ephemeral {
+        return Some("временный доступ нельзя сохранить навсегда");
+    }
     forever_block(a.level, always_pattern(a))
 }
 

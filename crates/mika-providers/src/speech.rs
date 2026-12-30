@@ -148,6 +148,9 @@ fn refuses_times(status: u16, body: &str) -> bool {
             .any(|w| body.contains(w))
 }
 
+use crate::consent::Transfer;
+use mika_core::disclosure::{source_needs, Category, Source};
+
 impl Live {
     /// One request to `/audio/transcriptions` with the extra form fields.
     /// `wav` is the sound file, WAV or another kind; `file` is the name and
@@ -161,6 +164,12 @@ impl Live {
         extra: &[(&str, &str)],
     ) -> Result<(u16, String), String> {
         let voice = self.speech_settings();
+        if voice.local_recognition || voice.tiny_asr {
+            return Err(
+                "Распознавание разрешено только на этом ПК. Обращение к провайдеру отключено."
+                    .into(),
+            );
+        }
         let model = voice.stt_model.trim().to_string();
         if model.is_empty() {
             return Err(
@@ -216,15 +225,27 @@ impl Live {
         if let Some(k) = &key {
             req = req.bearer_auth(k.expose());
         }
-        let resp = req
-            .send()
-            .await
+        let fallback = if (file_name, mime) == WAV_FILE {
+            Source::Microphone
+        } else {
+            Source::Recording
+        };
+        let permit = Transfer::authorize(
+            self.disclosure(),
+            &base,
+            "Распознавание речи",
+            source_needs(Category::Audio, fallback),
+        )
+        .await?;
+        let resp = permit
+            .guard(req.send())
+            .await?
             .map_err(|e| hide(format!("нет связи с распознаванием: {}", e.without_url())))
             .inspect_err(|why| note(Err(why)))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
+        let body = permit
+            .guard(resp.text())
+            .await?
             .map_err(|e| hide(e.without_url().to_string()))
             .inspect_err(|why| note(Err(why)))?;
         if (200..300).contains(&status) {
@@ -527,9 +548,16 @@ impl Live {
         if let Some(k) = &key {
             req = req.bearer_auth(k.expose());
         }
-        let resp = req
-            .send()
-            .await
+        let permit = Transfer::authorize(
+            self.disclosure(),
+            &base,
+            "Синтез речи",
+            source_needs(Category::Text, Source::Speech),
+        )
+        .await?;
+        let resp = permit
+            .guard(req.send())
+            .await?
             .map_err(|e| hide(format!("нет связи с синтезом речи: {}", e.without_url())))
             .inspect_err(|why| note(Err(why)))?;
         let status = resp.status();
@@ -545,9 +573,9 @@ impl Live {
             .get("x-generation-id")
             .and_then(|v| v.to_str().ok())
             .map(|id| id.trim().to_string());
-        let bytes = resp
-            .bytes()
-            .await
+        let bytes = permit
+            .guard(resp.bytes())
+            .await?
             .map_err(|e| hide(e.without_url().to_string()))
             .inspect_err(|why| note(Err(why)))?;
         if !status.is_success() {
@@ -577,6 +605,22 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_recognition_rejects_all_cloud_audio_before_asking_for_keys() {
+        let mut cfg = mika_core::config::Config::default();
+        cfg.voice.local_recognition = true;
+        let live = Live::new(
+            std::sync::Arc::new(Mutex::new(cfg)),
+            std::sync::Arc::new(mika_core::secrets::MemorySecretStore::default()),
+        );
+        for refusal in [
+            live.transcribe(b"offline").await.unwrap_err(),
+            live.transcribe_segments(b"offline").await.unwrap_err(),
+        ] {
+            assert!(refusal.contains("только на этом ПК"), "{refusal}");
+        }
+    }
 
     #[test]
     fn raw_sound_gets_the_rate_its_answer_names() {

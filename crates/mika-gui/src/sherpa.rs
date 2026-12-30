@@ -216,7 +216,7 @@ mod tests {
     #[ignore = "downloads about 32 MB"]
     fn install_and_remove() {
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("MIKA_DATA_DIR", dir.path());
+        std::env::set_var(mika_core::paths::DATA_OVERRIDE, dir.path());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

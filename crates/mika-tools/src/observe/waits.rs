@@ -58,6 +58,12 @@ pub enum Condition {
 
 /// The last part of a path, as the user calls the file.
 pub(crate) fn file_name(path: &Path) -> String {
+    #[cfg(not(windows))]
+    if let Some((_, name)) = path.to_string_lossy().rsplit_once('\\') {
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())

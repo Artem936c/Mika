@@ -278,7 +278,13 @@ fn too_long(ogg: &[u8], duration_s: u32) -> bool {
 /// started there) was never sent to Telegram: the owner is not told to answer
 /// what he has not seen, only how to get it shown.
 pub(crate) fn asked_reply(session: &Session) -> String {
-    if session.question_unseen(Origin::Telegram) {
+    if session
+        .confirms
+        .pending()
+        .is_some_and(|p| p.assessment.local_only())
+    {
+        tr("provider.tg_local_only")
+    } else if session.question_unseen(Origin::Telegram) {
         tr("provider.tg_voice_question_unseen")
     } else {
         VOICE_ASKED_REPLY.to_string()
@@ -1243,6 +1249,8 @@ mod tests {
         wait_for(|| s.confirms.pending().is_some()).await;
         let id = s.confirms.pending().unwrap().id;
 
+        assert_eq!(asked_reply(&s), tr("provider.tg_voice_question_unseen"));
+        s.question_shown(id, Origin::Telegram);
         assert!(
             handle_update_with(api.as_ref(), &s, OWNER, voice_message("f1"), Some(&bridge)).await
         );

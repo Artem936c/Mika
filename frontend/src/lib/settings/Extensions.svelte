@@ -3,6 +3,8 @@
   import { onMount } from 'svelte';
   import Icon from '../Icon.svelte';
   import Events from './Events.svelte';
+  import PersonalTelegram from './PersonalTelegram.svelte';
+  import FlowSources from './FlowSources.svelte';
   import Switch from '../Switch.svelte';
   import { dateLocale, isMessageKey, t } from '../i18n';
 
@@ -59,6 +61,7 @@
   let servers = $state<McpServer[]>([]);
   let tg = $state<Telegram | null>(null);
 
+  let reviewing = $state(false);
   let cmdName = $state('');
   let cmdPrompt = $state('');
   let mcpName = $state('');
@@ -183,6 +186,8 @@
   });
 </script>
 
+<FlowSources bind:reviewing />
+{#if !reviewing}
 <div class="lbl">{t('ext.commands')}</div>
 <p class="hint">{t('ext.commands_sub')}</p>
 {#each commands as c (c.id)}
@@ -261,6 +266,8 @@
   <button class="bt" onclick={addServer} disabled={mcpBusy || !mcpName.trim() || !mcpLine.trim()}>{t(mcpBusy ? 'ext.mcp_starting' : 'ext.mcp_add')}</button>
 </div>
 
+<PersonalTelegram />
+
 <div class="lbl">{t('ext.tg')}{#if tgStatus}<span class="badge" class:on={tg?.status === 'on'}>{tgStatus}</span>{/if}</div>
 {#if tg}
   <Switch checked={tg.enabled} title={t('ext.tg_enable')} sub={t('ext.tg_sub')} onchange={saveTelegram} />
@@ -287,6 +294,7 @@
   </div>
 {/if}
 {#if error}<p class="err">{error}</p>{/if}
+{/if}
 
 <style>
   .hint {

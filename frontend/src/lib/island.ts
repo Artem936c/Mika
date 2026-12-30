@@ -122,9 +122,15 @@ export function shapeFor(state: unknown): IslandShape {
 }
 
 /** Island shape for the open panel and the assistant state. An open panel wins over the state. */
-export function viewShape(view: View, state: AssistantState, wide: boolean): IslandShape {
-  if (view === 'settings' || view === 'welcome') return SETTINGS_SHAPE;
-  if (view === 'chat') return wide ? CHAT_WIDE : CHAT_NARROW;
+export function viewShape(view: View, state: AssistantState, wide: boolean, viewport = 1000): IslandShape {
+  if (view === 'settings' || view === 'welcome') {
+    const width = Math.max(1, Math.min(SETTINGS_SHAPE.width, viewport - 24));
+    return { ...SETTINGS_SHAPE, width };
+  }
+  if (view === 'chat') {
+    const shape = wide ? CHAT_WIDE : CHAT_NARROW;
+    return { ...shape, width: Math.max(1, Math.min(shape.width, viewport - 24)) };
+  }
   return shapeFor(state);
 }
 

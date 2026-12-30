@@ -26,6 +26,9 @@ pub const MESSENGERS: &[(&str, &str)] = &[
     ("telegram", "Telegram"),
     ("ayugram", "Telegram"),
     ("kotatogram", "Telegram"),
+    ("unigram", "Telegram"),
+    ("64gram", "Telegram"),
+    ("materialgram", "Telegram"),
     ("whatsapp", "WhatsApp"),
     ("viber", "Viber"),
     ("discord", "Discord"),
@@ -70,6 +73,15 @@ pub fn app_name(app_id: &str) -> String {
         .unwrap_or(app_id);
     let tail = tail.trim_end_matches(".exe").trim_end_matches(".EXE");
     tail.rsplit('.').next().unwrap_or(tail).to_string()
+}
+
+/// Windows only identifies the application. It cannot vouch for the
+/// Telegram account, the chat or the parent folder of an Outlook message.
+pub fn requires_selection(app_id: &str) -> bool {
+    matches!(
+        app_name(app_id).as_str(),
+        "Telegram" | "Outlook" | "Thunderbird" | "Почта"
+    )
 }
 
 pub fn is_messenger(app_id: &str) -> bool {
@@ -188,14 +200,16 @@ impl ToastReader {
         .map_err(|e| e.to_string())
     }
 
-    /// Toasts newer than `after`, oldest first.
+    /// Read the route first. Even an unreadable protected payload advances
+    /// the cursor and cannot reach history, voice or an automated reply.
     pub fn after(&self, after: i64) -> Result<Vec<Toast>, String> {
         let db = self.open()?;
-        let mut st = db
+        let view = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut st = view
             .prepare(
-                "SELECT n.Id, h.PrimaryId, CAST(n.Payload AS TEXT) FROM Notification n \
-                 JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
-                 WHERE n.Id > ?1 AND n.Type = 'toast' ORDER BY n.Id LIMIT 50",
+                "SELECT n.Id, h.PrimaryId, n.[Order] FROM Notification n \
+             JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+             WHERE n.Id > ?1 AND n.Type = 'toast' ORDER BY n.Id LIMIT 50",
             )
             .map_err(|e| e.to_string())?;
         let rows = st
@@ -203,14 +217,29 @@ impl ToastReader {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, i64>(2)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
+        let mut body = view
+            .prepare("SELECT CAST(Payload AS TEXT) FROM Notification WHERE [Order] = ?1")
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for row in rows.flatten() {
-            if let Some(t) = toast(row.0, &row.1, &row.2) {
-                out.push(t);
+        for (id, app_id, row) in rows.flatten() {
+            if requires_selection(&app_id) {
+                out.push(Toast {
+                    id,
+                    app: app_name(&app_id),
+                    app_id,
+                    title: String::new(),
+                    text: String::new(),
+                });
+                continue;
+            }
+            if let Ok(payload) = body.query_row([row], |r| r.get::<_, String>(0)) {
+                if let Some(t) = toast(id, &app_id, &payload) {
+                    out.push(t);
+                }
             }
         }
         Ok(out)
@@ -279,6 +308,29 @@ mod tests {
     }
 
     #[test]
+    fn metadata_only_for_inbox_toasts_even_when_the_payload_is_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wpn.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT);
+             CREATE TABLE Notification ([Order] INTEGER PRIMARY KEY, Id INTEGER, HandlerId INTEGER, Type TEXT, Payload BLOB);
+             INSERT INTO NotificationHandler VALUES (1, 'TelegramDesktop'), (2, 'Microsoft.OutlookForWindows'), (3, 'Discord');
+             INSERT INTO Notification VALUES (1, 10, 1, 'toast', X'FFFE'),
+                (2, 11, 2, 'toast', '<toast><text>Релиз</text><text>личное</text></toast>'),
+                (3, 12, 3, 'toast', '<toast><text>Игра</text><text>пора</text></toast>');",
+        ).unwrap();
+        let reader = ToastReader::new(path);
+        let got = reader.after(9).unwrap();
+        assert_eq!(got.len(), 3);
+        assert!(got[..2]
+            .iter()
+            .all(|t| t.title.is_empty() && t.text.is_empty()));
+        assert_eq!((got[2].id, got[2].text.as_str()), (12, "пора"));
+        assert!(reader.after(12).unwrap().is_empty());
+    }
+
+    #[test]
     fn reader_takes_only_new_toasts_from_a_copy_of_the_database() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wpn.db");
@@ -286,7 +338,7 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT);
              CREATE TABLE Notification ([Order] INTEGER PRIMARY KEY, Id INTEGER, HandlerId INTEGER, Type TEXT, Payload BLOB);
-             INSERT INTO NotificationHandler VALUES (1, 'TelegramDesktop');
+             INSERT INTO NotificationHandler VALUES (1, 'Discord');
              INSERT INTO Notification VALUES (1, 10, 1, 'toast', CAST('<toast><text>Аня</text><text>старое</text></toast>' AS BLOB));
              INSERT INTO Notification VALUES (2, 11, 1, 'tile', CAST('<tile><text>плитка</text></tile>' AS BLOB));
              INSERT INTO Notification VALUES (3, 12, 1, 'toast', CAST('<toast><text>Аня</text><text>новое</text></toast>' AS BLOB));",

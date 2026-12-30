@@ -360,6 +360,7 @@ mod tests {
             .await
             .unwrap()
             .text;
+        let out = out.replace('/', "\\");
         assert!(
             out.contains("notes\\a.txt:2: Ключ от гаража у соседа"),
             "{out}"
@@ -388,6 +389,7 @@ mod tests {
             user_profile: profile.clone(),
         };
         let out = run(&tool, json!({"path": profile})).await.unwrap().text;
+        let out = out.replace('/', "\\");
         assert!(out.contains("всего 8 КБ"), "{out}");
         assert!(out.contains("Папки: video — 8 КБ; docs — 100 Б."), "{out}");
         assert!(

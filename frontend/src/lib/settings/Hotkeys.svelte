@@ -140,6 +140,13 @@
 {#if v}
   <div class="lbl">{t('hotkeys.list')}</div>
   <div class="rows">
+    <div class="row">
+      <span class="what">
+        {t('hotkeys.desktop_stop')}
+        <small class:taken={!v.desktop_stop}>{t(v.desktop_stop ? 'hotkeys.desktop_hint' : 'hotkeys.desktop_unavailable')}</small>
+      </span>
+      <kbd class:off={!v.desktop_stop}>Esc × 2</kbd>
+    </div>
     {#each v.hotkeys as row (row.id)}
       <div class="row" class:edit={editing === row.id}>
         <span class="what">

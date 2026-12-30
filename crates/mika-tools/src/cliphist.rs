@@ -154,6 +154,7 @@ impl Drop for ClipHold {
 pub struct ClipLoan {
     clipboard: Arc<dyn Clipboard>,
     saved: Option<SavedClip>,
+    restore_at: Option<u32>,
     // Dropped after the clipboard is put back.
     _hold: ClipHold,
 }
@@ -171,8 +172,35 @@ impl ClipLoan {
         Self {
             clipboard,
             saved,
+            restore_at: None,
             _hold: hold,
         }
+    }
+
+    pub(crate) fn stage(
+        clipboard: Arc<dyn Clipboard>,
+        history: &ClipHistory,
+        expected: u32,
+        text: &str,
+    ) -> Result<Self, String> {
+        let hold = history.hold();
+        let (saved, seq) = clipboard.stage_text(expected, text)?;
+        Ok(Self {
+            clipboard,
+            saved: Some(saved),
+            restore_at: Some(seq),
+            _hold: hold,
+        })
+    }
+    pub(crate) fn owns_staged_text(&self) -> bool {
+        self.restore_at.is_some() && self.clipboard.sequence() == self.restore_at
+    }
+
+    /// A new copy from the owner during paste takes precedence over restoring
+    /// the clipboard lent to us. Never restore over a subsequent copy.
+    #[cfg(test)]
+    pub(crate) fn restore_if_unchanged(&mut self) {
+        self.restore_at = self.clipboard.sequence();
     }
 
     /// Whether the old clipboard will come back.
@@ -184,7 +212,11 @@ impl ClipLoan {
 impl Drop for ClipLoan {
     fn drop(&mut self) {
         if let Some(saved) = self.saved.take() {
-            if let Err(e) = self.clipboard.restore(&saved) {
+            let restored = match self.restore_at {
+                Some(seq) => self.clipboard.restore_staged(seq, &saved),
+                None => self.clipboard.restore(&saved),
+            };
+            if let Err(e) = restored {
                 log::warn!("clipboard not put back: {e}");
             }
         }
@@ -413,6 +445,18 @@ mod tests {
         }
         assert_eq!(h.len(), KEEP);
         assert_eq!(h.find("", 1)[0].text, format!("текст {}", KEEP + 4));
+    }
+
+    #[test]
+    fn a_new_user_copy_takes_precedence_over_the_paste_loan() {
+        let (env, f) = crate::testing::env();
+        env.clipboard.set("первый").unwrap();
+        let mut loan = ClipLoan::start(env.clipboard.clone(), &env.shared.clips);
+        env.clipboard.set("перевод").unwrap();
+        loan.restore_if_unchanged();
+        env.clipboard.set("новая копия пользователя").unwrap();
+        drop(loan);
+        assert_eq!(*f.clipboard.lock(), "новая копия пользователя");
     }
 
     #[test]

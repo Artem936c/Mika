@@ -15,10 +15,12 @@ use mika_core::tools::{
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::observation::WindowScope;
 use crate::sys::{MouseButton, Screen, Shot, Vision, WindowInfo};
 use crate::ui::props;
 use crate::ui::UiEnv;
 use crate::util::{failed, truncate};
+use mika_core::work_order::{captured, current};
 
 /// Longer side of a picture sent to the vision model, pixels.
 pub(crate) const VISION_MAX_SIDE: u32 = 1600;
@@ -73,6 +75,11 @@ impl ScreenEnv {
                 window: Some(self.ui.target(args)?),
             });
         }
+        if current().is_some() {
+            return Err(failed(
+                "Укажи выбранное окно. Разрешение на окно не включает весь экран.",
+            ));
+        }
         if let Some(front) = self.ui.windows.foreground() {
             if is_blind_title(&front.title) {
                 return Err(failed(BLIND_REFUSAL));
@@ -81,8 +88,43 @@ impl ScreenEnv {
         Ok(View { window: None })
     }
 
-    /// A window brought to the front, as the screen shows it.
+    fn bind(&self, view: &View, a: Assessment, reuse: bool) -> Result<Assessment, ToolError> {
+        match &view.window {
+            Some(w) => self.ui.bind(w, a, reuse),
+            None => Ok(a),
+        }
+    }
+
+    fn recheck(&self, view: &View) -> Result<(), ToolError> {
+        self.ensure_enabled()?;
+        if let Some(w) = view.window.as_ref().filter(|_| current().is_some()) {
+            WindowScope::granted(&self.ui, w.id, None)
+                .and_then(|s| s.verify())
+                .map_err(|e| failed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn isolated(&self, id: u64, max_side: u32) -> Result<Shot, ToolError> {
+        self.ensure_enabled()?;
+        let scope = WindowScope::granted(&self.ui, id, Some(self.screen.clone()))
+            .map_err(|e| failed(e.to_string()))?;
+        let (frame, shot) = tokio::task::spawn_blocking(captured(move || scope.capture(max_side)))
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .map_err(|e| failed(e.to_string()))?;
+        self.ensure_enabled()?;
+        WindowScope::granted(&self.ui, id, None)
+            .and_then(|s| s.unchanged(&frame))
+            .map_err(|e| failed(e.to_string()))?;
+        Ok(shot)
+    }
+
+    /// In a scoped task even a foreground window must supply its own pixels.
     async fn capture_visible(&self, window: u64, max_side: u32) -> Result<Shot, ToolError> {
+        if current().is_some() {
+            return self.isolated(window, max_side).await;
+        }
         let screen = self.screen.clone();
         tokio::task::spawn_blocking(move || screen.capture_visible(window, max_side))
             .await
@@ -92,6 +134,11 @@ impl ScreenEnv {
 
     async fn capture(&self, view: &View, max_side: u32) -> Result<Shot, ToolError> {
         let (screen, id) = (self.screen.clone(), view.window.as_ref().map(|w| w.id));
+        if current().is_some() {
+            return self
+                .isolated(id.ok_or_else(|| failed("Выбери окно."))?, max_side)
+                .await;
+        }
         tokio::task::spawn_blocking(move || screen.capture(id, max_side))
             .await
             .map_err(|e| failed(e.to_string()))?
@@ -102,7 +149,7 @@ impl ScreenEnv {
 fn window_prop() -> Value {
     json!({
         "type": "string",
-        "description": "Часть заголовка окна или имя программы; без него — весь экран"
+        "description": "Укажи часть заголовка выбранного окна или имя программы"
     })
 }
 
@@ -132,13 +179,17 @@ impl Tool for ScreenLookTool {
         arg_str(args, "question")?;
         self.env.ensure_enabled()?;
         let view = self.env.view(args)?;
-        Ok(Assessment::new(
-            RiskLevel::Medium,
-            "Посмотреть на экран",
-            view.label(),
-            "снимок уйдёт провайдеру модели со зрением",
+        self.env.bind(
+            &view,
+            Assessment::new(
+                RiskLevel::Medium,
+                "Посмотреть на экран",
+                view.label(),
+                "снимок уйдёт провайдеру модели со зрением",
+            )
+            .with_scope(view.scope()),
+            true,
         )
-        .with_scope(view.scope()))
     }
 
     async fn run(
@@ -159,6 +210,7 @@ impl Tool for ScreenLookTool {
             _ = cancel.cancelled() => return Err(ToolError::Cancelled),
             a = self.vision.ask(&shot.png, &asked) => a.map_err(failed)?,
         };
+        self.env.recheck(&view)?;
         let scale = if shot.factor > 1.01 {
             format!(
                 " Снимок уменьшен: для ui_click координаты со снимка умножай на {:.2}.",
@@ -192,13 +244,17 @@ impl Tool for ScreenTextTool {
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
         self.0.ensure_enabled()?;
         let view = self.0.view(args)?;
-        Ok(Assessment::new(
-            RiskLevel::Medium,
-            "Прочитать текст с экрана",
-            view.label(),
-            "снимок остаётся на компьютере, текст с него получит модель",
+        self.0.bind(
+            &view,
+            Assessment::new(
+                RiskLevel::Medium,
+                "Прочитать текст с экрана",
+                view.label(),
+                "снимок остаётся на компьютере, текст с него получит модель",
+            )
+            .with_scope(view.scope()),
+            true,
         )
-        .with_scope(view.scope()))
     }
 
     async fn run(
@@ -215,6 +271,7 @@ impl Tool for ScreenTextTool {
             .await
             .map_err(|e| failed(e.to_string()))?
             .map_err(failed)?;
+        self.0.recheck(&view)?;
         if text.trim().is_empty() {
             return Ok(ToolOutput::new("Текста на снимке не нашла."));
         }
@@ -408,7 +465,7 @@ impl Tool for ScreenClickTool {
         }
         self.env.ensure_enabled()?;
         let w = self.env.ui.target(args)?;
-        Ok(self.env.ui.act(
+        self.env.ui.act(
             &w,
             "Нажать в окне по картинке",
             format!(
@@ -416,7 +473,8 @@ impl Tool for ScreenClickTool {
                 truncate(target, 60),
                 truncate(&w.title, 60)
             ),
-        ))
+            !crate::ui::consequential(target),
+        )
     }
 
     async fn run(
@@ -434,11 +492,15 @@ impl Tool for ScreenClickTool {
         };
         let double = args.get("double").and_then(Value::as_bool).unwrap_or(false);
         let nth = args.get("n").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-        // A covered window cannot take a click where it is seen.
-        crate::sys::focus(&self.env.ui.windows, w.id)
-            .await
-            .map_err(failed)?;
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let step = crate::desktop_route::Step::prepare(&self.env.ui, w.id)?;
+        step.method(crate::desktop_route::search_label(&target))?;
+        // Inspect the isolated frame first without taking the pointer.
+        if current().is_none() {
+            crate::sys::focus(&self.env.ui.windows, w.id)
+                .await
+                .map_err(failed)?;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
         let shot = self.env.capture_visible(w.id, 0).await?;
         let screen = self.env.screen.clone();
         let png = shot.png.clone();
@@ -446,7 +508,11 @@ impl Tool for ScreenClickTool {
             .await
             .map_err(|e| failed(e.to_string()))?
             .unwrap_or_default();
+        step.verify()?;
         let found = crate::grid::find_label(&words, &target);
+        if current().is_some() && found.len() > 1 && args.get("n").is_none() {
+            return Err(failed("Подходят несколько надписей. Уточни номер."));
+        }
         let (point, how) = if let Some(a) = found.get(nth - 1) {
             let (x, y) = a.center();
             ((x * shot.factor, y * shot.factor), "по надписи")
@@ -471,18 +537,31 @@ impl Tool for ScreenClickTool {
             shot.origin.1 + point.1.round() as i32,
         );
         let before = self.env.ui.foreign_windows();
-        self.env.ui.show_target(crate::sys::Rect {
-            x: x - 12,
-            y: y - 12,
-            w: 24,
-            h: 24,
-        });
+        self.env.ui.show_target(
+            w.id,
+            crate::sys::Rect {
+                x: x - 12,
+                y: y - 12,
+                w: 24,
+                h: 24,
+            },
+        )?;
         tokio::time::sleep(std::time::Duration::from_millis(crate::ui::TARGET_PAUSE_MS)).await;
-        self.env
-            .ui
-            .input
-            .click(x, y, button, double)
-            .map_err(failed)?;
+        {
+            let _lease = if current().is_some() {
+                step.foreground("Для нажатия по картинке нужна мышь.")
+                    .await?
+            } else {
+                None
+            };
+            step.pointer(
+                crate::pointer::Hit::new((x, y), None),
+                crate::pointer::Motion::Click(button, double),
+                None,
+                &cancel,
+            )
+            .await?;
+        }
         let more = if found.len() > 1 {
             format!(" Таких надписей {}, нажала {}-ю сверху.", found.len(), nth)
         } else {
@@ -518,13 +597,17 @@ impl Tool for ScreenshotTool {
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
         self.0.ensure_enabled()?;
         let view = self.0.view(args)?;
-        Ok(Assessment::new(
-            RiskLevel::Medium,
-            "Сохранить снимок экрана",
-            format!("{} → {}", view.label(), self.folder().display()),
-            "создаст файл с тем, что сейчас на экране",
+        self.0.bind(
+            &view,
+            Assessment::new(
+                RiskLevel::Medium,
+                "Сохранить снимок экрана",
+                format!("{} → {}", view.label(), self.folder().display()),
+                "создаст файл с тем, что сейчас на экране",
+            )
+            .with_scope(view.scope()),
+            false,
         )
-        .with_scope(view.scope()))
     }
 
     async fn run(
@@ -542,6 +625,7 @@ impl Tool for ScreenshotTool {
             .map_err(|e| failed(e.to_string()))?;
         let name = format!("Mika {}.png", mika_core::storage::now().replace(':', "-"));
         let path = folder.join(name);
+        self.0.recheck(&view)?;
         tokio::fs::write(&path, &png)
             .await
             .map_err(|e| failed(e.to_string()))?;
@@ -590,6 +674,49 @@ mod tests {
             user_profile: profile.into(),
         };
         (env, e.shared.vision.clone(), f)
+    }
+
+    #[tokio::test]
+    async fn screen_tool_never_widens_the_window_or_calls_vision_after_reuse() {
+        use mika_core::work_order::{Goal, OrderContext, Scope, WorkOrders};
+        let (env, vision, data) = screen_env("home");
+        data.window_bounds.lock().insert(
+            7,
+            crate::sys::Rect {
+                x: 10,
+                y: 20,
+                w: 3200,
+                h: 1800,
+            },
+        );
+        let orders = WorkOrders::new(env.ui.bus.clone());
+        let id = orders.begin(Goal::new("посмотри на игру"), Scope::default());
+        let stamp = orders.stamp(id).unwrap();
+        let order = OrderContext {
+            orders: orders.clone(),
+            stamp,
+        };
+        let look = ScreenLookTool { env, vision };
+        let args = json!({"question":"что видно?", "window":"игра"});
+        order
+            .during(async {
+                assert!(look.assess(&json!({"question":"весь экран"})).is_err());
+                let assessment = look.assess(&args).unwrap();
+                assert!(run(&look, args.clone()).await.is_err());
+                assert!(data.captures.lock().is_empty());
+                let source = assessment.window.unwrap();
+                let mut identity = source.id;
+                assert!(orders.allow_source(stamp, source));
+                run(&look, args.clone()).await.unwrap();
+                identity.started += 1;
+                data.identities.lock().insert(7, identity);
+                *data.vision_seq.lock() = vec!["этот вызов не должен состояться".into()];
+                let err = run(&look, args).await.unwrap_err();
+                assert!(err.to_string().contains("изменил"));
+                assert_eq!(*data.captures.lock(), vec![Some(7)]);
+                assert_eq!(data.vision_seq.lock().len(), 1);
+            })
+            .await;
     }
 
     #[tokio::test]

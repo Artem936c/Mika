@@ -114,6 +114,7 @@ describe('new events and cards', () => {
   it('labels extension and window tools', () => {
     expect(toolLabel('mcp_files_read')).toBe('tool.extension');
     expect(toolLabel('ui_click')).toBe('tool.ui');
+    expect(toolLabel('ui_drag')).toBe('tool.ui');
     expect(toolLabel('reminder_set')).toBe('tool.reminder');
     expect(toolLabel('journal_read')).toBe('tool.journal');
     expect(isMessageKey(toolLabel('journal_read'))).toBe(true);

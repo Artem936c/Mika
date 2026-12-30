@@ -672,6 +672,7 @@ async fn run_items(
     ctx: JobCtx,
 ) -> Result<ToolOutput, ToolError> {
     let n = items.len();
+    ctx.handle.set_counts(0, 0, n);
     let mut files: Vec<Value> = Vec::new();
     let mut done = 0;
     let mut failed: Vec<(String, String)> = Vec::new();
@@ -693,6 +694,7 @@ async fn run_items(
                 i + 1,
                 op.name()
             );
+            ctx.handle.set_counts(done, failed.len(), n);
             ctx.handle.set_share((((i + 1) * 100) / n) as u8);
             continue;
         }
@@ -747,6 +749,7 @@ async fn run_items(
                 mika_core::journal::guarded_error(why)
             );
         }
+        ctx.handle.set_counts(done, failed.len(), n);
         ctx.handle.set_share((((i + 1) * 100) / n) as u8);
         if done > 0 {
             ctx.handle
@@ -915,7 +918,10 @@ mod tests {
 
     /// A folder inside the test's own one.
     fn folder(t: &Av, name: &str) -> PathBuf {
-        let dir = t.dir.path().join(name);
+        let dir = t
+            .dir
+            .path()
+            .join(name.replace('\\', std::path::MAIN_SEPARATOR_STR));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -959,8 +965,11 @@ mod tests {
         args
     }
 
-    fn names(plan: &FolderPlan) -> Vec<&str> {
-        plan.items.iter().map(|i| i.shown.as_str()).collect()
+    fn names(plan: &FolderPlan) -> Vec<String> {
+        plan.items
+            .iter()
+            .map(|i| i.shown.replace('/', "\\"))
+            .collect()
     }
 
     async fn start(tool: &AvFolderTool, args: Value) -> u64 {
@@ -1128,7 +1137,10 @@ mod tests {
         );
         assert_eq!(
             tool.prepare(&with_sub).unwrap().assessment.scope,
-            format!("convert: {folder_low}\\** -> {folder_low}\\готово")
+            format!(
+                "convert: {folder_low}\\** -> {folder_low}{}готово",
+                std::path::MAIN_SEPARATOR
+            )
         );
     }
 
@@ -1519,6 +1531,15 @@ mod tests {
         let id = start(&tool, call(&dir, "convert", json!({ "format": "mp4" }))).await;
         let job = ended(&t, id).await;
         assert_eq!(job.state, JobState::Done);
+        assert!(job.incomplete());
+        assert_eq!(
+            job.mark.as_ref().unwrap().counts.unwrap(),
+            mika_core::bgjobs::JobCounts {
+                passed: 2,
+                failed: 1,
+                total: 3
+            }
+        );
         assert_eq!(
             job.text,
             format!(
@@ -1621,6 +1642,14 @@ mod tests {
             format!("Готово 2 из 2: результаты в {}.", dir.display()),
             "the transcripts themselves are not repeated to the model"
         );
+        let labels = t.f.media_sources.lock().clone();
+        assert_eq!(labels.len(), 2);
+        for f in ["раз.mp3", "два.mp3"] {
+            assert!(
+                labels.contains(&format!("медиафайл «{}»", dir.join(f).display())),
+                "{labels:?}"
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(dir.join("раз.txt")).unwrap(),
             "привет\n"

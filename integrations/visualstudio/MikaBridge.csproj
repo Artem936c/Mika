@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DebugType>none</DebugType>
+    <Deterministic>true</Deterministic>
+    <Version>0.1.0</Version>
+    <RootNamespace>Mika.VisualStudio</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Connection.cs;EditorSession.cs;EditorMargin.cs;VisualStudioEditor.cs" />
+    <Reference Include="PresentationCore;PresentationFramework;WindowsBase;System.Xaml;System.ComponentModel.Composition" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net472" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" PrivateAssets="all" ExcludeAssets="runtime" />
+    <!-- Compile against the editor API.  The host supplies its own assemblies. -->
+    <PackageDownload Include="Microsoft.VisualStudio.CoreUtility;Microsoft.VisualStudio.Text.Data;Microsoft.VisualStudio.Text.Logic;Microsoft.VisualStudio.Text.UI;Microsoft.VisualStudio.Text.UI.Wpf" Version="[17.14.249]" />
+    <PackageDownload Include="Microsoft.VisualStudio.Interop" Version="[17.14.40260]" />
+    <PackageDownload Include="Microsoft.VisualStudio.Shell.Framework" Version="[17.14.40264]" />
+    <Reference Include="Microsoft.VisualStudio.CoreUtility" HintPath="$(NuGetPackageRoot)/microsoft.visualstudio.coreutility/17.14.249/lib/net472/Microsoft.VisualStudio.CoreUtility.dll" Private="false" />
+    <Reference Include="Microsoft.VisualStudio.Text.Data" HintPath="$(NuGetPackageRoot)/microsoft.visualstudio.text.data/17.14.249/lib/net472/Microsoft.VisualStudio.Text.Data.dll" Private="false" />
+    <Reference Include="Microsoft.VisualStudio.Text.Logic" HintPath="$(NuGetPackageRoot)/microsoft.visualstudio.text.logic/17.14.249/lib/net472/Microsoft.VisualStudio.Text.Logic.dll" Private="false" />
+    <Reference Include="Microsoft.VisualStudio.Text.UI" HintPath="$(NuGetPackageRoot)/microsoft.visualstudio.text.ui/17.14.249/lib/net472/Microsoft.VisualStudio.Text.UI.dll" Private="false" />
+    <Reference Include="Microsoft.VisualStudio.Text.UI.Wpf" HintPath="$(NuGetPackageRoot)/microsoft.visualstudio.text.ui.wpf/17.14.249/lib/net472/Microsoft.VisualStudio.Text.UI.Wpf.dll" Private="false" />
+    <Reference Include="Microsoft.VisualStudio.Interop" HintPath="$(NuGetPackageRoot)/microsoft.visualstudio.interop/17.14.40260/lib/net472/Microsoft.VisualStudio.Interop.dll" Private="false" EmbedInteropTypes="false" />
+    <Reference Include="Microsoft.VisualStudio.Shell.Framework" HintPath="$(NuGetPackageRoot)/microsoft.visualstudio.shell.framework/17.14.40264/lib/net472/Microsoft.VisualStudio.Shell.Framework.dll" Private="false" />
+  </ItemGroup>
+</Project>

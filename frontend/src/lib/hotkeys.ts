@@ -17,6 +17,7 @@ export interface HotkeyRow {
 }
 
 export interface HotkeysView {
+  desktop_stop: boolean;
   hotkeys: HotkeyRow[];
   /** The switch of dictation. */
   dictation: boolean;

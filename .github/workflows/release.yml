@@ -1,7 +1,7 @@
 name: release
 
-# Builds the Windows installer and publishes a GitHub release with it, its
-# SHA-256 and `latest.json` for the in-app updater. Started by hand.
+# Stable builds update the feed. Release candidates publish the exact files
+# already built by CI and verified locally, without changing the update feed.
 on:
   workflow_dispatch:
     inputs:
@@ -9,12 +9,59 @@ on:
         description: Release notes file in the repository
         default: ''
         required: false
+      rc_run:
+        description: For release branches only, ID of the verified CI run
+        required: false
+      rc_sha256:
+        description: For release branches only, SHA256 of the verified SHA256SUMS.txt
+        required: false
 
 permissions:
   contents: write
 
 jobs:
+  publish-candidate:
+    if: startsWith(github.ref, 'refs/heads/release/1.0.0-rc.')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    concurrency: candidate-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish verified installer and portable archive as a prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ inputs.rc_run }}
+          SUMS_SHA: ${{ inputs.rc_sha256 }}
+        run: |
+          set -euo pipefail
+          version=$(jq -er .version crates/mika-gui/tauri.conf.json)
+          [[ "$version" =~ ^1\.0\.0-rc\.[0-9]+$ && "$GITHUB_REF_NAME" == "release/$version" ]]
+          [[ "$CI_RUN" =~ ^[0-9]+$ && "$SUMS_SHA" =~ ^[0-9a-f]{64}$ ]]
+          notes="docs/releases/$version.md"
+          test -s "$notes"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" | jq -e '
+            .event == "push" and .conclusion == "success" and .path == ".github/workflows/ci.yml"
+            and .head_repository.full_name == env.GITHUB_REPOSITORY
+            and .head_sha == env.GITHUB_SHA and .head_branch == env.GITHUB_REF_NAME'
+          gh run download "$CI_RUN" --name "mika-rc-$GITHUB_SHA" --dir out
+          installer="Mika_${version}_x64-setup.exe"
+          archive="Mika-Dev-$version-win-x64.zip"
+          (
+            cd out
+            echo "$SUMS_SHA  SHA256SUMS.txt" | sha256sum -c -
+            sha256sum "$archive" "$installer" | diff --strip-trailing-cr - SHA256SUMS.txt
+          )
+          gh release create "v$version" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Мика v$version" --notes-file "$notes" \
+            "out/$installer" "out/$archive" out/SHA256SUMS.txt
+
   release:
+    if: github.ref == 'refs/heads/main' && !inputs.rc_run && !inputs.rc_sha256
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -30,8 +77,11 @@ jobs:
       - name: Installer, checksum and update manifest
         id: pack
         shell: pwsh
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
         run: |
           $version = (Get-Content crates/mika-gui/tauri.conf.json | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Only stable versions may update the feed' }
           $tag = "v$version"
           $exe = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
           $name = "Mika_${version}_x64-setup.exe"
@@ -39,7 +89,7 @@ jobs:
           Copy-Item $exe.FullName "out/$name"
           $sha = (Get-FileHash "out/$name" -Algorithm SHA256).Hash.ToLower()
           "$sha  $name" | Set-Content -Encoding utf8NoBOM out/SHA256SUMS.txt
-          $notes = "${{ inputs.notes }}"
+          $notes = $env:RELEASE_NOTES
           if (-not $notes) { $notes = "docs/releases/$version.md" }
           $text = if (Test-Path $notes) { Get-Content -Raw $notes } else { "" }
           @{

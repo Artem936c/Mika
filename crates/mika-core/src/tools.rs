@@ -33,6 +33,17 @@ impl RiskLevel {
     }
 }
 
+/// Display-only permission scope. Deserializing it never grants access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Window,
+    Focus,
+    Cloud,
+    Inbox,
+    Documents,
+}
+
 /// What a call will do, shown on the confirm card.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assessment {
@@ -53,6 +64,18 @@ pub struct Assessment {
     /// whole class with one rule (decision 0044).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_class: Option<RuleClass>,
+    /// Resolved locally. A model, imported command or serialized event cannot
+    /// confer authority by supplying a window handle.
+    #[serde(skip)]
+    pub window: Option<crate::work_order::WindowSource>,
+    #[serde(skip)]
+    pub reuse_window: bool,
+    #[serde(skip)]
+    pub document_folder: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Permission>,
 }
 
 impl Assessment {
@@ -70,11 +93,38 @@ impl Assessment {
             scope: "*".into(),
             spoken: None,
             rule_class: None,
+            window: None,
+            reuse_window: false,
+            document_folder: None,
+            ephemeral: false,
+            permission: None,
         }
     }
 
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
         self.scope = scope.into();
+        self
+    }
+
+    pub fn for_window(mut self, source: crate::work_order::WindowSource, reuse: bool) -> Self {
+        self.window = Some(source);
+        self.reuse_window = reuse;
+        self.ephemeral = true;
+        self
+    }
+
+    /// The phone can answer ordinary action prompts. It cannot expand a
+    /// computer's data or control permissions, or see their metadata.
+    pub fn local_only(&self) -> bool {
+        self.ephemeral
+            || self.permission.is_some()
+            || self.window.is_some()
+            || self.document_folder.is_some()
+    }
+
+    pub fn temporary(mut self, permission: Permission) -> Self {
+        self.permission = Some(permission);
+        self.ephemeral = true;
         self
     }
 
@@ -256,6 +306,7 @@ pub trait Tool: Send + Sync {
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    desktop: std::collections::BTreeSet<String>,
 }
 
 impl ToolRegistry {
@@ -265,6 +316,22 @@ impl ToolRegistry {
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.spec().name, tool);
+    }
+
+    /// Set by the host at registration. Neither the user prompt nor a model
+    /// argument can switch this off.
+    pub fn register_desktop(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.spec().name;
+        self.desktop.insert(name.clone());
+        self.tools.insert(name, tool);
+    }
+
+    pub fn controls_desktop(&self, name: &str) -> bool {
+        self.desktop.contains(name)
+    }
+
+    pub fn registered_names(&self) -> std::collections::BTreeSet<String> {
+        self.tools.keys().cloned().collect()
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {

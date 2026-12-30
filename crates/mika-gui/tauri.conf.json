@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Mika",
-  "version": "0.6.3",
-  "identifier": "dev.mika.assistant",
+  "productName": "Mika Dev",
+  "version": "1.0.0-rc.1",
+  "identifier": "dev.mika.assistant.dev",
   "build": {
     "frontendDist": "../../frontend/dist",
     "devUrl": "http://localhost:5173",
@@ -36,6 +36,12 @@
       "nsis"
     ],
     "publisher": "Mika",
+    "resources": {
+      "../../LICENSE": "licenses/Mika.txt",
+      "../../dev/licenses/DejaVu-Fonts.txt": "licenses/DejaVu-Fonts.txt",
+      "../../dev/licenses/dejavu-MIT.txt": "licenses/dejavu-MIT.txt",
+      "../../dev/licenses/qrcodegen-MIT.txt": "licenses/qrcodegen-MIT.txt"
+    },
     "category": "Productivity",
     "shortDescription": "Мика — ИИ-помощник для Windows",
     "longDescription": "Живой ИИ-помощник для Windows: чат в островке вверху экрана, действия в системе с проверкой риска, любой LLM-провайдер.",

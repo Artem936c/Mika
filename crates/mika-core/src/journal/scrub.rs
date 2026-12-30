@@ -187,6 +187,22 @@ fn compiled() -> &'static [(Regex, &'static str)] {
     })
 }
 
+/// Check the literal values before looking for credential-shaped text.
+/// Unlike masking, this neither copies the source nor builds a list of
+/// possibly overlapping matches (a source file can be several MiB).
+pub fn contains_known_value(text: &str) -> bool {
+    SECRETS
+        .read_recursive()
+        .values
+        .iter()
+        .any(|value| text.contains(value.as_str()))
+}
+
+/// Check the same patterns used for logs, without producing a log record.
+pub fn contains_secret_shape(text: &str) -> bool {
+    compiled().iter().any(|(pattern, _)| pattern.is_match(text))
+}
+
 /// A message without secrets: the remembered values and the known shapes are
 /// replaced. Applying it twice changes nothing more.
 pub fn scrub(text: &str) -> String {

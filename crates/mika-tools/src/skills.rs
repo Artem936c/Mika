@@ -67,7 +67,7 @@ fn steps_of(args: &Value, book: &SkillBook) -> Result<Vec<SkillStep>, ToolError>
             })
             .collect();
     }
-    let Some(recording) = book.last() else {
+    let Some(recording) = book.complete_recording() else {
         return Err(failed(
             "нечего сохранять: я ещё ничего не сделала в этом разговоре. Сначала сделай шаги или передай их в steps",
         ));

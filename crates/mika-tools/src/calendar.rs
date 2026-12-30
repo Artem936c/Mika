@@ -537,6 +537,9 @@ struct Item {
     except: HashSet<NaiveDateTime>,
     /// Set on a moved occurrence: the local start it replaces.
     replaces: Option<NaiveDateTime>,
+    // The original instant is part of a recurrence ID even when a moved
+    // instance now has a different start time.
+    recurrence_stamp: Option<i64>,
     /// A cancelled occurrence of a series: it only hides the one it replaces.
     cancelled: bool,
 }
@@ -550,6 +553,9 @@ pub struct Meeting {
     pub title: String,
     pub location: String,
     pub uid: String,
+    pub recurrence_stamp: Option<i64>,
+    pub instant: Option<i64>,
+    pub ends: Option<i64>,
 }
 
 /// A parsed calendar: events with their repeat rules.
@@ -850,6 +856,15 @@ impl Calendar {
                 }
             })
         };
+        let recurrence_stamp = replaces_raw.as_ref().and_then(|(raw, p)| {
+            let (wall, day, utc) = parse_when(raw)?;
+            let fixed = if day {
+                wall
+            } else {
+                Self::zone_for(p, utc, zones).to_utc(wall)?
+            };
+            Some(fixed.and_utc().timestamp())
+        });
         let replaces = replaces_raw.and_then(|(raw, p)| local_of(&raw, &p));
         if cancelled {
             // A cancelled occurrence hides its place in the series; a
@@ -866,6 +881,7 @@ impl Calendar {
                 rule: None,
                 except: HashSet::new(),
                 replaces: Some(replaced),
+                recurrence_stamp,
                 cancelled: true,
             });
         }
@@ -877,7 +893,10 @@ impl Calendar {
                         e - start
                     } else {
                         // The end may be written in another zone.
-                        end_zone.to_local(e) - zone.to_local(start)
+                        match (end_zone.to_utc(e), zone.to_utc(start)) {
+                            (Some(to), Some(from)) => to - from,
+                            _ => end_zone.to_local(e) - zone.to_local(start),
+                        }
                     }
                 })
             })
@@ -906,6 +925,7 @@ impl Calendar {
             rule,
             except,
             replaces,
+            recurrence_stamp,
             cancelled: false,
         })
     }
@@ -943,8 +963,36 @@ impl Calendar {
                 } else {
                     item.zone.to_local(wall)
                 };
-                let Some(end) = start.checked_add_signed(item.length) else {
+                let instant = if item.all_day {
+                    Local
+                        .from_local_datetime(&start)
+                        .earliest()
+                        .map(|d| d.timestamp())
+                } else {
+                    item.zone.to_utc(wall).map(|d| d.and_utc().timestamp())
+                };
+                let recurrence_stamp = item.recurrence_stamp.or_else(|| {
+                    item.rule.as_ref()?;
+                    if item.all_day {
+                        Some(wall.and_utc().timestamp())
+                    } else {
+                        instant
+                    }
+                });
+                let Some(mut end) = start.checked_add_signed(item.length) else {
                     continue;
+                };
+                let ends = if item.all_day {
+                    Local
+                        .from_local_datetime(&end)
+                        .earliest()
+                        .map(|d| d.timestamp())
+                } else {
+                    let finish = instant.and_then(|t| t.checked_add(item.length.num_seconds()));
+                    if let Some(local) = finish.and_then(|t| Local.timestamp_opt(t, 0).single()) {
+                        end = local.naive_local();
+                    }
+                    finish
                 };
                 let lasts = if end > start {
                     end
@@ -968,6 +1016,9 @@ impl Calendar {
                     title: item.title.clone(),
                     location: item.location.clone(),
                     uid: item.uid.clone(),
+                    recurrence_stamp,
+                    instant,
+                    ends,
                 });
             }
         }
@@ -1019,6 +1070,7 @@ pub struct CalendarState(Arc<RwLock<Loaded>>);
 
 #[derive(Default)]
 struct Loaded {
+    preparation: Option<u32>,
     calendar: Option<Calendar>,
     /// Unix seconds of the last good read.
     fetched_at: Option<i64>,
@@ -1028,6 +1080,12 @@ struct Loaded {
 }
 
 impl CalendarState {
+    pub fn preparation(&self) -> u32 {
+        self.0.read().preparation.unwrap_or(5)
+    }
+    pub fn set_preparation(&self, n: u32) {
+        self.0.write().preparation = Some(n.min(120));
+    }
     pub fn set(&self, calendar: Calendar, at: i64) {
         let mut l = self.0.write();
         l.calendar = Some(calendar);

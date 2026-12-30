@@ -6,6 +6,7 @@
   import General from './General.svelte';
   import Icon from './Icon.svelte';
   import Permissions from './Permissions.svelte';
+  import ProjectScope from './ProjectScope.svelte';
   import type { Emotion } from './avatar';
   import { t, type MessageKey } from './i18n';
   import type { IconName } from './icons';
@@ -21,7 +22,7 @@
   import Voice from './settings/Voice.svelte';
   import { changedByTalk } from './settings_talk';
 
-  type Page = 'persona' | 'providers' | 'permissions' | 'tools' | 'memory' | 'extensions' | 'voice' | 'island' | 'hotkeys' | 'costs' | 'journal' | 'general';
+  type Page = 'persona' | 'providers' | 'permissions' | 'tools' | 'project' | 'memory' | 'extensions' | 'voice' | 'island' | 'hotkeys' | 'costs' | 'journal' | 'general';
 
   let {
     name,
@@ -35,6 +36,7 @@
     { id: 'providers', icon: 'plug', lead: 'providers.lead' },
     { id: 'permissions', icon: 'shield', lead: 'permissions.lead' },
     { id: 'tools', icon: 'wrench', lead: 'tools.lead' },
+    { id: 'project', icon: 'term', lead: 'project.lead' },
     { id: 'memory', icon: 'brain', lead: 'memory.lead' },
     { id: 'extensions', icon: 'puzzle', lead: 'ext.lead' },
     { id: 'voice', icon: 'vol', lead: 'voice.lead' },
@@ -94,6 +96,8 @@
           <Permissions {name} />
         {:else if page === 'tools'}
           <Tools />
+        {:else if page === 'project'}
+          <ProjectScope />
         {:else if page === 'memory'}
           <Memory />
         {:else if page === 'extensions'}

@@ -6,6 +6,7 @@
   import { t } from '../i18n';
   import { personaLabel, type PersonaView } from '../persona';
   import Switch from '../Switch.svelte';
+  import { BodyTrack } from '../model/behavior';
   import ModelLook from './ModelLook.svelte';
   import ModelMotions from './ModelMotions.svelte';
   import ModelSlots from './ModelSlots.svelte';
@@ -37,6 +38,11 @@
   let inIsland = $state(true);
   let onDesktop = $state(false);
   let shown = $state<Emotion>('neutral');
+  const preview = new BodyTrack();
+  function express(e: Emotion) {
+    shown = e;
+    preview.play(e, performance.now());
+  }
   let error = $state('');
 
   onMount(async () => {
@@ -137,13 +143,13 @@
   <div class="left">
     <div class="prev">
       <div class="halo"></div>
-      <div class="girlbox"><Avatar view="full" emotion={shown} /></div>
+      <div class="girlbox"><Avatar view="full" track={preview} emotion={shown} /></div>
       <div class="plate"><b>{t(`emotion.${shown}`)}</b><span>{t(`emotion.why.${shown}`)}</span></div>
     </div>
     <div class="lbl">{t('persona.emotions')}</div>
     <div class="emos">
       {#each EMOTION_ORDER as e (e)}
-        <button class:on={shown === e} title={t(`emotion.${e}`)} aria-label={t(`emotion.${e}`)} onclick={() => (shown = e)}>
+        <button class:on={shown === e} title={t(`emotion.${e}`)} aria-label={t(`emotion.${e}`)} onclick={() => express(e)}>
           <Avatar view="head" emotion={e} size={34} />
         </button>
       {/each}
@@ -165,7 +171,7 @@
     <div class="lbl">{t('persona.model')}</div>
     <ModelTiles name={savedName} />
     <ModelLook />
-    <ModelSlots onshow={(e) => (shown = e)} />
+    <ModelSlots onshow={express} />
     <ModelMotions />
 
     {#if view}
@@ -282,6 +288,11 @@
     bottom: 26px;
     width: 176px;
     translate: -50% 0;
+  }
+  .girlbox:has(:global(.mview.whole)) {width: 144px;}
+  .girlbox:has(:global(canvas[data-mika-figure])) {
+    width: 150px;
+    bottom: 28px;
   }
   .plate {
     position: absolute;

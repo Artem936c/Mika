@@ -3,17 +3,20 @@
   // first use; while they load she is the picture drawn at import.
   import { invoke } from '@tauri-apps/api/core';
   import { untrack } from 'svelte';
+  import { prefersReducedMotion } from 'svelte/motion';
   import type { Emotion } from '../avatar';
   import type { FailKind, Scene } from './scene';
   import { FULL_STILL, stillsKey, windowLabel } from './show';
-  import { live, releaseShownScene, setShownScene } from './live.svelte';
+  import { bodyTrack, live, releaseShownScene, setShownScene } from './live.svelte';
   import { model, onSceneDrop, reportFailure, reportStillsFailure } from './state.svelte';
 
   let {
+    track,
     emotion,
     talking = false,
     pokes = 0,
   }: {
+    track: typeof bodyTrack;
     emotion: Emotion;
     talking?: boolean;
     /** Grows by one with every click on her. */
@@ -30,7 +33,7 @@
   /** The desktop window always shows her whole; the chat column as the settings say. */
   const desktop = windowLabel(location.search) === 'avatar';
 
-  const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  const still = $derived(prefersReducedMotion.current || !model.look.motion_percent);
 
   function fail(id: string, kind: FailKind | 'load') {
     reportFailure(kind);
@@ -130,6 +133,8 @@
     scene?.set({
       emotion,
       talking,
+      track,
+      amount: model.look.motion_percent / 100,
       windowShown: model.windowShown,
       still,
       state: live.state,
@@ -147,7 +152,7 @@
   let shown: Emotion | null = null;
   $effect(() => {
     const e = emotion;
-    if (shown !== null && shown !== e) untrack(() => scene)?.gesture(e);
+    if (shown !== null && shown !== e && track.at(performance.now(), still).cue === e) untrack(() => scene)?.gesture(e);
     shown = e;
   });
   let poked = 0;
@@ -160,7 +165,7 @@
   const waiting = $derived(left || (covered ? '' : (model.stills.get(FULL_STILL) ?? '')));
 </script>
 
-<span class="mview" class:ready={scene !== null} bind:this={host}>
+<span class="mview" class:whole={desktop || model.look.frame === 'full'} class:ready={scene !== null} bind:this={host}>
   {#if waiting}<img class="still" src={waiting} alt="" draggable="false" />{/if}
 </span>
 
@@ -170,6 +175,14 @@
     position: relative;
     width: 100%;
     aspect-ratio: 3 / 4;
+  }
+  .mview.whole {
+    position: absolute;
+    height: 100%;
+    width: 140%;
+    left: -20%;
+    top: 0;
+    aspect-ratio: auto;
   }
   .still {
     position: absolute;

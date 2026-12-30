@@ -208,11 +208,52 @@ async fn unzip(zip: &Path, out: &Path) -> Result<(), String> {
     }
 }
 
+static LOCAL: parking_lot::Mutex<Option<std::sync::Arc<mika_audio::vosk::Model>>> =
+    parking_lot::Mutex::new(None);
+
+/// Recognise the user's recording on this PC. Local failures never fall through
+/// to cloud recognition, even when a provider is also configured.
+pub async fn transcribe(wav: &[u8]) -> Result<String, String> {
+    use mika_audio::vosk::{Heard, Model, Recognizer, VoskLib};
+    let samples = mika_core::conversation::local_pcm(wav)
+        .ok_or_else(|| "Ожидалась монофоническая запись 16 кГц.".to_owned())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let model = {
+            let mut local = LOCAL.lock();
+            if let Some(model) = local.as_ref() {
+                model.clone()
+            } else {
+                let model = Model::load(VoskLib::load(&library_dir())?, &model_dir())?;
+                *local = Some(model.clone());
+                model
+            }
+        };
+        let mut recognizer = Recognizer::new(model, 16000.)?;
+        let mut transcript = Vec::new();
+        for chunk in samples.chunks(4000) {
+            if let Heard::Final { text, .. } = recognizer.accept(chunk) {
+                if !text.is_empty() {
+                    transcript.push(text);
+                }
+            }
+        }
+        let rest = recognizer.finish();
+        if !rest.is_empty() {
+            transcript.push(rest);
+        }
+        Ok(transcript.join(" "))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Deletes the downloaded files; the Windows recognizer listens after that.
 pub fn remove() -> Result<(), String> {
     if downloading() {
         return Err(crate::strings::tr("error.vosk_busy"));
     }
+    let mut local = LOCAL.lock();
+    *local = None;
     match std::fs::remove_dir_all(mika_core::paths::vosk_dir()) {
         Ok(()) => {
             log::info!("vosk removed");
@@ -233,7 +274,7 @@ mod tests {
     #[ignore = "downloads about 60 MB"]
     fn install_and_remove() {
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("MIKA_DATA_DIR", dir.path());
+        std::env::set_var(mika_core::paths::DATA_OVERRIDE, dir.path());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use mika_core::disclosure::{with_sources, Source};
 use mika_core::gate::Approval;
 use mika_core::llm::ToolSpec;
 use mika_core::tools::{
@@ -394,6 +395,20 @@ impl AvTranscribeTool {
             self.0.probe(&paths, &input, &cancel).await?
         };
         let job = self.prepare(&args, |_| Ok(info.clone()))?;
+        with_sources(
+            vec![Source::MediaFile(job.input.clone())],
+            self.transcribe_file(job, paths, cancel, progress),
+        )
+        .await
+    }
+
+    async fn transcribe_file(
+        &self,
+        job: TranscribeJob,
+        paths: super::FfmpegPaths,
+        cancel: CancellationToken,
+        progress: mika_core::tools::Progress,
+    ) -> Result<ToolOutput, ToolError> {
         let runner = self.0.runner.as_ref();
         // No more than the card said, whatever the file holds now.
         let total = asked_length(&job.input)
@@ -683,7 +698,7 @@ impl Tool for VideoDescribeTool {
         let question = format!("{}\nКадры по порядку: {}", job.question, shown.join(", "));
         let answer = tokio::select! {
             _ = cancel.cancelled() => return Err(ToolError::Cancelled),
-            a = self.0.vision.ask_frames(&pngs, &question) => a.map_err(ToolError::Failed)?,
+            a = with_sources(vec![Source::MediaFile(job.input.clone())], self.0.vision.ask_frames(&pngs, &question)) => a.map_err(ToolError::Failed)?,
         };
         progress.set(100);
         Ok(ToolOutput::new(answer))
@@ -965,6 +980,10 @@ mod tests {
             "вижу 3 кадров, вопрос: Что происходит в этом видео?\nКадры по порядку: 1 — 0:10, 2 — 0:30, 3 — 0:50"
         );
         assert_eq!(*t.f.vision_frames.lock(), vec![3]);
+        assert_eq!(
+            *t.f.media_sources.lock(),
+            [format!("медиафайл «{}»", input.display())]
+        );
         let runs = t.ffmpeg_runs();
         assert_eq!(runs.len(), 3);
         assert!(runs[1].join(" ").contains("-ss 30.000"));

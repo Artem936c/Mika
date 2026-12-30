@@ -1,6 +1,8 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
+  import Icon from './Icon.svelte';
   import { isMessageKey, t } from './i18n';
   import { ruleLabel } from './rules';
 
@@ -20,6 +22,76 @@
     risk: string;
     decision: string;
     decided_by: string;
+  }
+
+  interface InboxSource {
+    provider: 'telegram' | 'outlook';
+    task_id: number;
+    serial: number;
+  }
+
+  let inbox = $state<InboxSource[] | null>(null);
+  let withdrawing = $state<number | null>(null);
+  let inboxRevision = 0;
+  async function refreshInbox() {
+    const stamp = ++inboxRevision;
+    try {
+      const sources = await invoke<InboxSource[]>('inbox_sources');
+      if (stamp === inboxRevision) inbox = sources;
+    } catch (e) {
+      if (stamp === inboxRevision) {
+        inbox = null;
+        error = String(e);
+      }
+    }
+  }
+
+  async function withdraw(source: InboxSource) {
+    if (withdrawing !== null) return;
+    withdrawing = source.serial;
+    ++inboxRevision;
+    error = '';
+    try {
+      await invoke('revoke_inbox_source', { taskId: source.task_id, serial: source.serial });
+    } catch (e) {
+      error = String(e);
+    } finally {
+      await refreshInbox();
+      withdrawing = null;
+    }
+  }
+
+  interface CloudView {
+    blocked: boolean;
+    declined: number;
+    grants: { provider: string; source: string; kind: 'text' | 'image' | 'audio' }[];
+  }
+  let cloud = $state<CloudView | null>(null);
+  let changing = $state(false);
+  let revision = 0;
+
+  async function refreshCloud() {
+    const stamp = ++revision;
+    try {
+      const value = await invoke<CloudView>('cloud_status');
+      if (revision === stamp) cloud = value;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function setCloud(ask: boolean) {
+    if (changing) return;
+    changing = true;
+    error = '';
+    ++revision;
+    try {
+      cloud = await invoke<CloudView>('set_cloud_access', { ask });
+    } catch (e) {
+      error = String(e);
+    } finally {
+      changing = false;
+    }
   }
 
   let rules = $state<Rule[]>([]);
@@ -52,9 +124,77 @@
     return isMessageKey(key) ? t(key) : code;
   };
 
-  onMount(load);
+  onMount(() => {
+    void load();
+    void refreshCloud();
+    void refreshInbox();
+    const handler = listen<{ type: string }>('mika://event', (e) => {
+      if (e.payload.type === 'confirm_resolved') void refreshCloud();
+      if (e.payload.type === 'order_updated') void refreshInbox();
+    });
+    return () => { void handler.then((off) => off()); };
+  });
 </script>
 
+{#if cloud}
+  <section class="cloud-access">
+    <header>
+      <Icon name="shield" />
+      <strong>{t('permissions.cloud')}</strong>
+    </header>
+    <p>{t(cloud.blocked ? 'permissions.blocked_hint' : 'permissions.limit')}</p>
+    {#each cloud.grants as grant}
+      <div class="grant">
+        <span>{t(`permissions.${grant.kind}`)}</span>
+        <div>
+          <bdi>{grant.source}</bdi>
+          <small>{grant.provider}</small>
+        </div>
+      </div>
+    {/each}
+    <div class="choices">
+      {#if cloud.grants.length === 0}
+        <span>{t(cloud.blocked ? 'permissions.blocked' : 'permissions.empty')}</span>
+      {/if}
+      {#if cloud.declined > 0}
+        <span>{t('permissions.rejected', { count: cloud.declined })}</span>
+      {/if}
+      {#if !cloud.blocked}
+        <button class="bt" disabled={changing} onclick={() => setCloud(false)}>
+          {t(cloud.grants.length ? 'permissions.revoke' : 'permissions.block')}
+        </button>
+      {/if}
+      {#if cloud.blocked || cloud.declined > 0}
+        <button class="bt" disabled={changing} onclick={() => setCloud(true)}>
+          {t(cloud.blocked ? 'permissions.reset' : 'permissions.reset_all')}
+        </button>
+      {/if}
+    </div>
+  </section>
+{/if}
+
+{#if inbox}
+  <section class="inbox-access">
+    <header>
+      <Icon name="shield" />
+      <strong>{t('permissions.inbox')}</strong>
+    </header>
+    <p>{t('permissions.inbox_hint')}</p>
+    {#each inbox as source (source.serial)}
+      <div class="grant">
+        <span>{source.provider === 'telegram' ? 'Telegram' : 'Outlook'}</span>
+        <div>{t('permissions.inbox_task', { task: source.task_id, source: source.serial })}</div>
+        <button class="bt" disabled={withdrawing !== null} onclick={() => withdraw(source)}>
+          {t('permissions.revoke')}
+        </button>
+      </div>
+    {:else}
+      <div class="empty">{t('permissions.inbox_empty')}</div>
+    {/each}
+  </section>
+{/if}
+
+<div class="lbl">{t('permissions.rules')}</div>
 {#if rules.length === 0}
   <p class="empty">{t('permissions.none', { name })}</p>
 {:else}
@@ -99,6 +239,36 @@
 {#if error}<p class="err">{error}</p>{/if}
 
 <style>
+  .inbox-access .grant { flex-wrap: wrap; }
+  .inbox-access .grant div { flex: 1 1 115px; }
+  .cloud-access, .inbox-access {
+    padding: 16px;
+    margin-bottom: 16px;
+    border: 1px solid rgba(var(--v-rgb), 0.24);
+    border-radius: 16px;
+    background: linear-gradient(120deg, rgba(var(--v-rgb), 0.10), transparent);
+    color: var(--ink);
+    font-size: 13px;
+    text-align: left;
+  }
+  header, .choices, .grant {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  header { color: var(--ink-v); font-size: 14px; }
+  .cloud-access p, .inbox-access p { margin: 6px 0 12px; color: var(--ink2); line-height: 1.5; }
+  .choices { margin-top: 12px; flex-wrap: wrap; }
+  .choices span { color: var(--ink2); margin-right: auto; }
+  .grant { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .grant span {
+    flex-shrink: 0;
+    border-radius: 8px;
+    padding: 4px 8px;
+    color: var(--ink-v);
+    background: rgba(var(--v-rgb), 0.18);
+  }
+  .grant small { display: block; margin-top: 3px; color: var(--mute); user-select: text; }
   .empty {
     margin: 0;
     color: var(--mute);

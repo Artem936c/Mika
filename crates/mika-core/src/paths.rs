@@ -1,43 +1,49 @@
-//! Data folders.
+//! Data folders. A prerelease has its own profile. It never reads the
+//! installed release's override, registry entry, keys or model cache.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+pub const DEVELOPMENT: bool = !env!("CARGO_PKG_VERSION_PRE").is_empty();
+pub const PROFILE_NAME: &str = if DEVELOPMENT { "Mika Dev" } else { "Mika" };
+pub const DATA_OVERRIDE: &str = if DEVELOPMENT {
+    "MIKA_DEV_DATA_DIR"
+} else {
+    "MIKA_DATA_DIR"
+};
 
 pub fn data_dir_from(override_dir: Option<OsString>, appdata: Option<OsString>) -> PathBuf {
     if let Some(dir) = override_dir.filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
     match appdata.filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("Mika"),
-        None => PathBuf::from("Mika"),
+        Some(dir) => PathBuf::from(dir).join(PROFILE_NAME),
+        None => PathBuf::from(PROFILE_NAME),
     }
 }
 
-/// `%APPDATA%\Mika`, or `MIKA_DATA_DIR` when set.
+/// `%APPDATA%\Mika`, or the profile override when set.
 pub fn data_dir() -> PathBuf {
-    data_dir_from(
-        std::env::var_os("MIKA_DATA_DIR"),
-        std::env::var_os("APPDATA"),
-    )
+    data_dir_from(std::env::var_os(DATA_OVERRIDE), std::env::var_os("APPDATA"))
 }
 
 pub fn config_path() -> PathBuf {
     data_dir().join("config.toml")
 }
 
-/// `%LOCALAPPDATA%\Mika\logs`, or `logs` inside `MIKA_DATA_DIR` when set.
+/// `%LOCALAPPDATA%\Mika\logs`, or `logs` inside the profile override when set.
 pub fn logs_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("MIKA_DATA_DIR").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os(DATA_OVERRIDE).filter(|d| !d.is_empty()) {
         return PathBuf::from(dir).join("logs");
     }
     match std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("Mika").join("logs"),
+        Some(dir) => PathBuf::from(dir).join(PROFILE_NAME).join("logs"),
         None => data_dir().join("logs"),
     }
 }
 
 /// Sound of phrases already synthesized: `%LOCALAPPDATA%\Mika\speech-cache`,
-/// or inside `MIKA_DATA_DIR` when set. Machine-local, like the logs.
+/// or inside the profile override when set. Machine-local, like the logs.
 pub fn speech_cache_dir() -> PathBuf {
     match logs_dir().parent() {
         Some(parent) => parent.join("speech-cache"),
@@ -111,6 +117,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn development_profile_is_disjoint_from_installed_mika() {
+        assert_eq!(DATA_OVERRIDE, "MIKA_DEV_DATA_DIR");
+        let roaming = data_dir_from(None, Some("profile".into()));
+        assert_eq!(roaming, PathBuf::from("profile").join("Mika Dev"));
+        assert_eq!(crate::secrets::SERVICE, "Mika Dev");
+        let update = crate::config::UpdatesConfig::default();
+        assert!(!update.check_at_start);
+        assert_eq!(update.effective_manifest_url(), "");
+    }
+
+    #[test]
     fn data_dir_prefers_override() {
         assert_eq!(
             data_dir_from(Some("D:\\x".into()), Some("C:\\A".into())),
@@ -122,7 +139,7 @@ mod tests {
     fn data_dir_uses_appdata_mika() {
         assert_eq!(
             data_dir_from(None, Some("C:\\A".into())),
-            PathBuf::from("C:\\A").join("Mika")
+            PathBuf::from("C:\\A").join(PROFILE_NAME)
         );
     }
 
@@ -135,6 +152,6 @@ mod tests {
 
     #[test]
     fn data_dir_falls_back_to_relative_mika() {
-        assert_eq!(data_dir_from(None, None), PathBuf::from("Mika"));
+        assert_eq!(data_dir_from(None, None), PathBuf::from(PROFILE_NAME));
     }
 }

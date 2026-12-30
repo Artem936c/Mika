@@ -11,6 +11,60 @@ use crate::confirm::{Answer, Confirmations, DecidedBy, CONFIRM_TIMEOUT};
 use crate::gate::{Approval, Gate, GateDecision};
 use crate::tools::{Assessment, RiskLevel};
 
+/// Called only after the local adapter has resolved an explicit user selection.
+/// No IPC or tool accepts account or chat identifiers. The prompt shows local
+/// captions while the audit target contains only the provider.
+pub async fn request_inbox_source(
+    gate: &dyn Gate,
+    source: crate::widget_access::SourceKey,
+    account: &str,
+    destination: &str,
+) -> Result<crate::widget_access::Binding, String> {
+    use crate::widget_access::Provider;
+    let readable = |s: &str| {
+        !s.trim().is_empty()
+            && s.chars().count() <= 100
+            && !s.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    };
+    if !readable(account) || !readable(destination) {
+        return Err("Выбери аккаунт и точный источник во «Входящих».".into());
+    }
+    let ctx = crate::work_order::current()
+        .filter(|c| c.claim_control())
+        .ok_or("Нет активного поручения.")?;
+    let (provider, kind) = match source.provider() {
+        Provider::Telegram => ("Telegram", "чат"),
+        Provider::Outlook => ("Outlook", "папку"),
+    };
+    let prompt = Assessment::new(
+        RiskLevel::Medium,
+        format!("Показать во «Входящих» {kind} «{destination}» аккаунта «{account}»?"),
+        provider,
+        "Только чтение до паузы или конца поручения. Можно отозвать в разрешениях.",
+    )
+    .temporary(crate::tools::Permission::Inbox);
+    match gate.check("inbox_read", &Value::Null, &prompt).await {
+        GateDecision::Approved(a) if a.explicit_once() => ctx
+            .orders
+            .bind_widget(ctx.stamp, source)
+            .ok_or_else(|| "Поручение изменилось.".into()),
+        GateDecision::Denied(reason) => Err(reason),
+        _ => Err("Выбери источник для текущего поручения.".into()),
+    }
+}
+
+/// Only native project selection may supply the absolute root. A file
+/// mentioned in a message does not call this path.
+pub fn selected_project(
+    order: crate::work_order::OrderContext,
+    roots: Vec<std::path::PathBuf>,
+    exclude: Vec<std::path::PathBuf>,
+) -> Option<crate::project_scope::ProjectScope> {
+    crate::project_scope::ProjectScope::select(order, roots, exclude)
+}
+
 pub struct PolicyGate {
     rules: RuleStore,
     audit: AuditLog,
@@ -63,7 +117,7 @@ impl Gate for PolicyGate {
                 return GateDecision::Denied("запрещено правилом пользователя".into());
             }
             // High risk always asks, even if a rule slipped in.
-            Some(RuleDecision::Allow) if a.level != RiskLevel::High => {
+            Some(RuleDecision::Allow) if a.level != RiskLevel::High && !a.ephemeral => {
                 // The record of the call itself says `decision=rule`.
                 log::debug!("action allowed by a rule: tool={tool} risk={risk} class={class}");
                 self.log(tool, a, "allow", DecidedBy::Rule);
@@ -72,8 +126,56 @@ impl Gate for PolicyGate {
             _ => {}
         }
 
+        let folder = if let Some(path) = &a.document_folder {
+            let Some(ctx) = crate::work_order::current().filter(|ctx| ctx.claim_control()) else {
+                return GateDecision::Denied("нет активного поручения".into());
+            };
+            if ctx.document_folder(path).is_some() {
+                self.log(tool, a, "allow_task", DecidedBy::Rule);
+                return GateDecision::Approved(Approval::given("task").for_folder(Some(path)));
+            }
+            Some((ctx, path.clone()))
+        } else {
+            None
+        };
+        let mut question = a.clone();
+        let grant = if let Some(source) = &a.window {
+            let Some(ctx) = crate::work_order::current().filter(|c| c.claim_control()) else {
+                return GateDecision::Denied("нет активного поручения".into());
+            };
+            if ctx.orders.source(ctx.stamp, source.id.handle).as_ref() == Some(source) {
+                if a.reuse_window && a.level != RiskLevel::High {
+                    self.log(tool, a, "allow_task", DecidedBy::Rule);
+                    return GateDecision::Approved(Approval::given("task"));
+                }
+                None
+            } else {
+                question.permission = Some(crate::tools::Permission::Window);
+                question.reason = format!(
+                    "До конца поручения. Для мыши и фокуса спрошу отдельно. {}",
+                    question.reason
+                );
+                Some((ctx, source))
+            }
+        } else {
+            None
+        };
         let asked = Instant::now();
-        let (answer, by) = self.confirms.ask(tool, a, self.timeout).await;
+        let (answer, by) = self.confirms.ask(tool, &question, self.timeout).await;
+        if answer == Answer::Once {
+            if let Some((ctx, path)) = folder {
+                if !ctx.allow_document_folder(path) {
+                    self.log(tool, a, "deny", by);
+                    return GateDecision::Denied("поручение изменилось".into());
+                }
+            }
+            if let Some((ctx, source)) = grant {
+                if !ctx.orders.allow_source(ctx.stamp, source.clone()) {
+                    self.log(tool, a, "deny", by);
+                    return GateDecision::Denied("поручение изменилось".into());
+                }
+            }
+        }
         log::info!(
             "question answered: tool={tool} risk={risk} answer={} by={} waited_ms={}",
             answer_name(answer),
@@ -83,7 +185,13 @@ impl Gate for PolicyGate {
         match answer {
             Answer::Once => {
                 self.log(tool, a, "allow_once", by);
-                GateDecision::Approved(Approval::given("asked_yes"))
+                GateDecision::Approved(
+                    Approval::given("asked_yes").for_folder(a.document_folder.as_ref()),
+                )
+            }
+            Answer::Always if a.ephemeral => {
+                self.log(tool, a, "deny", by);
+                GateDecision::Denied("нужен временный доступ".into())
             }
             Answer::Always => {
                 let pattern = super::always_pattern(a);
@@ -177,6 +285,144 @@ mod tests {
             }
         }
         task.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn inbox_requires_explicit_selection_and_rechecks_after_the_prompt() {
+        use crate::widget_access::{SourceDecision, SourceKey};
+        use crate::work_order::{Goal, OrderContext, Scope, WorkOrders};
+        let f = fixture(Duration::from_secs(2));
+        let orders = WorkOrders::new(f.bus.clone());
+        let source = SourceKey::telegram(6, 912).unwrap();
+        f.rules
+            .add("inbox_read", "*", RuleDecision::Allow, RiskLevel::Low)
+            .unwrap();
+        for stop in [false, true] {
+            let id = orders.begin(Goal::new("Покажи чат"), Scope::default());
+            let ctx = OrderContext {
+                orders: orders.clone(),
+                stamp: orders.stamp(id).unwrap(),
+            };
+            let gate = f.gate.clone();
+            let key = source.clone();
+            let task = tokio::spawn(async move {
+                ctx.during(request_inbox_source(&*gate, key, "Работа", "Анна"))
+                    .await
+            });
+            while !task.is_finished() && f.confirms.pending().is_none() {
+                tokio::task::yield_now().await;
+            }
+            let p = f
+                .confirms
+                .pending()
+                .expect("a permanent rule cannot pick an inbox source");
+            assert!(!p.allow_always);
+            assert!(
+                p.assessment.summary.contains("Работа") && p.assessment.summary.contains("Анна")
+            );
+            if stop {
+                assert!(orders.cancel_order(id));
+            }
+            f.confirms
+                .answer(p.id, Answer::Once, DecidedBy::Button)
+                .unwrap();
+            let result = task.await.unwrap();
+            if stop {
+                assert!(result.is_err());
+            } else {
+                let grant = result.unwrap();
+                assert_eq!(
+                    orders.authorize_source(grant, Some(&source)),
+                    SourceDecision::Allow
+                );
+                assert!(orders.cancel_order(id));
+            }
+            assert!(orders.widget_views().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_durable_rule_never_selects_a_window_or_a_new_document() {
+        use crate::work_order::{Goal, OrderContext, Scope, WindowId, WindowSource, WorkOrders};
+        let f = fixture(Duration::from_millis(240));
+        let orders = WorkOrders::new(f.bus.clone());
+        let id = orders.begin(Goal::new("покажи отчёт"), Scope::default());
+        let stamp = orders.stamp(id).unwrap();
+        f.rules
+            .add("ui_read", "editor.exe", RuleDecision::Allow, RiskLevel::Low)
+            .unwrap();
+        let source = WindowSource {
+            id: WindowId {
+                handle: 7,
+                pid: 2,
+                started: 103,
+            },
+            title: "Отчёт".into(),
+            process: "editor.exe".into(),
+            display: [0, 0, 1920, 1080],
+        };
+        let ctx = OrderContext {
+            orders: orders.clone(),
+            stamp,
+        };
+        let read = a(RiskLevel::Low, "editor.exe").for_window(source.clone(), true);
+        assert!(!serde_json::to_string(&read).unwrap().contains("started"));
+        let gate = f.gate.clone();
+        let ask = read.clone();
+        let ctx2 = ctx.clone();
+        let task =
+            tokio::spawn(
+                async move { ctx2.during(gate.check("ui_read", &Value::Null, &ask)).await },
+            );
+        while !task.is_finished() && f.confirms.pending().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let p = f
+            .confirms
+            .pending()
+            .expect("first read requires selecting this window");
+        assert!(!p.allow_always);
+        assert!(p.assessment.reason.contains("поручения"));
+        f.confirms
+            .answer(p.id, Answer::Once, DecidedBy::Button)
+            .unwrap();
+        assert!(matches!(task.await.unwrap(), GateDecision::Approved(_)));
+        assert_eq!(orders.source(stamp, 7), Some(source.clone()));
+        assert!(!orders.can_access(stamp, source.id, true));
+        let check = |assessment: Assessment| {
+            let gate = f.gate.clone();
+            let ctx = ctx.clone();
+            async move {
+                ctx.during(gate.check("ui_read", &Value::Null, &assessment))
+                    .await
+            }
+        };
+        assert!(matches!(
+            check(read.clone()).await,
+            GateDecision::Approved(_)
+        ));
+        let changed = WindowSource {
+            title: "Другой отчёт".into(),
+            ..source.clone()
+        };
+        assert!(matches!(
+            check(a(RiskLevel::Low, "editor.exe").for_window(changed, true)).await,
+            GateDecision::Denied(_)
+        ));
+        assert!(matches!(
+            check(a(RiskLevel::High, "editor.exe").for_window(source.clone(), true)).await,
+            GateDecision::Denied(_)
+        ));
+        assert!(matches!(
+            check(a(RiskLevel::Medium, "editor.exe").for_window(source, false)).await,
+            GateDecision::Denied(_)
+        ));
+        f.rules
+            .add("ui_read", "editor.exe", RuleDecision::Deny, RiskLevel::Low)
+            .unwrap();
+        assert!(matches!(check(read).await, GateDecision::Denied(_)));
+        orders.cancel_order(id);
+        assert!(orders.source(stamp, 7).is_none());
     }
 
     #[tokio::test]

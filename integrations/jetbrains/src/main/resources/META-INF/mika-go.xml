@@ -1,0 +1,5 @@
+<idea-plugin>
+  <extensions defaultExtensionNs="mika.editor.local">
+    <module implementation="mika.editor.GoTools"/>
+  </extensions>
+</idea-plugin>

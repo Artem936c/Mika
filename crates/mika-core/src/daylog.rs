@@ -228,6 +228,7 @@ mod tests {
         // The recorder subscribes when it is first polled.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let task = |finished: bool, ok: bool| Task {
+            owner: None,
             title: "Разобрать загрузки".into(),
             steps: Vec::<TaskStep>::new(),
             finished,

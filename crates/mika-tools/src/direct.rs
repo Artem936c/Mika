@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod selection;
+pub use selection::SelectedText;
+
 use mika_core::hotkeys::Combo;
 use mika_core::policy::blind::is_blind_title;
 
@@ -116,9 +119,14 @@ pub struct Direct {
     screen_enabled: Arc<AtomicBool>,
     /// `KEYS_UP_WAIT`; tests make it shorter.
     keys_wait: Duration,
+    orders: Option<mika_core::work_order::WorkOrders>,
 }
 
 impl Direct {
+    #[cfg(windows)]
+    pub fn editors(&self) -> crate::document_editor::Result<crate::document_editor::Editors> {
+        crate::document_editor::Editors::list(self.ui.windows.clone())
+    }
     pub fn new(env: &ToolEnv) -> Direct {
         Direct {
             ui: UiEnv {
@@ -135,7 +143,13 @@ impl Direct {
             screen: env.screen.clone(),
             screen_enabled: env.shared.screen_enabled.clone(),
             keys_wait: KEYS_UP_WAIT,
+            orders: None,
         }
+    }
+
+    pub fn with_orders(mut self, orders: mika_core::work_order::WorkOrders) -> Self {
+        self.orders = Some(orders);
+        self
     }
 
     /// The window in front, when it is one of another program outside the
@@ -165,9 +179,11 @@ impl Direct {
 
     async fn typing_target_off_thread(&self) -> Result<WindowInfo, DirectError> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.typing_target())
-            .await
-            .map_err(|e| DirectError::Failed(e.to_string()))?
+        tokio::task::spawn_blocking(mika_core::work_order::captured(move || {
+            this.typing_target()
+        }))
+        .await
+        .map_err(|e| DirectError::Failed(e.to_string()))?
     }
 
     /// Waits until Ctrl, Alt, Shift and Win are up: typed under a held
@@ -198,6 +214,11 @@ impl Direct {
         }
         // A line break or a tab in typed text is a key press: whatever the
         // caller passed, only the cleaned line is typed.
+        if mika_core::work_order::current().is_some() {
+            crate::desktop_route::Step::prepare(&self.ui, window.id)
+                .and_then(|step| step.ready(None))
+                .map_err(|_| DirectError::Unsure)?;
+        }
         if let Some(line) = dictation_text(text) {
             self.ui
                 .type_text(&line)
@@ -221,6 +242,24 @@ impl Direct {
             return Err(DirectError::ScreenOff);
         }
         let window = self.front()?;
+        if self.orders.is_some() {
+            let source = crate::observation::select(&*self.ui.windows, &window)
+                .map_err(|_| DirectError::Unsure)?;
+            let scope = crate::observation::WindowScope::new(
+                self.ui.windows.clone(),
+                self.ui.ui.clone(),
+                Some(self.screen.clone()),
+                source,
+            );
+            let (_, shot) = tokio::task::spawn_blocking(move || scope.capture(max_side))
+                .await
+                .map_err(|_| DirectError::Unsure)?
+                .map_err(|e| DirectError::Failed(e.to_string()))?;
+            if !self.screen_enabled.load(Ordering::Relaxed) || self.front()? != window {
+                return Err(DirectError::Unsure);
+            }
+            return Ok(FrontShot { window, shot });
+        }
         let (screen, id) = (self.screen.clone(), window.id);
         let shot = tokio::task::spawn_blocking(move || screen.capture(Some(id), max_side))
             .await
@@ -265,33 +304,86 @@ where
     Rec: std::future::Future<Output = Result<Vec<u8>, Option<String>>>,
     Rcg: std::future::Future<Output = Result<String, Option<String>>>,
 {
-    let target = direct
-        .typing_target_off_thread()
-        .await
-        .map_err(DictationEnd::Refused)?;
-    let sound = record(target).await.map_err(DictationEnd::Stopped)?;
+    let action = async move {
+        let target = direct
+            .typing_target_off_thread()
+            .await
+            .map_err(DictationEnd::Refused)?;
+        let selected = if let Some(ctx) = mika_core::work_order::current() {
+            let source = crate::observation::select(&*direct.ui.windows, &target)
+                .map_err(|_| DictationEnd::Stopped(None))?;
+            if !ctx.orders.allow_source(ctx.stamp, source.clone()) {
+                return Err(DictationEnd::Stopped(None));
+            }
+            Some(source)
+        } else {
+            None
+        };
+        let sound = record(target).await.map_err(DictationEnd::Stopped)?;
 
-    // With nowhere to type any more, the sound is dropped here and never sent.
-    let target = direct
-        .typing_target_off_thread()
-        .await
-        .map_err(DictationEnd::Refused)?;
-    if !still_on() {
-        return Err(DictationEnd::Stopped(None));
-    }
-    let heard = recognise(sound).await.map_err(DictationEnd::Stopped)?;
-    let Some(text) = dictation_text(&heard) else {
-        return Err(DictationEnd::NoSpeech);
+        // With nowhere to type any more, the sound is dropped here and never sent.
+        let target = direct
+            .typing_target_off_thread()
+            .await
+            .map_err(DictationEnd::Refused)?;
+        if let Some(source) = &selected {
+            if crate::observation::select(&*direct.ui.windows, &target)
+                .ok()
+                .as_ref()
+                != Some(source)
+            {
+                return Err(DictationEnd::Stopped(None));
+            }
+        }
+        if !still_on() {
+            return Err(DictationEnd::Stopped(None));
+        }
+        let heard = recognise(sound).await.map_err(DictationEnd::Stopped)?;
+        let Some(text) = dictation_text(&heard) else {
+            return Err(DictationEnd::NoSpeech);
+        };
+        drop(heard);
+
+        let _lease = if let Some(source) = &selected {
+            let ctx = mika_core::work_order::current().ok_or(DictationEnd::Stopped(None))?;
+            let fresh = direct
+                .typing_target_off_thread()
+                .await
+                .map_err(DictationEnd::Refused)?;
+            // The local dictation hotkey explicitly requests typing into this
+            // existing caret. It never brings a window forward or moves the pointer.
+            if crate::observation::select(&*direct.ui.windows, &fresh)
+                .ok()
+                .as_ref()
+                != Some(source)
+                || !ctx.orders.allow_focus(ctx.stamp)
+            {
+                return Err(DictationEnd::Stopped(None));
+            }
+            Some(
+                ctx.orders
+                    .share(ctx.stamp, source.id)
+                    .map_err(|_| DictationEnd::Stopped(None))?,
+            )
+        } else {
+            None
+        };
+        typing(&target);
+        // The window in front is checked once more inside, right before the typing.
+        let window = direct
+            .type_dictation(&text)
+            .await
+            .map_err(DictationEnd::Refused)?;
+        Ok((window, text.trim_end().chars().count()))
     };
-    drop(heard);
-
-    typing(&target);
-    // The window in front is checked once more inside, right before the typing.
-    let window = direct
-        .type_dictation(&text)
-        .await
-        .map_err(DictationEnd::Refused)?;
-    Ok((window, text.trim_end().chars().count()))
+    if let Some(orders) = &direct.orders {
+        orders
+            .local_control("Диктовка", action)
+            .await
+            .unwrap_or(Err(DictationEnd::Stopped(None)))
+    } else {
+        action.await
+    }
 }
 
 /// Recognised speech made ready for typing: one line, no control characters,
@@ -544,12 +636,12 @@ mod tests {
         }
     }
 
-    fn notepad() -> WindowInfo {
+    pub(super) fn notepad() -> WindowInfo {
         window(7, "Безымянный — Блокнот", "notepad.exe")
     }
 
     /// Notepad is in front, the assistant is `mika.exe`.
-    fn direct() -> (Direct, Arc<Fakes>) {
+    pub(super) fn direct() -> (Direct, Arc<Fakes>) {
         let (e, f) = env();
         *f.foreground.lock() = Some(notepad());
         let mut d = Direct::new(&e);
@@ -1043,6 +1135,43 @@ mod tests {
             steps.recognised.load(Ordering::SeqCst),
             steps.typing_told.load(Ordering::SeqCst),
         )
+    }
+
+    #[tokio::test]
+    async fn dictation_cannot_outlive_the_stop_or_move_to_another_normal_document() {
+        let orders = mika_core::work_order::WorkOrders::new(mika_core::EventBus::new(32));
+        for case in ["other", "stop", "normal"] {
+            let (d, f) = direct();
+            let d = d.with_orders(orders.clone());
+            f.windows.lock().push(notepad());
+            f.window_bounds.lock().insert(7, crate::testing::FAKE_RECT);
+            let steps = Steps::default();
+            let result = dictate(
+                &d,
+                &steps,
+                "мой текст",
+                true,
+                || {},
+                || match case {
+                    "other" => {
+                        let changed = window(7, "Другой документ", "notepad.exe");
+                        *f.foreground.lock() = Some(changed.clone());
+                        f.windows.lock()[0] = changed;
+                    }
+                    "stop" => assert_eq!(orders.stop_control(), 1),
+                    _ => {}
+                },
+            )
+            .await;
+            if case == "normal" {
+                assert!(result.is_ok());
+                assert_eq!(*f.typed.lock(), ["мой текст "]);
+            } else {
+                assert!(result.is_err());
+                assert!(f.typed.lock().is_empty());
+            }
+            assert!(orders.active().is_empty() && f.focused.lock().is_empty());
+        }
     }
 
     #[tokio::test]

@@ -453,6 +453,13 @@ impl SkillStore {
     /// Checks and saves a skill; the same name (case and punctuation
     /// ignored) replaces the old one. A name of a command is refused.
     pub fn save(&self, skill: NewSkill) -> Result<Skill, SkillError> {
+        self.write(skill, true)
+    }
+    /// Save from the new-skill dialog without ever replacing another rule.
+    pub fn create(&self, skill: NewSkill) -> Result<Skill, SkillError> {
+        self.write(skill, false)
+    }
+    fn write(&self, skill: NewSkill, overwrite: bool) -> Result<Skill, SkillError> {
         let skill = check(skill)?;
         let key = clean(&skill.name);
         let params_json =
@@ -468,12 +475,13 @@ impl SkillStore {
             if taken {
                 return Ok(None);
             }
-            c.execute(
+            let changed = c.execute(
                 "INSERT INTO skills (name, key, description, params, steps)
                  VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(key) DO UPDATE SET name = ?1, description = ?3, params = ?4, steps = ?5",
-                params![skill.name, key, skill.description, params_json, steps_json],
+                 ON CONFLICT(key) DO UPDATE SET name = ?1, description = ?3, params = ?4, steps = ?5 WHERE ?6",
+                params![skill.name, key, skill.description, params_json, steps_json,overwrite],
             )?;
+            if changed==0{return Ok(None);}
             c.query_row("SELECT id FROM skills WHERE key = ?1", [&key], |r| r.get(0))
                 .map(Some)
         })?;

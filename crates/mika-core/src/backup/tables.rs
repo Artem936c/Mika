@@ -35,9 +35,8 @@ pub enum Category {
     Todos,
     /// Reminders and timers: a text shown when the time comes.
     Reminders,
-    /// Scheduled tasks: a text handed to the assistant as a message when
-    /// the time comes. They start a turn by themselves, so they come back
-    /// only by the user's own tick, each one shown.
+    /// Scheduled local suggestions. The owner reviews each before import
+    /// and reviews its text again before submitting it to the assistant.
     Tasks,
     Commands,
     /// Scenarios by event (decision 0031): each one is shown and comes back
@@ -132,7 +131,7 @@ pub const EXPORTED: &[TableSpec] = &[
     TableSpec {
         name: "todos",
         category: Category::Todos,
-        skip_columns: &[],
+        skip_columns: &["verified"],
         keep_ids: true,
     },
     // Fresh ids: reminders and scheduled tasks share the table and are
@@ -140,7 +139,7 @@ pub const EXPORTED: &[TableSpec] = &[
     TableSpec {
         name: "reminders",
         category: Category::Reminders,
-        skip_columns: &[],
+        skip_columns: &["suspended"],
         keep_ids: false,
     },
     TableSpec {
@@ -153,6 +152,13 @@ pub const EXPORTED: &[TableSpec] = &[
     // both are what the user saved to run by name.
     TableSpec {
         name: SKILLS,
+        category: Category::Commands,
+        skip_columns: &[],
+        keep_ids: true,
+    },
+    // Immutable definitions, never live task inputs or trigger permissions.
+    TableSpec {
+        name: FLOWS,
         category: Category::Commands,
         skip_columns: &[],
         keep_ids: true,
@@ -194,12 +200,15 @@ pub const SKIPPED: &[&str] = &[
     "cost_alerts",
     "day_log",
     "trigger_runs",
+    // Local links and stripped run outlines are specific to this database.
+    "flow_imports",
 ];
 
 const RULES: &str = "rules";
 const REMINDERS: &str = "reminders";
 const SCENARIOS: &str = "triggers";
 const SKILLS: &str = "skills";
+const FLOWS: &str = "flow_revisions";
 const CONVERSATIONS: &str = "conversations";
 /// Longest time stamp of a scenario from a file, characters.
 const MAX_STAMP: usize = 64;
@@ -300,6 +309,11 @@ impl Schema {
             let mut columns = columns_of(conn, spec.name)?;
             if columns.is_empty() && spec.name == SCENARIOS {
                 columns = scenario_columns()?;
+            }
+            if columns.is_empty() && spec.name == FLOWS {
+                let scratch = Connection::open_in_memory()?;
+                crate::flow::make_tables(&scratch)?;
+                columns = columns_of(&scratch, FLOWS)?;
             }
             tables.insert(spec.name, columns);
         }
@@ -469,8 +483,13 @@ impl Section {
         }
         let names: Vec<String> = usable.iter().map(|(_, c)| quoted(&c.name)).collect();
         let marks: Vec<String> = (1..=usable.len()).map(|i| format!("?{i}")).collect();
+        let conflict = if spec.name == FLOWS {
+            "IGNORE"
+        } else {
+            "REPLACE"
+        };
         let insert_sql = format!(
-            "INSERT OR REPLACE INTO {} ({}) VALUES ({})",
+            "INSERT OR {conflict} INTO {} ({}) VALUES ({})",
             quoted(spec.name),
             names.join(", "),
             marks.join(", ")
@@ -547,6 +566,21 @@ impl Section {
                     && self.text(cells, "key").map(str::to_string)
                         == self.text(cells, "name").map(crate::confirm::clean)
             }
+            FLOWS => {
+                self.int(cells, "family")
+                    .is_some_and(|v| (1..MAX_ID).contains(&v))
+                    && self
+                        .int(cells, "revision")
+                        .is_some_and(|v| (1..=i64::from(u32::MAX)).contains(&v))
+                    && self
+                        .int(cells, "changed")
+                        .is_some_and(|v| (0..MAX_ID).contains(&v))
+                    && self.text(cells, "body").is_some_and(|body| {
+                        body.len() <= 65_536
+                            && serde_json::from_str::<crate::flow::FlowV1>(body)
+                                .is_ok_and(|flow| crate::flow::validate_flow(&flow).is_ok())
+                    })
+            }
             // The checks of `SkillStore::save`: no step of a skill runs a
             // skill, and its parameters are those of its steps.
             SKILLS => {
@@ -561,6 +595,14 @@ impl Section {
                         text("params"),
                         text("steps"),
                     )
+            }
+            "todos" => {
+                self.int(cells, "minutes")
+                    .is_none_or(|n| (1..=1440).contains(&n))
+                    && self
+                        .text(cells, "assignee")
+                        .is_none_or(|v| matches!(v, "me" | "mika" | "other"))
+                    && self.text(cells, "check_run").is_none_or(|v| v.len() <= 160)
             }
             REMINDERS => return self.check_reminder(cells),
             RULES => return self.check_rule(cells),
@@ -580,7 +622,34 @@ impl Section {
         };
         let repeat = self.text(cells, "repeat").and_then(Repeat::parse);
         let due = self.int(cells, "due_at");
+        let signal = self.text(cells, "signal").unwrap_or("alarm");
+        let listening = self.text(cells, "event_key");
+        let lead = self.int(cells, "lead_min");
+        let paused = self.int(cells, "paused_sec");
+        let compatible = match signal {
+            "alarm" => listening.is_none() && lead.is_none() && paused.is_none(),
+            "timer" => {
+                kind == ReminderKind::Remind
+                    && repeat == Some(Repeat::None)
+                    && listening.is_none()
+                    && lead.is_none()
+                    && paused.is_none_or(|n| (1..=31_622_400).contains(&n))
+            }
+            "before" => {
+                kind == ReminderKind::Remind
+                    && repeat == Some(Repeat::None)
+                    && listening
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                    && lead.is_some_and(|n| (0..=1440).contains(&n))
+                    && paused.is_none()
+            }
+            _ => false,
+        };
         let sane = repeat.is_some()
+            && compatible
+            && self
+                .text(cells, "sound")
+                .is_none_or(|s| matches!(s, "voice" | "quiet" | "bell"))
             && due.is_some_and(|at| (0..=MAX_DUE).contains(&at))
             && self
                 .text(cells, "text")
@@ -924,7 +993,11 @@ impl<'a> TableWalk<'a> {
         }
         // Emptied at the first row that will be written, not earlier: a
         // file without usable rows of a category deletes nothing.
-        if self.cleared.insert(category) {
+        // Visual revisions merge by immutable identity. Never clear unrelated
+        // commands just because a file contains a visual command.
+        if section.spec.name == FLOWS {
+            crate::flow::make_tables(conn)?;
+        } else if self.cleared.insert(category) {
             clear(conn, category)?;
         }
         let changed = section.insert(conn, cells, category)?;
@@ -1183,6 +1256,8 @@ pub(crate) mod tests {
         // deep searches, the screen recording, the clipboard history and the
         // focus live in memory and so are in no backup.
         db.with(crate::triggers::make_tables).unwrap();
+        db.with(crate::flow_import::make_tables).unwrap();
+        db.with(crate::flow::make_tables).unwrap();
         let tables: Vec<String> = db
             .with(|c| {
                 let mut st = c.prepare(
@@ -1224,6 +1299,41 @@ pub(crate) mod tests {
         for spec in EXPORTED {
             assert!(tables.iter().any(|t| t == spec.name), "{}", spec.name);
         }
+    }
+
+    #[test]
+    fn visual_command_archive_keeps_the_history_and_never_erases_classic_commands() {
+        use crate::flow::{FlowV1, Library};
+        let original = Db::open_in_memory().unwrap();
+        let target = Db::open_in_memory().unwrap();
+        let lib = Library::new(&original);
+        let mut flow:FlowV1=serde_json::from_str(r#"{"v":1,"name":"Моя команда","phrase":"","first":"s1","no_search":false,"params":[{"id":"p1","name":"Сообщение","kind":"text","preset":"Версия 1"}],"nodes":[{"id":"s1","label":"","op":{"kind":"do","job":"show","args":["p1"]},"next":"end","fallback":"stop"}]}"#).unwrap();
+        let v1 = lib.save(None, &flow).unwrap();
+        flow.name = "Изменено".into();
+        let v2 = lib.save(Some(v1), &flow).unwrap();
+        let bytes = dump(&original);
+        target.with(|c| c.execute("INSERT INTO commands (id,name,key,prompt) VALUES (1,'Классика','классика','Напомни')",[])).unwrap();
+        let local = Library::new(&target);
+        let preview = walk(&target, &bytes, None).unwrap();
+        assert_eq!(preview.valid.get(&Category::Commands), Some(&2));
+        assert!(local.heads().unwrap().is_empty());
+        let first = walk(&target, &bytes, Some(&[Category::Commands])).unwrap();
+        assert_eq!(first.written[&Category::Commands], 2);
+        assert_eq!(local.read(v2).unwrap(), flow);
+        assert_eq!(local.history(v1.id).unwrap().len(), 2);
+        flow.name = "Локальная правка".into();
+        let v3 = local.save(Some(v2), &flow).unwrap();
+        let repeat = walk(&target, &bytes, Some(&[Category::Commands])).unwrap();
+        assert_eq!(
+            repeat
+                .written
+                .get(&Category::Commands)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(local.read(v3).unwrap(), flow);
+        assert_eq!(rows_of(&target, "SELECT * FROM commands").len(), 1);
     }
 
     #[test]
@@ -1405,7 +1515,7 @@ pub(crate) mod tests {
         ));
         // Columns that stay: no vectors of facts, no ids of rules and reminders.
         assert!(text.contains(r#""columns":["id","created_at","text"]"#));
-        assert!(text.contains(r#""columns":["created_at","due_at","text","kind","repeat","done"]"#));
+        assert!(text.contains(r#""columns":["created_at","due_at","text","kind","repeat","done","signal","sound","paused_sec","event_key","lead_min"]"#));
         assert!(text.contains(r#""columns":["tool","pattern","decision","created_at"]"#));
 
         // A file that names them changes nothing in them.
@@ -2821,6 +2931,31 @@ pub(crate) mod tests {
                 &format!("SELECT COUNT(*) FROM reminders WHERE text = '{last}'")
             ),
             ["Ok(Int(0))"]
+        );
+    }
+
+    #[test]
+    fn day_widgets_restored_event_waits_for_calendar_and_rejects_bad_timer() {
+        let target = Db::open_in_memory().unwrap();
+        let payload = one_table(
+            r#"{"t":"table","name":"reminders","columns":["created_at","due_at","text","kind","repeat","signal","sound","event_key","lead_min","paused_sec","suspended"]}"#,
+            &[
+                r#"{"t":"row","v":["d",1794300000,"Обзор","remind","none","before","bell","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",5,null,0]}"#,
+                r#"{"t":"row","v":["d",1794300000,"Соль","remind","none","timer","voice",null,null,-5,0]}"#,
+                r#"{"t":"row","v":["d",1794300000,"Чай","remind","none","timer","quiet",null,null,240,0]}"#,
+            ],
+        );
+        let outcome = restore(&target, &payload, &[Category::Reminders]);
+        assert_eq!(outcome.written.get(&Category::Reminders), Some(&2));
+        assert_eq!(
+            rows_of(
+                &target,
+                "SELECT sound,suspended,paused_sec FROM reminders ORDER BY id"
+            ),
+            [
+                r#"Ok(Text("bell"))|Ok(Int(1))|Ok(Null)"#,
+                r#"Ok(Text("quiet"))|Ok(Int(0))|Ok(Int(240))"#
+            ]
         );
     }
 

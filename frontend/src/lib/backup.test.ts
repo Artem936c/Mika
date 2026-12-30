@@ -20,6 +20,7 @@ import { isMessageKey, t } from './i18n';
 function preview(selected: CategoryId[], available: CategoryId[] = CATEGORY_ORDER): BackupPreview {
   return {
     file: { path: 'D:\\copy.mikabackup', name: 'copy.mikabackup', bytes: 1, created_at: '', device: '', app_version: '', encrypted: true, keys: 0, newer_app: false },
+    version_change: false,
     categories: CATEGORY_ORDER.map((id) => ({ id, in_file: 1, here: 0, available: available.includes(id), selected: selected.includes(id) })),
     allow_rules: [],
     allow_rules_total: 0,
@@ -45,6 +46,18 @@ describe('initialSelection', () => {
   it('takes what Rust marked, in the order of the preview', () => {
     expect(initialSelection(preview(['notes', 'settings', 'secrets']))).toEqual(['settings', 'notes', 'secrets']);
     expect(initialSelection(preview([]))).toEqual([]);
+  });
+
+  it('retains visible counts but never selects a blocked import', () => {
+    const p = preview(['tasks', 'history', 'settings', 'rules_allow', 'secrets'], ['history', 'settings', 'secrets']);
+    p.version_change = true;
+    expect(initialSelection(p)).toEqual(['settings', 'history']);
+    expect(p.categories.find(c => c.id === 'tasks')?.in_file).toEqual(1);
+    expect(t('backup.not_transferred', { count: 2 })).toContain('2');
+    expect(t('backup.version_change')).toContain('расписанию');
+    expect(t('backup.version_change')).toContain('разрешения');
+    expect(t('backup.off.history_cleanup')).toContain('диалогов');
+    expect(t('backup.off.automatic_listening')).toContain('прослушивание');
   });
 
   it('does not tick the always-allow rules and the scheduled tasks by itself', () => {

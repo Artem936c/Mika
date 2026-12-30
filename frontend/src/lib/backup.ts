@@ -128,6 +128,9 @@ export interface TelegramRow extends TokenTarget {
 export type OffItem =
   | {
       id:
+        | 'automatic_listening'
+        | 'provider_speech'
+        | 'history_cleanup'
         | 'microphone'
         | 'screen'
         | 'notifications'
@@ -149,6 +152,7 @@ export type OffItem =
   | { id: 'mcp' | 'docs' | 'scenarios'; count: number };
 
 export interface BackupPreview {
+  version_change: boolean;
   file: BackupFile;
   categories: CategoryRow[];
   allow_rules: RuleRow[];
@@ -179,6 +183,7 @@ export interface ExportResult {
 }
 
 export interface RestoreResult {
+  version_change: boolean;
   restored: { id: CategoryId; count: number }[];
   keys_written: number;
   keys_failed: KeyRow[];
@@ -193,7 +198,10 @@ export interface RestoreResult {
 
 /** What is ticked when the preview opens: what Rust marked as selected. */
 export function initialSelection(p: BackupPreview): CategoryId[] {
-  return p.categories.filter((c) => c.selected).map((c) => c.id);
+  return p.categories
+    .filter((c) => c.available && c.selected && c.id !== 'rules_allow' && c.id !== 'tasks'
+      && !(p.version_change && c.id === 'secrets'))
+    .map((c) => c.id);
 }
 
 /** The selection with `id` added or taken out, in the order of the preview. */

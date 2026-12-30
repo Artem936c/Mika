@@ -82,6 +82,8 @@ pub(crate) struct CryptoParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub app_version: String,
+    // Decided from the unabridged value, before truncating for display.
+    pub(crate) same_version: bool,
     pub created_at: String,
     pub device: String,
     pub encrypted: bool,
@@ -106,6 +108,7 @@ pub(crate) fn encode_prefix(
 ) -> (Vec<u8>, Header) {
     let mut header = Header {
         app_version: cut(app_version, MAX_VERSION),
+        same_version: app_version == env!("CARGO_PKG_VERSION"),
         created_at: cut(created_at, MAX_DATE),
         device: cut(device, MAX_DEVICE),
         encrypted: crypto.is_some(),
@@ -229,9 +232,17 @@ pub(crate) fn read_header_with(
     if read_some(input, &mut raw)? < len {
         return Err(BackupError::Damaged);
     }
-    let value: Value = serde_json::from_slice(&raw).map_err(|_| BackupError::Damaged)?;
-    let map = value.as_object().ok_or(BackupError::Damaged)?;
-    let app_version = text(map, "app_version", MAX_VERSION)?;
+    // A normal JSON map would silently accept a second, conflicting
+    // app_version. A version is never trimmed, coerced or compared by prefix.
+    #[derive(serde::Deserialize)]
+    struct Declared {
+        app_version: String,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    }
+    let declared: Declared = serde_json::from_slice(&raw).map_err(|_| BackupError::Damaged)?;
+    let map = &declared.fields;
+    let app_version = cut(&declared.app_version, MAX_VERSION);
     let created_at = text(map, "created_at", MAX_DATE)?;
     let device = text(map, "device", MAX_DEVICE)?;
     let encrypted = map
@@ -252,6 +263,7 @@ pub(crate) fn read_header_with(
     hash.update(fixed);
     hash.update(&raw);
     Ok(Header {
+        same_version: declared.app_version == env!("CARGO_PKG_VERSION"),
         app_version,
         created_at,
         device,
@@ -437,7 +449,10 @@ pub(crate) mod tests {
             "{}",
             "not json at all",
             r#"{"app_version":"1","created_at":"d","device":"p","encrypted":false}"#,
+            r#"{"created_at":"d","device":"p","encrypted":false,"secrets":0}"#,
+            r#"{"app_version":null,"created_at":"d","device":"p","encrypted":false,"secrets":0}"#,
             r#"{"app_version":1,"created_at":"d","device":"p","encrypted":false,"secrets":0}"#,
+            r#"{"app_version":"a","app_version":"b","created_at":"d","device":"p","encrypted":false,"secrets":0}"#,
             r#"{"app_version":"1","created_at":"d","device":"p","encrypted":"no","secrets":0}"#,
             r#"{"app_version":"1","created_at":"d","device":"p","encrypted":false,"secrets":-1}"#,
             r#"{"app_version":"1","created_at":"d","device":"p","encrypted":false,"secrets":"5"}"#,

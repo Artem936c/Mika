@@ -281,6 +281,16 @@ pub struct ScreenRecordTool {
 impl ScreenRecordTool {
     /// Checks everything a recording needs and says what would be recorded.
     fn prepare(&self, args: &Value) -> Result<RecPlan, ToolError> {
+        if let Some(order) = mika_core::work_order::current() {
+            if !order.claim_control() {
+                return Err(ToolError::Cancelled);
+            }
+            // gdigrab records the desktop under the rectangle. Even a second
+            // window of the same process can cover the approved document.
+            if args.get("window").is_some() || !order.sources().is_empty() {
+                return Err(failed("Запись отдельного окна недоступна. На видео могут попасть другие окна. Запись монитора требует отдельного поручения."));
+            }
+        }
         self.av.ffmpeg()?;
         if !self.screen_on.load(Ordering::Relaxed) {
             return Err(failed(SCREEN_DISABLED));
@@ -1100,18 +1110,13 @@ impl Tool for ScreenRecordTool {
     fn spec(&self) -> ToolSpec {
         spec(
             KIND,
-            "Начать запись экрана или одного окна в видеофайл, со звуком компьютера. Запись идёт в фоне, пока её не остановят (screen_record_stop) или не кончится время. microphone ставь, только если пользователь в этой просьбе прямо попросил записать микрофон или свой голос.",
+            "Начать запись целого монитора в видеофайл по отдельному поручению. Запись одного окна недоступна. Не подменяй её записью монитора. Запись идёт в фоне, пока её не остановят (screen_record_stop) или не кончится время. microphone ставь, только если пользователь в этой просьбе прямо попросил записать микрофон или свой голос.",
             schema(
                 &[
                     (
-                        "window",
-                        "string",
-                        "Часть заголовка окна или имя программы; без него — весь экран",
-                    ),
-                    (
                         "monitor",
                         "integer",
-                        "Какой монитор писать, когда окно не названо: 1 — основной, дальше слева направо",
+                        "Номер монитора для записи целиком. Первый монитор основной",
                     ),
                     (
                         "minutes",
@@ -1131,7 +1136,9 @@ impl Tool for ScreenRecordTool {
     }
 
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
-        Ok(Self::assessment(&self.prepare(args)?))
+        let mut assessment = Self::assessment(&self.prepare(args)?);
+        assessment.ephemeral = mika_core::work_order::current().is_some();
+        Ok(assessment)
     }
 
     async fn run(
@@ -1159,6 +1166,11 @@ impl Tool for ScreenRecordTool {
             return Err(failed(NO_GDIGRAB));
         }
         let h264 = pick_h264(runner, &paths, &cancel).await?;
+        if cancel.is_cancelled()
+            || mika_core::work_order::current().is_some_and(|ctx| !ctx.claim_control())
+        {
+            return Err(ToolError::Cancelled);
+        }
         let folder = videos_dir(&self.av.user_profile);
         std::fs::create_dir_all(&folder).map_err(|e| {
             failed(format!(
@@ -1425,6 +1437,32 @@ mod tests {
         assert!(rec.assess(&json!({})).is_ok());
     }
 
+    #[tokio::test]
+    async fn a_monitor_rectangle_is_not_a_grant_to_record_an_individual_window() {
+        let t = av();
+        let rec = tool(&t);
+        let notes = window(8, "Заметки — Блокнот", "notepad.exe");
+        *t.f.windows.lock() = vec![notes.clone()];
+        *t.f.foreground.lock() = Some(notes);
+        t.f.window_bounds.lock().insert(8, rect(0, 0, 800, 600));
+        let ctx = crate::testing::desktop_order();
+        ctx.during(async {
+            for destination in [json!("Блокнот"), json!(8), json!(" ")] {
+                let args = json!({"window":destination});
+                assert!(rec.assess(&args).is_err());
+                assert!(rec
+                    .run(args, Approval::for_tests(), CancellationToken::new())
+                    .await
+                    .is_err());
+            }
+            let all = rec.assess(&json!({"monitor":1})).unwrap();
+            assert!(all.local_only());
+            assert_eq!(all.level, RiskLevel::High);
+            assert!(rec.av.jobs.list().is_empty());
+        })
+        .await;
+    }
+
     #[test]
     fn a_blind_window_in_front_or_as_the_target_refuses_the_start() {
         let t = av();
@@ -1553,8 +1591,10 @@ mod tests {
         assert_eq!(lines[3], "Экран: монитор 1, 1920×1080");
         let folder = t.dir.path().join("home").join("Videos").join("Mika");
         assert!(
-            lines[4].starts_with(&format!("Файл: {}\\Запись экрана 20", folder.display()))
-                && lines[4].ends_with(".mp4"),
+            lines[4].starts_with(&format!(
+                "Файл: {}",
+                folder.join("Запись экрана 20").display()
+            )) && lines[4].ends_with(".mp4"),
             "{}",
             lines[4]
         );
@@ -2364,6 +2404,7 @@ mod tests {
     /// `cargo test -p mika-tools live_screen_record -- --ignored --nocapture`;
     /// `MIKA_FFMPEG` names FFmpeg when it is neither in PATH nor downloaded.
     #[tokio::test]
+    #[cfg(windows)]
     #[ignore = "records the real screen: needs FFmpeg and a display"]
     async fn live_screen_record() {
         let setting = std::env::var("MIKA_FFMPEG").unwrap_or_default();

@@ -211,7 +211,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "events",
         name: "сценарии по событию",
-        about: "сценарии, которые сами запускаются при событии",
+        about: "предложения команд по событию",
         kind: Kind::Switch,
         risk: PRIVATE,
         at_pc_only: false,

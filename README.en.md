@@ -84,6 +84,8 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ## Installation
 
+**[Mika 1.0.0-rc.1](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.1)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
+
 1. Download the installer from [Releases](https://github.com/Artem936c/Mika/releases) and run it. No administrator rights are needed.
    - The installer is not signed, so SmartScreen may warn you. Click "More info" → "Run anyway".
 2. On the first-run screen pick a provider and what Mika is allowed to do.
@@ -101,13 +103,13 @@ An inexpensive set on [RouterAI](https://routerai.ru) (`https://routerai.ru/api/
 
 OpenAI, Anthropic, Ollama and any OpenAI-compatible server work too.
 
-**Updates from the app.** Mika looks for updates at
+**Stable channel.** The stable version looks for updates at
 
 ```
 https://raw.githubusercontent.com/Artem936c/Mika/main/updates/latest.json
 ```
 
-There is nothing to enter: an empty field on the General page means this address, and your own address can be set there. The installer is downloaded only when you press the button and installed only if its checksum matches. `updates/latest.json` in this repository always points to the latest release.
+In stable releases an empty field on the General page means this address. The installer is downloaded only when you press the button and installed only if its checksum matches. The feed only lists stable releases.
 
 ## Building from source
 

@@ -1,9 +1,8 @@
 //! Tools for "wait and tell": watch a condition and say when it holds.
 //!
-//! `wait_for` only reads: whether a path is there, whether a process runs,
-//! what a window says. It answers at once; the watcher checks the condition
-//! afterwards and Mika tells the user herself. A window is found the way
-//! `ui_read` finds it, so the "blind zone" is refused here too.
+//! Files and processes use the background watcher. Under a work order a
+//! window wait runs inside the turn and only through the granted UI tree.
+//! No text or handle is left for a detached watcher after the order.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -147,6 +146,9 @@ impl WaitEnv {
             }
             "process_exits" => Ok(Ask::Process(process_arg(args)?)),
             "window_text" | "window_text_gone" => {
+                if mika_core::work_order::current().is_some_and(|ctx| !ctx.claim_control()) {
+                    return Err(ToolError::Cancelled);
+                }
                 if !self.windows_on {
                     return Err(failed(
                         "Чтение окон выключено: включи группу «Управление окнами» на странице «Инструменты».",
@@ -174,11 +176,58 @@ pub struct WaitForTool(pub WaitEnv);
 
 impl WaitForTool {
     /// The question about the condition itself, without the words to add.
+    async fn wait_in_window(
+        &self,
+        id: u64,
+        phrase: &str,
+        present: bool,
+    ) -> Result<ToolOutput, ToolError> {
+        let mut first = true;
+        loop {
+            let tree = self.0.ui.tree(id).await?;
+            let mut readable = false;
+            let mut found = false;
+            for node in &tree {
+                if matches!(node.role.as_str(), "Window" | "Pane") {
+                    continue;
+                }
+                for s in [&node.name, &node.value] {
+                    if !s.trim().is_empty() {
+                        readable = true;
+                        found |= holds(s, phrase);
+                    }
+                }
+            }
+            if !readable || (!found && tree.len() >= crate::ui::MAX_NODES) {
+                return Err(failed("Не удалось проверить видимый текст окна целиком."));
+            }
+            if first && !present && !found {
+                return Err(failed(
+                    "Не вижу фразу в выбранном окне. Сначала нужно убедиться, что она есть.",
+                ));
+            }
+            if present == found {
+                let state = if present {
+                    "появилась"
+                } else {
+                    "больше не видна"
+                };
+                return Ok(ToolOutput::new(format!(
+                    "В выбранном окне фраза «{phrase}» {state}."
+                )));
+            }
+            first = false;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+
     fn assess_condition(&self, args: &Value) -> Result<Assessment, ToolError> {
         let ask = self.0.ask(args)?;
         timeout_min(args)?;
         // No question is asked for a watch that cannot start.
-        if self.0.waits.is_full() {
+        if self.0.waits.is_full()
+            && !(matches!(ask, Ask::Window { .. }) && mika_core::work_order::current().is_some())
+        {
             return Err(failed(FULL));
         }
         match ask {
@@ -236,6 +285,12 @@ impl WaitForTool {
                 } else {
                     format!("Сказать, когда из окна пропадёт «{phrase}»")
                 };
+                if mika_core::work_order::current().is_some() {
+                    let a=Assessment::new(RiskLevel::Low,summary,label(&w),
+                        "Проверяю видимый текст выбранного окна до конца поручения. Двойной Esc остановит ожидание.")
+                        .with_scope(program(&w));
+                    return self.0.ui.bind(&w, a, true);
+                }
                 Ok(Assessment::new(
                     RiskLevel::Low,
                     summary,
@@ -253,7 +308,7 @@ impl Tool for WaitForTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "wait_for",
-            "Подождать и сказать: следить за условием и сообщить пользователю, когда оно выполнится. what: file_appears — появится файл или папка path; file_ready — файл или папка path перестанет расти (скачивание закончилось); process_exits — завершится процесс process (имя вроде cargo.exe или pid: сборка закончилась); window_text — в окне window появится фраза text; window_text_gone — фраза text пропадёт из окна window. Инструмент отвечает сразу, а о событии пользователю скажет Мика сама, позже. timeout_min — сколько ждать, по умолчанию 60, не больше 480. say — что сказать, когда случится.",
+            "Подождать и сказать: следить за условием и сообщить пользователю, когда оно выполнится. what: file_appears — появится файл или папка path; file_ready — файл или папка path перестанет расти (скачивание закончилось); process_exits — завершится процесс process (имя вроде cargo.exe или pid: сборка закончилась); window_text — в окне window появится фраза text; window_text_gone — фраза text пропадёт из окна window. Для окна жди внутри текущего поручения до результата. Для файла или процесса инструмент отвечает сразу и сообщает о событии позже. timeout_min — сколько ждать, по умолчанию 60, не больше 480. say — что сказать, когда случится.",
             schema(
                 &[
                     (
@@ -304,7 +359,7 @@ impl Tool for WaitForTool {
         &self,
         args: Value,
         _a: Approval,
-        _c: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let ask = self.0.ask(&args)?;
         let minutes = timeout_min(&args)?;
@@ -360,6 +415,16 @@ impl Tool for WaitForTool {
             Ask::Window { phrase, present } => {
                 // Found again: the window may have changed since the question.
                 let w = self.0.window(&args)?;
+                if let Some(ctx) = mika_core::work_order::current() {
+                    let deadline = std::time::Duration::from_secs(60 * minutes);
+                    return tokio::select! {
+                        biased;
+                        _=cancel.cancelled()=>Err(ToolError::Cancelled),
+                        _=ctx.revoked()=>Err(ToolError::Cancelled),
+                        _=tokio::time::sleep(deadline)=>Err(failed("Время ожидания текста в окне истекло.")),
+                        result=self.wait_in_window(w.id,&phrase,present)=>result,
+                    };
+                }
                 let sensors = self.0.sensors.clone();
                 let id = w.id;
                 let text = tokio::task::spawn_blocking(move || sensors.window_text(id))
@@ -852,6 +917,49 @@ mod tests {
                 "процесса с pid 7 в твоём сеансе нет".into()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn a_window_wait_stays_with_its_order_and_never_reads_ungranted_text() {
+        let (tool, f) = tool();
+        let ctx = testing::desktop_order();
+        f.windows.lock().push(window(7, "Установка", "setup.exe"));
+        f.window_bounds.lock().insert(7, testing::FAKE_RECT);
+        f.tree.lock().push(crate::sys::UiNode {
+            role: "Text".into(),
+            name: "Готово".into(),
+            ..Default::default()
+        });
+        let args = json!({"what":"window_text","window":"Установка","text":"Готово"});
+        ctx.during(async {
+            let assessment = tool.assess(&args).unwrap();
+            assert!(assessment.local_only());
+            assert!(run(&tool, args.clone()).await.is_err());
+            assert!(f.tree_reads.lock().is_empty());
+            assert!(ctx
+                .orders
+                .allow_source(ctx.stamp, assessment.window.unwrap()));
+            let result = run(&tool, args.clone()).await.unwrap();
+            assert!(result.text.contains("Готово"));
+            assert_eq!(*f.tree_reads.lock(), [7]);
+            assert!(tool.0.waits.is_empty());
+            f.tree.lock()[0].name = "Подождите".into();
+            let stop = async {
+                while f.tree_reads.lock().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(ctx.orders.stop_control(), 1);
+            };
+            let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                tokio::join!(run(&tool, args), stop)
+            })
+            .await
+            .unwrap();
+            assert!(out.is_err());
+            assert!(tool.0.waits.is_empty());
+            assert_eq!(*f.tree_reads.lock(), [7, 7]);
+        })
+        .await;
     }
 
     #[tokio::test]

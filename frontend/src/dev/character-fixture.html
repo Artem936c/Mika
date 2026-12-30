@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Мика · Проверка движений</title>
+<style>
+  :root{color-scheme:dark; font:15px/1.4 "Manrope Variable",sans-serif;color:#f8f7fd;background:#111119;accent-color:#ba9cf6}
+  *{box-sizing:border-box}body{max-width:1240px;margin:auto;padding:26px}header,nav,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  header{justify-content:space-between;margin-bottom:19px}h1{font-size:24px;letter-spacing:-.03em;margin:0}
+  label,.note,output{color:#c1bcd0;font-size:13px}output{font-variant-numeric:tabular-nums}#status{color:#ffe0b8}
+  .main{display:grid;grid-template-columns:minmax(210px,1fr) minmax(210px,1fr) 246px;gap:14px}
+  figure{position:relative;display:grid;place-items:center;aspect-ratio:824/800;margin:0;background:radial-gradient(ellipse at center,#58466f,#23202f);border-radius:18px;overflow:hidden}
+  figure img{width:72.82%;height:100%;object-fit:contain}canvas{width:100%;height:100%;display:block}
+  figcaption{position:absolute;top:12px;left:12px;font-size:12px;font-weight:650;padding:5px 10px;background:#111119de;border-radius:8px}
+  .panel{background:#1d1c28;padding:16px;border-radius:16px;display:grid;align-content:start;gap:14px}
+  input,button,select,.file{font:inherit;color:inherit}select,button,.file{border:1px solid #444054;background:#2d2b3c;border-radius:10px;padding:9px 12px;cursor:pointer}
+  .file{display:block;color:#ede6ff;text-align:center;font-size:14px;position:relative}
+  .file input{position:absolute;inset:0;width:100%;opacity:0;cursor:pointer}button:hover,.file:hover{background:#413755}
+  .file:focus-within{outline:2px solid #ba9cf6}input[type=range],.panel select{width:100%;margin:4px 0}
+  input[type=range]{cursor:pointer}#timing{margin-top:16px;background:#201f2b;padding:16px 20px;border-radius:18px}
+  #play{background:#c5aeff;color:#231b2d;border:none;font-weight:700;min-width:108px}#time{margin:18px 0 6px}
+  .events{display:flex;justify-content:space-between;gap:4px;flex-wrap:wrap}.events button{font-size:13px;background:transparent;color:#c1bcd0;padding:6px;border:none}.events button:hover{color:white}
+  .line{justify-content:space-between}figure>*:not(figcaption){transform:scale(var(--size,1))}button:focus-visible,select:focus-visible{outline:2px solid #ba9cf6}
+  @media(max-width:930px){.main{grid-template-columns:1fr 1fr}.panel{grid-column:1/-1;grid-template-columns:1fr 1fr}body{padding:15px}}
+</style>
+<body data-model="mika">
+<header><h1>Мика · Проверка движений</h1><output id="status" aria-live="polite"></output></header>
+<div class="main">
+  <figure><img id="original" alt="Исходное выражение"><figcaption>Оригинал 0.6.3</figcaption></figure>
+  <figure><canvas width="824" height="800" id="paint"></canvas><figcaption id="name">Встроенная Мика</figcaption></figure>
+  <aside class="panel">
+    <label>Характер<select id="persona"></select></label>
+    <label>Масштаб <output id="zoom-label"></output><input id="zoom" type="range" min="60" max="200" value="100" step="5"></label>
+    <label>Движение <output id="motion-label"></output><input id="motion" type="range" min="0" max="125" value="100" step="5"></label>
+    <label class="file">Открыть свою VRM<input type="file" accept=".vrm" id="model"></label>
+    <button id="builtin">Вернуть Мику</button>
+    <div class="note">Модель остаётся в памяти вкладки. При 0% видны только смены выражений.</div>
+  </aside>
+</div>
+<section id="timing">
+  <div class="line">
+    <nav><button id="play">Смотреть</button><button id="prev">− Кадр</button><button id="next">+ Кадр</button>
+      <select id="fps" aria-label="Частота кадров"><option>30</option><option>60</option><option>120</option></select>
+      <label for="fps">кадр/с</label>
+    </nav>
+    <output id="read"></output>
+  </div>
+  <input type="range" id="time" min="0" max="9000" value="0" step="0.001" aria-label="Время в миллисекундах">
+  <div class="events"></div>
+</section>
+<script type="module" src="./character-fixture.js"></script>
+</body>
+</html>

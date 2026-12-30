@@ -1024,11 +1024,26 @@ mod tests {
         let t = av();
         let input = t.file("a.wav");
         t.answer(&probe_json("wav", 10.0, 1_000_000, None, Some("pcm_s16le")));
-        let tool = AvConvertTool(t.av());
+        #[cfg(windows)]
+        let (env, output) = (t.av(), std::path::PathBuf::from(r"C:\Program Files\a.mp3"));
+        // A portable runner has no physical C:\Program Files. Check both the
+        // Windows class and a real high-risk output in the test profile.
+        #[cfg(not(windows))]
+        let (env, output) = {
+            use mika_core::policy::paths::{classify_path, path_risk, PathAccess};
+            let protected = classify_path(r"C:\Program Files\a.mp3", r"C:\Users\me", false);
+            assert_eq!(path_risk(protected, PathAccess::Write), RiskLevel::High);
+            let mut env = t.av();
+            env.user_profile = t.dir.path().display().to_string();
+            let dir = t.dir.path().join("AppData");
+            std::fs::create_dir(&dir).unwrap();
+            (env, dir.join("a.mp3"))
+        };
+        let tool = AvConvertTool(env);
         let args = json!({
             "path": input.display().to_string(),
             "format": "mp3",
-            "output": "C:\\Program Files\\a.mp3"
+            "output": output
         });
         assert_eq!(tool.assess(&args).unwrap().level, RiskLevel::High);
     }

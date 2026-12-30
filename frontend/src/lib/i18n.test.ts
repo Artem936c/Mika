@@ -6,7 +6,7 @@ import { LANGS, dateLocale, isLang, lang, nativeName, pickText, setLang } from '
 
 describe('t', () => {
   it('interpolates params', () => {
-    expect(t('chat.setup', { name: 'Айри' })).toBe('Чтобы Айри отвечала, укажи провайдера и ключ.');
+    expect(t('chat.setup', { name: 'Айри' })).toBe('Айри выполняет команды на этом компьютере. Попробуй «Айри, тише».');
     expect(t('chat.volume', { was: 60, level: 40 })).toBe('Громкость 60 → 40 %');
   });
 
@@ -96,7 +96,7 @@ describe('language', () => {
     expect(lang()).toBe('en');
     expect(t('tray.quit')).toBe('Quit');
     const text = t('chat.setup', { name: 'Mika' });
-    expect(text).toBe('For Mika to answer, set a provider and a key.');
+    expect(text).toBe('Mika can run commands on this PC. Try “Mika, volume down”.');
     expect(text).not.toMatch(/\{\w+\}/);
     setLang('ru');
     expect(t('tray.quit')).toBe('Выход');

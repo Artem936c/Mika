@@ -80,15 +80,50 @@ pub fn set_tool_group(ctx: CtxState<'_>, group: String, enabled: bool) -> Result
     if !mika_tools::GROUPS.contains(&group.as_str()) {
         return Err(format!("unknown tool group {group}"));
     }
+    let revoke_fields = !enabled && matches!(group.as_str(), "windows" | "screen");
     {
         let mut c = ctx.config.lock();
         c.tools.disabled_groups.retain(|g| g != &group);
         if !enabled {
-            c.tools.disabled_groups.push(group);
+            c.tools.disabled_groups.push(group.clone());
         }
+    }
+    if !enabled {
+        if matches!(group.as_str(), "system" | "media") {
+            ctx.restore_media();
+        }
+        match group.as_str() {
+            "system" => {
+                ctx.graph.clear();
+                ctx.music.revoke();
+            }
+            "media" => ctx.music.revoke(),
+            "files" => {
+                ctx.papers.stop();
+                ctx.replay.stop();
+            }
+            "web" => {
+                ctx.readings.disconnect();
+                ctx.inbox.stop();
+            }
+            "windows" | "apps" => ctx.places.clear(),
+            _ => {}
+        }
+    }
+    if revoke_fields {
+        ctx.games.revoke();
+        ctx.demo.stop();
+        ctx.flow_runner.stop();
+        ctx.replay.stop();
+        ctx.starts.stop();
+        ctx.papers.stop();
+        ctx.fields.stop_all();
     }
     ctx.save_config()?;
     ctx.rebuild_registry();
+    if let Some(app) = ctx.app.get() {
+        crate::bridge::settings_changed(app);
+    }
     Ok(ctx.session.agent.registry().len())
 }
 
@@ -315,6 +350,7 @@ pub fn save_calendar(
             return Err(crate::strings::tr("error.calendar_url"));
         }
     }
+    let detach = !enabled || url.is_some();
     store_secret(&ctx, mika_core::config::CALENDAR_SECRET_KEY, url)?;
     {
         let mut c = ctx.config.lock();
@@ -322,6 +358,9 @@ pub fn save_calendar(
         c.calendar.remind_min = remind_min.min(120);
     }
     ctx.save_config()?;
+    if detach {
+        crate::planner::detach(&ctx);
+    }
     ctx.calendar_wake.notify_one();
     Ok(())
 }
@@ -350,8 +389,13 @@ fn save_docs_folders(ctx: &Ctx, folders: Vec<String>) -> Result<(), String> {
         // Another change may have been saved while the new folders were
         // checked: only this one is applied to it.
         let mut c = ctx.config.lock();
-        c.docs.folders = crate::rhythm::merge_folders(&seen, &folders, &c.docs.folders);
+        let merged = crate::rhythm::merge_folders(&seen, &folders, &c.docs.folders);
+        if merged == c.docs.folders {
+            return Ok(());
+        }
+        c.docs.folders = merged;
     }
+    ctx.session.orders.revoke_document_folders();
     ctx.save_config()?;
     ctx.docs_wake.notify_one();
     Ok(())
@@ -582,6 +626,18 @@ const WEATHER_TTL: Duration = Duration::from_secs(30 * 60);
 /// What the idle island shows next to the name: weather and the nearest reminder.
 #[tauri::command]
 pub async fn idle_info(ctx: tauri::State<'_, Arc<Ctx>>) -> Result<IdleInfo, String> {
+    let hidden = || IdleInfo {
+        weather: None,
+        reminder: None,
+        track: None,
+    };
+    let enabled = |group: &str| {
+        let c = ctx.config.lock();
+        !c.voice.on_call && !c.tools.disabled_groups.iter().any(|g| g == group)
+    };
+    if ctx.config.lock().voice.on_call {
+        return Ok(hidden());
+    }
     let reminder = ctx
         .reminders
         .list()
@@ -592,21 +648,28 @@ pub async fn idle_info(ctx: tauri::State<'_, Arc<Ctx>>) -> Result<IdleInfo, Stri
             text: r.text,
         });
     let media = ctx.media();
-    let track = tauri::async_runtime::spawn_blocking(move || media.now_playing())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .filter(|t| t.playing)
-        .map(|t| IdleTrack {
-            title: t.title,
-            artist: t.artist,
-        });
+    let track = if enabled("media") {
+        tauri::async_runtime::spawn_blocking(move || media.now_playing())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .filter(|t| t.playing)
+            .map(|t| IdleTrack {
+                title: t.title,
+                artist: t.artist,
+            })
+    } else {
+        None
+    };
     let (city, web) = {
         let c = ctx.config.lock();
         (c.island.city.clone(), c.tools.web_enabled)
     };
-    if city.is_empty() || !web {
+    if ctx.config.lock().voice.on_call {
+        return Ok(hidden());
+    }
+    if city.is_empty() || !web || !enabled("web") {
         return Ok(IdleInfo {
             weather: None,
             reminder,
@@ -633,10 +696,13 @@ pub async fn idle_info(ctx: tauri::State<'_, Arc<Ctx>>) -> Result<IdleInfo, Stri
             fresh
         }
     };
+    if ctx.config.lock().voice.on_call {
+        return Ok(hidden());
+    }
     Ok(IdleInfo {
-        weather,
+        weather: weather.filter(|_| enabled("web") && ctx.config.lock().tools.web_enabled),
         reminder,
-        track,
+        track: track.filter(|_| enabled("media")),
     })
 }
 
@@ -739,6 +805,49 @@ pub fn cancel_reminder(ctx: CtxState<'_>, id: i64) -> Result<bool, String> {
 }
 
 // ---- user commands ----
+
+/// No command text, argument values, or live permissions cross this bridge.
+#[tauri::command]
+pub async fn preview_flow_sources(
+    ctx: CtxState<'_>,
+) -> Result<Vec<mika_core::flow_import::ImportPreview>, String> {
+    let ctx = ctx.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let names = ctx.session.agent.registry().registered_names();
+        mika_core::flow_import::inspect_legacy(&ctx.db, &ctx.tool_env().shared.skills, &names)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Не удалось открыть список команд.".to_owned())?
+}
+
+/// Selection is advisory. Recheck source versions and enabled tools in Rust.
+#[tauri::command]
+pub async fn link_flow_sources(ctx: CtxState<'_>, selected: Vec<String>) -> Result<usize, String> {
+    let ctx = ctx.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let names = ctx.session.agent.registry().registered_names();
+        mika_core::flow_import::import_selected(
+            &ctx.db,
+            &ctx.tool_env().shared.skills,
+            &names,
+            &selected,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Не удалось завершить перенос команд.".to_owned())?
+}
+
+#[tauri::command]
+pub async fn unlink_flow_source(ctx: CtxState<'_>, version_key: String) -> Result<bool, String> {
+    let db = ctx.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mika_core::flow_import::unlink_source(&db, &version_key).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Не удалось отсоединить источник.".to_owned())?
+}
 
 #[tauri::command]
 pub fn list_commands(ctx: CtxState<'_>) -> Result<Vec<mika_core::commands::Command>, String> {
@@ -1187,6 +1296,11 @@ pub struct VoiceSettings {
     /// Who hears it now, after the fallback to what is downloaded.
     wake_engine_used: mika_core::config::WakeEngineChoice,
     follow_up: bool,
+    continuous: bool,
+    local_recognition: bool,
+    tiny_asr: bool,
+    tiny_installed: bool,
+    spellings: Vec<mika_core::conversation::Spelling>,
     /// The switch of quick commands (decision 0050).
     quick: bool,
     duck_media: bool,
@@ -1323,6 +1437,11 @@ pub async fn get_voice_settings(ctx: tauri::State<'_, Arc<Ctx>>) -> Result<Voice
         wake_engine: c.wake_engine,
         wake_engine_used: *ctx.wake_engine_used.lock(),
         follow_up: c.follow_up,
+        continuous: c.continuous,
+        local_recognition: c.local_recognition,
+        tiny_asr: c.tiny_asr,
+        tiny_installed: mika_core::tinyasr::Engine::bundled().is_some(),
+        spellings: c.spellings,
         quick,
         duck_media: c.duck_media,
         tts_style: c.tts_style,
@@ -1347,11 +1466,57 @@ pub fn set_duck_media(ctx: CtxState<'_>, value: bool) -> Result<(), String> {
 /// Listen again after an answer to a spoken question, or not.
 #[tauri::command]
 pub fn set_follow_up(ctx: CtxState<'_>, value: bool) -> Result<(), String> {
-    ctx.config.lock().voice.follow_up = value;
+    {
+        let mut settings = ctx.config.lock();
+        settings.voice.follow_up = value;
+        if !value {
+            settings.voice.continuous = false;
+        }
+    }
     if !value {
         ctx.end_voice_dialog();
     }
     ctx.save_config()
+}
+
+/// The settings panel sets these options directly. No text from a model
+/// can enable permanent listening, edit names or switch speech providers.
+#[tauri::command]
+pub fn set_conversation(
+    ctx: CtxState<'_>,
+    continuous: bool,
+    local_recognition: bool,
+    tiny_asr: bool,
+) -> Result<(), String> {
+    ctx.end_voice_dialog();
+    ctx.cancel_listening();
+    {
+        let mut settings = ctx.config.lock();
+        settings.voice.continuous = continuous;
+        settings.voice.local_recognition = local_recognition || tiny_asr;
+        settings.voice.tiny_asr = tiny_asr;
+        settings.voice.follow_up |= continuous;
+    }
+    ctx.save_config()
+}
+
+#[tauri::command]
+pub fn edit_spelling(
+    ctx: CtxState<'_>,
+    heard: String,
+    written: Option<String>,
+) -> Result<Vec<mika_core::conversation::Spelling>, String> {
+    if let Some(written) = written {
+        ctx.remember_spelling(mika_core::conversation::Spelling { heard, written })?;
+    } else {
+        ctx.config
+            .lock()
+            .voice
+            .spellings
+            .retain(|w| w.heard != heard);
+        ctx.save_config()?;
+    }
+    Ok(ctx.config.lock().voice.spellings.clone())
 }
 
 /// Quick commands on or off (decision 0050). The session reads the switch
@@ -1545,6 +1710,9 @@ pub fn set_microphone_enabled(
 ) -> Result<(), String> {
     ctx.config.lock().privacy.microphone_enabled = value;
     if !value {
+        let lesson = &ctx.session.orders.lesson;
+        lesson.dismiss(lesson.revision());
+        ctx.end_voice_dialog();
         ctx.cancel_listening();
     }
     ctx.save_config()?;
@@ -1564,6 +1732,7 @@ pub async fn voice_listen(app: AppHandle, ctx: tauri::State<'_, Arc<Ctx>>) -> Re
 
 #[tauri::command]
 pub fn voice_cancel(ctx: CtxState<'_>) {
+    ctx.end_voice_dialog();
     ctx.cancel_listening();
 }
 
@@ -1649,6 +1818,7 @@ pub struct UpdateView {
     manifest_url: String,
     /// What an empty address means: the page shows it as the hint.
     default_url: &'static str,
+    automatic_checks_allowed: bool,
     check_at_start: bool,
     available: Option<crate::update::Manifest>,
 }
@@ -1658,9 +1828,10 @@ pub fn get_update_info(ctx: CtxState<'_>) -> UpdateView {
     let c = ctx.config.lock().updates.clone();
     UpdateView {
         current: env!("CARGO_PKG_VERSION"),
+        automatic_checks_allowed: mika_core::config::UpdatesConfig::automatic_checks_allowed(),
+        check_at_start: c.should_check_at_start(),
         manifest_url: c.manifest_url,
         default_url: mika_core::config::DEFAULT_MANIFEST_URL,
-        check_at_start: c.check_at_start,
         available: ctx.update.lock().clone(),
     }
 }
@@ -1677,8 +1848,13 @@ pub fn save_update_settings(
     }
     {
         let mut c = ctx.config.lock();
+        if c.updates.manifest_url != url {
+            *ctx.update.lock() = None;
+        }
         c.updates.manifest_url = url;
-        c.updates.check_at_start = check_at_start;
+        c.updates.check_at_start = mika_core::config::UpdatesConfig::automatic_checks_allowed()
+            && check_at_start
+            && !c.updates.effective_manifest_url().is_empty();
     }
     ctx.save_config()
 }

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Tool output passed to the model, characters.
 const MAX_OUTPUT: usize = 16_000;

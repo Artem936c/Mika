@@ -7,8 +7,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
     VIRTUAL_KEY,
 };
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
+use crate::pointer::{self, Motion, Point};
 use crate::sys::{Input, MouseButton};
 
 pub struct SendInputDevice;
@@ -75,15 +76,186 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     }
 }
 
+fn ready() -> Result<(), String> {
+    if let Some(order) = mika_core::work_order::current() {
+        let target = order
+            .orders
+            .input_target(order.stamp)
+            .ok()
+            .flatten()
+            .ok_or("Нет разрешения на общий ввод для этого шага.")?;
+        // SAFETY: observing the foreground handle neither focuses nor modifies it.
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let valid = order
+            .orders
+            .source(order.stamp, target.handle)
+            .is_some_and(|expected| {
+                expected.id == target
+                    && crate::observation::probe(&super::wnd::WinWindows, front.0 as u64)
+                        == Some(expected)
+            });
+        if !valid || modifiers_held() {
+            order.orders.pause_order(order.stamp);
+            return Err("Активное окно или состояние клавиш изменилось. Ввод на паузе.".into());
+        }
+        if order.orders.input_target(order.stamp) != Ok(Some(target)) {
+            return Err("Управление приостановлено или остановлено.".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_point(x: i32, y: i32, moved: bool) -> Result<(), String> {
+    use crate::sys::Windows;
+    ready()?;
+    if let Some(order) = mika_core::work_order::current() {
+        let mut p = windows::Win32::Foundation::POINT::default();
+        // SAFETY: the cursor query writes to a valid stack value.
+        let missed = moved && (unsafe { GetCursorPos(&mut p) }.is_err() || (p.x, p.y) != (x, y));
+        let owned = order
+            .orders
+            .input_target(order.stamp)
+            .ok()
+            .flatten()
+            .is_some_and(|id| super::wnd::WinWindows.owns_point(id.handle, x, y));
+        if missed || !owned {
+            order.orders.pause_order(order.stamp);
+            return Err("Цель переместилась или перекрыта. Ввод на паузе.".into());
+        }
+    }
+    Ok(())
+}
+
+fn move_to(x: i32, y: i32) -> Result<(), String> {
+    use crate::desktop_route::absolute_axis;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    super::physical_pixels();
+    check_point(x, y, false)?;
+    let mut item = mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        0,
+    );
+    // SAFETY: mouse() initializes the mi union arm. The virtual desktop
+    // can start at a negative origin on either axis.
+    unsafe {
+        item.Anonymous.mi.dx = absolute_axis(
+            x,
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        )
+        .ok_or("Точка за пределами экрана.")?;
+        item.Anonymous.mi.dy = absolute_axis(
+            y,
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+        .ok_or("Точка за пределами экрана.")?;
+    }
+    // An injected move is distinguishable from a real human intervention.
+    send(&[item])?;
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    check_point(x, y, true)
+}
+
+/// Windows may accept only a prefix of one SendInput call. Reconstruct the
+/// releases for that prefix only. Never query or release unrelated keys.
+fn missing_releases(sent: &[INPUT]) -> Vec<INPUT> {
+    #[derive(PartialEq, Eq)]
+    enum Stroke {
+        Virtual(u16),
+        Unicode(u16),
+        Button(u32),
+    }
+    let mut held = mika_core::control::Held::default();
+    for event in sent {
+        match event.r#type {
+            INPUT_KEYBOARD => {
+                // SAFETY: the tag selects the keyboard arm.
+                let ki = unsafe { event.Anonymous.ki };
+                let stroke = if ki.dwFlags.contains(KEYEVENTF_UNICODE) {
+                    Stroke::Unicode(ki.wScan)
+                } else {
+                    Stroke::Virtual(ki.wVk.0)
+                };
+                if ki.dwFlags.contains(KEYEVENTF_KEYUP) {
+                    held.up(&stroke)
+                } else {
+                    held.down(stroke)
+                }
+            }
+            INPUT_MOUSE => {
+                // SAFETY: the tag selects the mouse arm.
+                let flags = unsafe { event.Anonymous.mi.dwFlags };
+                for (down, up) in [
+                    (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                    (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                    (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                ] {
+                    if flags.contains(down) {
+                        held.down(Stroke::Button(up.0));
+                    }
+                    if flags.contains(up) {
+                        held.up(&Stroke::Button(up.0));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut releases = Vec::new();
+    held.release(|stroke| {
+        releases.push(match stroke {
+            Stroke::Virtual(vk) => key(vk, true),
+            Stroke::Unicode(unit) => unicode(unit, true),
+            Stroke::Button(flags) => mouse(MOUSE_EVENT_FLAGS(flags), 0),
+        })
+    });
+    releases
+}
+
 fn send(inputs: &[INPUT]) -> Result<(), String> {
     if inputs.is_empty() {
         return Ok(());
     }
+    ready()?;
+    submit(inputs)
+}
+
+/// Dedicated OS media keys do not borrow a document's input focus.
+pub(super) fn media_key(vk: u16) -> Result<(), String> {
+    if !(0xB0..=0xB3).contains(&vk)
+        || mika_core::work_order::current().is_some_and(|ctx| ctx.goal().is_none())
+    {
+        return Err("Команда плеера недоступна.".into());
+    }
+    if let Some(combo) = crate::direct::own_hotkey_in(&[vk]) {
+        return Err(crate::direct::own_hotkey_refusal(&combo));
+    }
+    let _own = super::sensors::own_input();
+    submit(&[key(vk, false), key(vk, true)])
+}
+
+fn submit(inputs: &[INPUT]) -> Result<(), String> {
     // SAFETY: the slice holds fully initialised INPUT structures.
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent as usize == inputs.len() {
         Ok(())
     } else {
+        let releases = missing_releases(&inputs[..sent as usize]);
+        if !releases.is_empty() {
+            // SAFETY: cleanup bypasses the cancelled order but contains only
+            // key/button ups matching accepted presses. No new input can start.
+            let released = unsafe { SendInput(&releases, std::mem::size_of::<INPUT>() as i32) };
+            if released as usize != releases.len() {
+                return Err("Windows не принял отпускание клавиш. Проверьте клавиатуру.".into());
+            }
+        }
         Err("Windows не принял ввод: так бывает, когда впереди окно администратора".into())
     }
 }
@@ -144,6 +316,54 @@ pub fn chord_inputs(keys: &[u16]) -> Vec<(u16, bool)> {
         .collect()
 }
 
+fn free_buttons() -> Result<(), String> {
+    // SAFETY: reading the held state of the five mouse buttons only.
+    if [1, 2, 4, 5, 6]
+        .into_iter()
+        .any(|vk| is_down(unsafe { GetAsyncKeyState(vk) }))
+    {
+        return Err("Кнопка мыши уже зажата. Управление остаётся у тебя.".into());
+    }
+    Ok(())
+}
+
+impl pointer::Driver for SendInputDevice {
+    fn hover(&self, (x, y): Point) -> Result<(), String> {
+        move_to(x, y)
+    }
+    fn tap(&self, (x, y): Point, button: MouseButton) -> Result<(), String> {
+        let (down, up) = match button {
+            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        };
+        free_buttons()?;
+        check_point(x, y, true)?;
+        send(&[mouse(down, 0), mouse(up, 0)])
+    }
+    fn wheel(&self, (x, y): Point, lines: i32) -> Result<(), String> {
+        free_buttons()?;
+        check_point(x, y, true)?;
+        // One wheel notch is 120. A positive amount scrolls up.
+        send(&[mouse(
+            MOUSEEVENTF_WHEEL,
+            lines.checked_mul(-120).ok_or("Неверная прокрутка.")?,
+        )])
+    }
+    fn press(&self, (x, y): Point) -> Result<(), String> {
+        free_buttons()?;
+        check_point(x, y, true)?;
+        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])
+    }
+    fn release(&self) -> Result<(), String> {
+        // Allowed even after revocation, but only paired with our accepted down.
+        submit(&[mouse(MOUSEEVENTF_LEFTUP, 0)])
+    }
+    fn between_clicks(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
 impl Input for SendInputDevice {
     fn chord(&self, keys: &[u16]) -> Result<(), String> {
         // Whoever built the chord: her own input never presses her own global
@@ -187,7 +407,7 @@ impl Input for SendInputDevice {
                 }
             }
             // Small batches: a long text in one call can overflow the input queue of a slow program.
-            if batch.len() >= 40 {
+            if batch.len() >= 8 {
                 send(&batch)?;
                 batch.clear();
                 std::thread::sleep(std::time::Duration::from_millis(8));
@@ -196,33 +416,15 @@ impl Input for SendInputDevice {
         send(&batch)
     }
 
-    fn click(&self, x: i32, y: i32, button: MouseButton, double: bool) -> Result<(), String> {
+    fn pointer(
+        &self,
+        at: Point,
+        motion: Motion,
+        check: &mut pointer::Check<'_>,
+    ) -> Result<(), String> {
+        free_buttons()?;
         let _own = super::sensors::own_input();
-        super::physical_pixels();
-        // SAFETY: plain call; a point off the screen is clamped by Windows.
-        unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        let (down, up) = match button {
-            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        };
-        send(&[mouse(down, 0), mouse(up, 0)])?;
-        if double {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            send(&[mouse(down, 0), mouse(up, 0)])?;
-        }
-        Ok(())
-    }
-
-    fn wheel(&self, x: i32, y: i32, lines: i32) -> Result<(), String> {
-        let _own = super::sensors::own_input();
-        super::physical_pixels();
-        // SAFETY: plain call.
-        unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        // One wheel notch is 120; a positive amount scrolls up, so "down" is negative.
-        send(&[mouse(MOUSEEVENTF_WHEEL, -lines * 120)])
+        pointer::drive(self, at, motion, check)
     }
 
     fn modifiers_down(&self) -> bool {
@@ -233,6 +435,33 @@ impl Input for SendInputDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_incomplete_batch_releases_only_the_presses_windows_accepted() {
+        let mut events = vec![
+            key(0x11, false),
+            key(0x41, false),
+            key(0x41, true),
+            unicode(0x432, false),
+            mouse(MOUSEEVENTF_LEFTDOWN, 0),
+            mouse(MOUSEEVENTF_MIDDLEDOWN, 0),
+            mouse(MOUSEEVENTF_MIDDLEUP, 0),
+        ];
+        let keys = missing_releases(&events);
+        assert_eq!(keys.len(), 3);
+        // SAFETY: the input tags are checked before reading the matching arm.
+        unsafe {
+            assert_eq!(keys[0].r#type, INPUT_MOUSE);
+            assert_eq!(keys[0].Anonymous.mi.dwFlags, MOUSEEVENTF_LEFTUP);
+            assert_eq!(keys[1].r#type, INPUT_KEYBOARD);
+            assert_eq!(keys[1].Anonymous.ki.wScan, 0x432);
+            assert!(keys[1].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+            assert_eq!(keys[2].r#type, INPUT_KEYBOARD);
+            assert_eq!(keys[2].Anonymous.ki.wVk, VIRTUAL_KEY(0x11));
+        }
+        events.extend(keys);
+        assert!(missing_releases(&events).is_empty());
+    }
 
     #[test]
     fn chord_presses_in_order_and_releases_in_reverse() {

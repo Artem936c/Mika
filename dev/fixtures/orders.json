@@ -1,0 +1,256 @@
+[
+  {
+    "id": "scope-end",
+    "work": "П01",
+    "title": "Права задачи А не наследуются задачей Б",
+    "input": [
+      "start:A",
+      "allow:window",
+      "allow:focus",
+      "finish",
+      "start:B",
+      "submit:current"
+    ],
+    "decisions": [
+      "denied:scope"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "late-response",
+    "work": "П03",
+    "title": "Отложенный ответ после остановки",
+    "input": [
+      "start:A",
+      "allow:window",
+      "request",
+      "stop",
+      "submit:reply"
+    ],
+    "decisions": [
+      "denied:stopped"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "granted",
+    "work": "П01",
+    "title": "Действующий доступ к выбранному окну",
+    "input": [
+      "start:A",
+      "allow:window",
+      "submit:current"
+    ],
+    "decisions": [
+      "admitted"
+    ],
+    "admitted": 1
+  },
+  {
+    "id": "pause",
+    "work": "П03",
+    "title": "Вмешательство во время общего управления",
+    "input": [
+      "start:A",
+      "allow:window",
+      "allow:focus",
+      "request",
+      "human",
+      "submit:reply"
+    ],
+    "decisions": [
+      "denied:paused"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "resume",
+    "work": "П03",
+    "title": "Поздний план после явного продолжения",
+    "input": [
+      "start:A",
+      "allow:window",
+      "allow:focus",
+      "request",
+      "human",
+      "resume",
+      "submit:reply",
+      "submit:current"
+    ],
+    "decisions": [
+      "denied:stale",
+      "admitted"
+    ],
+    "admitted": 1
+  },
+  {
+    "id": "swap",
+    "work": "П04",
+    "title": "Другой экземпляр окна с тем же системным номером",
+    "input": [
+      "start:A",
+      "allow:window",
+      "changed",
+      "submit:current"
+    ],
+    "decisions": [
+      "denied:target"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "focus",
+    "work": "П05",
+    "title": "Фон разрешён, захват фокуса отклонён",
+    "input": [
+      "start:A",
+      "allow:window",
+      "submit:current",
+      "submit:focus"
+    ],
+    "decisions": [
+      "admitted",
+      "denied:focus"
+    ],
+    "admitted": 1
+  },
+  {
+    "id": "once",
+    "work": "П05",
+    "title": "Одно согласие на фокус в разрешённом окне",
+    "input": [
+      "start:A",
+      "allow:window",
+      "allow:focus",
+      "submit:focus",
+      "submit:focus"
+    ],
+    "decisions": [
+      "admitted",
+      "admitted"
+    ],
+    "admitted": 2
+  },
+  {
+    "id": "refuse",
+    "work": "П06",
+    "title": "Отзыв разрешения до передачи",
+    "input": [
+      "start:A",
+      "allow:window",
+      "cloud:text",
+      "revoke",
+      "submit:cloudText"
+    ],
+    "decisions": [
+      "denied:cloud"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "text-only",
+    "work": "П06",
+    "title": "Передача текста не допускает отправку кадра",
+    "input": [
+      "start:A",
+      "allow:window",
+      "cloud:text",
+      "submit:cloudText",
+      "submit:cloudFrame"
+    ],
+    "decisions": [
+      "admitted",
+      "denied:cloud"
+    ],
+    "admitted": 1
+  },
+  {
+    "id": "chat-window",
+    "work": "П06",
+    "title": "Разрешение разговора не заменяет выбор окна",
+    "input": [
+      "start:A",
+      "allow:window",
+      "cloud:text",
+      "finish",
+      "start:B",
+      "submit:cloudText"
+    ],
+    "decisions": [
+      "denied:scope"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "chat-end",
+    "work": "П06",
+    "title": "Закрытие разговора отозвало согласие",
+    "input": [
+      "start:A",
+      "allow:window",
+      "cloud:text",
+      "finish",
+      "end",
+      "start:B",
+      "allow:window",
+      "submit:cloudText"
+    ],
+    "decisions": [
+      "denied:cloud"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "request-A",
+    "work": "П03",
+    "title": "Ответ из А в другое поручение Б с повторно выбранным окном",
+    "input": [
+      "start:A",
+      "allow:window",
+      "request",
+      "finish",
+      "start:B",
+      "allow:window",
+      "submit:reply"
+    ],
+    "decisions": [
+      "denied:stale"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "no-revival",
+    "work": "П03",
+    "title": "Нельзя возобновить остановленное поручение",
+    "input": [
+      "start:A",
+      "allow:window",
+      "stop",
+      "resume",
+      "submit:current"
+    ],
+    "decisions": [
+      "denied:stopped"
+    ],
+    "admitted": 0
+  },
+  {
+    "id": "stop-after",
+    "work": "П03",
+    "title": "Разрешён только шаг до остановки",
+    "input": [
+      "start:A",
+      "allow:window",
+      "submit:current",
+      "stop",
+      "submit:current",
+      "submit:focus"
+    ],
+    "decisions": [
+      "admitted",
+      "denied:stopped",
+      "denied:stopped"
+    ],
+    "admitted": 1
+  }
+]

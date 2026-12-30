@@ -28,10 +28,12 @@
     manifest_url: string;
     /// What an empty address means: the project's releases.
     default_url?: string;
+    automatic_checks_allowed: boolean;
     check_at_start: boolean;
     available: { version: string; notes: string } | null;
   }
   let upd = $state<UpdateInfo | null>(null);
+  let noChannel = $derived(upd?.default_url === '' && !upd?.manifest_url.trim());
   let updNote = $state('');
   let updBusy = $state(false);
   let sureInstall = $state(false);
@@ -158,13 +160,26 @@
 
   {#if upd}
     <div class="report">
-      <p>{t('general.update_sub', { version: upd.current })}</p>
-      <input class="fld" bind:value={upd.manifest_url} placeholder={upd.default_url ?? 'https://…/mika-update.json'} spellcheck="false" />
+      <p>{t(upd.default_url === '' ? 'general.version_dev' : 'general.update_sub', { version: upd.current })}</p>
+      {#if !upd.automatic_checks_allowed}
+        <p>{t('general.update_rc')}</p>
+      {:else if upd.default_url === ''}
+        <p>{t('general.update_dev')}</p>
+      {/if}
+      <input class="fld" bind:value={upd.manifest_url} placeholder={upd.default_url || 'https://…/mika-update.json'}
+        disabled={updBusy} spellcheck="false" oninput={() => {
+          if (upd) upd.available = null;
+          sureInstall = false;
+          updNote = '';
+        }} onchange={() => {
+          if (upd && noChannel) upd.check_at_start = false;
+          void saveUpdate();
+        }} />
       <label class="chk">
-        <input type="checkbox" bind:checked={upd.check_at_start} onchange={saveUpdate} />{t('general.update_at_start')}
+        <input type="checkbox" bind:checked={upd.check_at_start} disabled={!upd.automatic_checks_allowed || noChannel || updBusy} onchange={saveUpdate} />{t('general.update_at_start')}
       </label>
       <div class="acts">
-        <button class="bt" onclick={checkUpdate} disabled={updBusy}>{t('general.update_check')}</button>
+        <button class="bt" onclick={checkUpdate} disabled={noChannel || updBusy}>{t('general.update_check')}</button>
         {#if upd.available}
           <button class="bt pri" onclick={installUpdate} disabled={updBusy}>
             {t(sureInstall ? 'general.update_sure' : 'general.update_install', { version: upd.available.version })}

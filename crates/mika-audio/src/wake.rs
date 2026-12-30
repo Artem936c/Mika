@@ -82,6 +82,8 @@ fn command_phrases() -> impl Iterator<Item = &'static str> {
         .chain(STOP_PHRASES.iter())
         .chain(SLEEP_WORDS.iter())
         .chain(SLEEP_PHRASES.iter())
+        .chain(mika_core::conversation::INTERRUPTS.iter())
+        .chain(["закончи разговор", "заверши разговор"].iter())
         .copied()
 }
 
@@ -123,6 +125,8 @@ pub fn hotwords(name: &str) -> Vec<String> {
 pub enum HeardKind {
     /// The name: listen to the user.
     Name,
+    Interrupt,
+    EndDialog,
     /// A stop word without the name: stop everything.
     Stop,
     /// A phrase of sleep words and nothing else: go to sleep (decision 0050).
@@ -137,6 +141,10 @@ pub fn heard_kind(heard: &str, name: &str) -> Option<HeardKind> {
         Some(HeardKind::Name)
     } else if stop_word(heard).is_some() {
         Some(HeardKind::Stop)
+    } else if mika_core::conversation::interrupt_word(heard) {
+        Some(HeardKind::Interrupt)
+    } else if mika_core::conversation::is_end(heard) {
+        Some(HeardKind::EndDialog)
     } else if only_sleep_words(heard) {
         Some(HeardKind::Sleep)
     } else {
@@ -192,8 +200,12 @@ impl Spotter {
             Some(HeardKind::Stop) if !ended && mika_core::pause::may_be_stop_phrase(text) => {
                 self.wait(block, text)
             }
-            Some(HeardKind::Sleep) if !ended => self.wait(block, text),
-            Some(HeardKind::Stop | HeardKind::Sleep) => {
+            Some(HeardKind::Interrupt | HeardKind::EndDialog | HeardKind::Sleep) if !ended => {
+                self.wait(block, text)
+            }
+            Some(
+                HeardKind::Stop | HeardKind::Sleep | HeardKind::Interrupt | HeardKind::EndDialog,
+            ) => {
                 self.pending = None;
                 Some(text.to_string())
             }

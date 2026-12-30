@@ -73,7 +73,9 @@ impl RdpOpenTool {
         let lower = t.to_lowercase();
         if let Some(file) = self.source.rdp_files().into_iter().find(|p| {
             p.file_stem()
-                .is_some_and(|s| s.to_string_lossy().to_lowercase() == lower)
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.rsplit(['/', '\\']).next())
+                .is_some_and(|name| name.to_lowercase() == lower)
                 || p.display().to_string().to_lowercase() == lower
         }) {
             return Ok(format!("\"{}\"", file.display()));

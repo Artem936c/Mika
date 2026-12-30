@@ -7,9 +7,11 @@ use mika_core::llm::{LlmChunk, LlmError, LlmProvider, LlmRequest, LlmStream, Rol
 use mika_core::secrets::Secret;
 use serde_json::{json, Value};
 
-use crate::common::{client, send, sse_stream, Step};
+use crate::common::{model_client, send, sse_stream, Step};
+use crate::consent::{model_needs, Transfer};
 use crate::metering::{request_kind, StreamMeter};
 use crate::trace::RequestLog;
+use mika_core::disclosure::Disclosure;
 
 pub const API_VERSION: &str = "2023-06-01";
 pub const MAX_TOKENS: u32 = 4096;
@@ -19,15 +21,21 @@ pub struct AnthropicProvider {
     model: String,
     key: Option<Secret>,
     http: reqwest::Client,
+    disclosure: Disclosure,
 }
 
 impl AnthropicProvider {
+    pub fn with_disclosure(mut self, disclosure: Disclosure) -> Self {
+        self.disclosure = disclosure;
+        self
+    }
     pub fn new(base_url: String, model: String, api_key: Option<Secret>) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
             key: api_key.filter(|k| !k.is_empty()),
-            http: client(),
+            http: model_client(),
+            disclosure: Disclosure::default(),
         }
     }
 }
@@ -115,7 +123,19 @@ impl LlmProvider for AnthropicProvider {
         "anthropic"
     }
 
+    fn remote(&self) -> bool {
+        crate::consent::is_remote(&self.base_url)
+    }
+
     async fn stream(&self, req: LlmRequest) -> Result<LlmStream, LlmError> {
+        let permit = Transfer::authorize(
+            &self.disclosure,
+            &self.base_url,
+            self.name(),
+            model_needs(&req),
+        )
+        .await
+        .map_err(LlmError::NotConfigured)?;
         let mut http = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
@@ -132,7 +152,7 @@ impl LlmProvider for AnthropicProvider {
             request_kind(&req),
             &req,
         );
-        let resp = match send(http, self.key.as_ref()).await {
+        let resp = match send(&permit, http, self.key.as_ref()).await {
             Ok(resp) => resp,
             Err(e) => {
                 log.failed(&e);
@@ -145,6 +165,7 @@ impl LlmProvider for AnthropicProvider {
         // Counts the request once, when the stream is over or dropped (decision 0028).
         let mut meter = StreamMeter::new(request_kind(&req), &self.base_url, &self.model, false);
         Ok(sse_stream(
+            permit,
             resp,
             self.key.clone(),
             log,

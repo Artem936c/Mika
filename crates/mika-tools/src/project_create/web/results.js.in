@@ -1,0 +1,78 @@
+"use strict";
+const ENABLE_FILTER = @@FILTER@@;
+const recordings = @@CASES@@;
+
+function firstStop(events, corrected) {
+  let prior = null;
+  let held = false;
+  for (const token of events.split(" ")) {
+    if (token[0] === "U") held = false;
+    if (token[0] !== "D" || (held && corrected)) continue;
+    held = true;
+    const ms = Number(token.slice(1));
+    if (prior !== null && ms >= prior && ms - prior <= 600) return ms;
+    prior = ms;
+  }
+  return -1;
+}
+
+function results(view) {
+  return view === "empty" ? [] : recordings.map((sample) => {
+    const actual = firstStop(sample.events, view === "after");
+    return { ...sample, actual, failed: actual !== sample.expected };
+  });
+}
+
+function visible(rows, errors) {
+  return ENABLE_FILTER && errors ? rows.filter(row => row.failed) : rows;
+}
+
+function mount() {
+  const element = id => document.getElementById(id);
+  const ru = document.documentElement.lang === "ru";
+  const label = (ruText, enText) => ru ? ruText : enText;
+  let errors = false;
+  element("filters").hidden = !ENABLE_FILTER;
+
+  function draw() {
+    const view = element("view").value;
+    const rows = results(view);
+    const shown = visible(rows, errors);
+    const failed = rows.filter(row => row.failed).length;
+    const passed = rows.length - failed;
+    const percent = rows.length ? Math.round(100 * passed / rows.length) : 0;
+    element("ratio").textContent = rows.length ? percent + "%" : "—";
+    element("ratio").parentElement.style.setProperty("--ratio", percent + "%");
+    element("passed").textContent = String(passed);
+    element("failed").textContent = String(failed);
+    element("total").textContent = String(rows.length);
+    element("all").setAttribute("aria-pressed", String(!errors));
+    element("errors").setAttribute("aria-pressed", String(errors));
+    element("count").textContent = label("Показано ", "Showing ") + shown.length + " / " + rows.length;
+    const empty = element("empty");
+    empty.hidden = shown.length > 0;
+    empty.textContent = rows.length ? empty.dataset.clean : empty.dataset.none;
+    const list = element("rows");
+    list.replaceChildren();
+    for (const row of shown) {
+      const item = document.createElement("li");
+      const name = document.createElement("strong");
+      name.textContent = row.id.replaceAll("_", " ") + (view === "long" ? " / " + row.id.repeat(6) : "");
+      const recording = document.createElement("code");
+      recording.textContent = row.events || "∅";
+      const state = document.createElement("small");
+      state.className = row.failed ? "failure" : "pass";
+      state.textContent = row.failed ? label("Ошибка", "Failed") + " · " + row.actual + " → " + row.expected
+                                    : label("Пройден", "Passed");
+      item.append(name, recording, state);
+      list.append(item);
+    }
+  }
+  element("view").addEventListener("change", draw);
+  element("all").addEventListener("click", () => { errors = false; draw(); });
+  element("errors").addEventListener("click", () => { errors = true; draw(); });
+  draw();
+}
+
+if (typeof module !== "undefined") module.exports = { firstStop, results, visible, ENABLE_FILTER };
+if (typeof document !== "undefined") mount();

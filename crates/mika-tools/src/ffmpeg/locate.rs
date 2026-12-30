@@ -3,9 +3,13 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::Duration;
 
-use super::{FfmpegPaths, FfmpegSource, FfmpegStatus, FfmpegVersion};
+#[cfg(any(windows, test))]
+use super::FfmpegVersion;
+use super::{FfmpegPaths, FfmpegSource, FfmpegStatus};
+#[cfg(windows)]
 use crate::sys::Runner;
 
 const FFMPEG: &str = "ffmpeg.exe";
@@ -79,6 +83,7 @@ fn pair_in(dir: &Path, source: FfmpegSource) -> Option<FfmpegPaths> {
 }
 
 /// Version and licence of the build: runs `ffmpeg -version`, up to 10 s.
+#[cfg(windows)]
 pub fn version(paths: &FfmpegPaths) -> Result<FfmpegVersion, String> {
     let out = crate::win::ProcessRunner.run_blocking(
         &paths.ffmpeg.to_string_lossy(),
@@ -92,6 +97,7 @@ pub fn version(paths: &FfmpegPaths) -> Result<FfmpegVersion, String> {
 }
 
 /// `ffmpeg version n9.0.2-… Copyright …` and the `configuration:` line.
+#[cfg(any(windows, test))]
 pub(crate) fn parse_version(text: &str) -> Option<FfmpegVersion> {
     let first = text.lines().find(|l| !l.trim().is_empty())?;
     let version = first
@@ -122,6 +128,10 @@ pub(crate) fn file_key(path: &Path) -> Option<(String, u64, std::time::SystemTim
 
 /// The folder of a file, for a check that it exists.
 pub(crate) fn folder_of(path: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    if let Some((dir, _)) = path.to_string_lossy().rsplit_once('\\') {
+        return PathBuf::from(dir);
+    }
     path.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 

@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -170,6 +170,12 @@ pub fn audio_mime(bytes: &[u8]) -> &'static str {
 
 impl WindowsVoice {
     pub fn new() -> Self {
+        Self::with_level(Arc::new(AtomicU8::new(100)))
+    }
+
+    /// Changes only the MediaPlayer used by this voice. Keep microphone
+    /// gain, encoded voice notes and the Windows mixer untouched.
+    pub fn with_level(level: Arc<AtomicU8>) -> Self {
         let (tx, rx) = mpsc::channel();
         let generation = Arc::new(AtomicU64::new(0));
         let seen = generation.clone();
@@ -183,7 +189,7 @@ impl WindowsVoice {
         let queue = pending.clone();
         std::thread::Builder::new()
             .name("voice".into())
-            .spawn(move || worker(rx, seen, watching, mouth, ahead, queue))
+            .spawn(move || worker(rx, seen, watching, mouth, ahead, queue, level))
             .expect("spawn voice thread");
         Self {
             tx: Mutex::new(tx),
@@ -240,7 +246,49 @@ pub fn pick_for<'a>(
         .find(|v| v.language.to_lowercase().starts_with(language))
 }
 
+/// Synthesize into memory only. No live device, output loopback or microphone
+/// participates in a personal voice note.
+pub fn note_wav(text: &str, voice: &str, rate: f32) -> Result<Vec<u8>, String> {
+    // SAFETY: balance each successful initialization on this worker thread.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(|e| e.to_string())?;
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: all the WinRT objects below have been dropped first.
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+    let _apartment = Apartment;
+    let voices = all_voices().map_err(|e| e.to_string())?;
+    let infos = voices.iter().filter_map(info).collect::<Vec<_>>();
+    let chosen = pick(&infos, voice).ok_or("Нет подходящего голоса Windows")?;
+    if !voice.trim().is_empty() && chosen.name != voice.trim() {
+        return Err("Выбранный голос Windows недоступен".into());
+    }
+    let voice = voices
+        .iter()
+        .find(|v| v.DisplayName().is_ok_and(|n| n == chosen.name.as_str()))
+        .ok_or("Голос Windows недоступен")?;
+    let make = || -> windows::core::Result<Vec<u8>> {
+        let synth = SpeechSynthesizer::new()?;
+        synth.SetVoice(voice)?;
+        synth
+            .Options()?
+            .SetSpeakingRate(rate.clamp(0.5, 2.0) as f64)?;
+        let sound = synth
+            .SynthesizeTextToStreamAsync(&HSTRING::from(text))?
+            .join()?;
+        read_all(&sound.cast()?)
+    };
+    make().map_err(|e| e.to_string())
+}
+
 struct Engine {
+    level: Arc<AtomicU8>,
     synth: SpeechSynthesizer,
     player: MediaPlayer,
     ended: mpsc::Receiver<()>,
@@ -249,7 +297,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn new() -> windows::core::Result<Self> {
+    fn new(level: Arc<AtomicU8>) -> windows::core::Result<Self> {
         let synth = SpeechSynthesizer::new()?;
         let player = MediaPlayer::new()?;
         // Speech is not "media": keep it out of the system media controls, so the
@@ -266,6 +314,7 @@ impl Engine {
             Ok(())
         }))?;
         Ok(Self {
+            level,
             synth,
             player,
             ended,
@@ -371,7 +420,15 @@ impl Engine {
     ) -> windows::core::Result<()> {
         // Signals left over from a sentence that was cut short.
         while self.ended.try_recv().is_ok() {}
+        let level = self.level.load(Ordering::Acquire);
+        if stopped() || level == 0 {
+            return Ok(());
+        }
+        self.player.SetVolume(f64::from(level.min(100)) / 100.)?;
         self.player.SetSource(source)?;
+        if stopped() {
+            return Ok(());
+        }
         let sink = lips.lock().clone();
         self.player.Play()?;
         let started = std::time::Instant::now();
@@ -578,6 +635,7 @@ fn worker(
     lips: Lips,
     prefetch: Arc<Prefetch>,
     pending: Arc<AtomicUsize>,
+    level: Arc<AtomicU8>,
 ) {
     // SAFETY: COM is initialised for this thread, which lives as long as the channel.
     unsafe {
@@ -596,7 +654,7 @@ fn worker(
             other => other,
         };
         if engine.is_none() {
-            match Engine::new() {
+            match Engine::new(level.clone()) {
                 Ok(mut e) => {
                     if let Err(err) = e.configure(&settings.0, settings.1) {
                         log::warn!("voice settings not applied: {}", err.message());

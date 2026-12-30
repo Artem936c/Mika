@@ -45,7 +45,9 @@ pub use convert::{AvConvertTool, VideoCompressTool};
 pub use edit::{AvCutTool, AvJoinTool, AvSpeedTool, VideoGifTool, VideoRotateTool};
 pub use folder::AvFolderTool;
 pub use info::AvInfoTool;
-pub use locate::{locate, locate_in, status, version};
+#[cfg(windows)]
+pub use locate::version;
+pub use locate::{locate, locate_in, status};
 pub use probe::{AudioStream, MediaInfo, VideoStream};
 pub use record::{ScreenRecordStopTool, ScreenRecordTool};
 pub use understand::{AvTranscribeTool, VideoDescribeTool};
@@ -704,7 +706,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod live {
     //! Every tool that needs no provider, on files FFmpeg makes itself.
     //! `cargo test -p mika-tools live_ffmpeg_ops -- --ignored --nocapture`;

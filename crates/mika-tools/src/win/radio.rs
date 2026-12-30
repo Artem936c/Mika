@@ -40,6 +40,7 @@ impl Radios for WinRadios {
             let radio = find(kind)
                 .map_err(message)?
                 .ok_or("на этом компьютере нет такого радиомодуля")?;
+            crate::devices::ensure_control()?;
             let access = Radio::RequestAccessAsync()
                 .and_then(|a| a.join())
                 .map_err(message)?;
@@ -47,6 +48,7 @@ impl Radios for WinRadios {
                 return Err("Windows запретил приложению переключать радиомодули: проверь «Параметры → Конфиденциальность → Радиомодули»".into());
             }
             let state = if on { RadioState::On } else { RadioState::Off };
+            crate::devices::ensure_control()?;
             let result = radio
                 .SetStateAsync(state)
                 .and_then(|a| a.join())

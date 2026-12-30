@@ -1,7 +1,7 @@
 use windows::core::PCWSTR;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
 
 use super::{wide, with_com};
 use crate::sys::Launcher;
@@ -12,11 +12,19 @@ impl Launcher for ShellLauncher {
     fn open(&self, target: &str, args: Option<&str>) -> Result<(), String> {
         let target = target.to_string();
         let args = args.map(str::to_string);
+        let order = mika_core::work_order::current();
         with_com(
             COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
             move || {
                 let file = wide(&target);
                 let params = args.as_deref().map(wide);
+                let show = match &order {
+                    Some(ctx) if ctx.goal().is_none() => {
+                        return Err("Поручение остановлено.".into())
+                    }
+                    Some(_) => SW_SHOWNOACTIVATE,
+                    None => SW_SHOWNORMAL,
+                };
                 // SAFETY: all strings live until the call returns.
                 let code = unsafe {
                     ShellExecuteW(
@@ -28,7 +36,7 @@ impl Launcher for ShellLauncher {
                             .map(|p| PCWSTR(p.as_ptr()))
                             .unwrap_or(PCWSTR::null()),
                         PCWSTR::null(),
-                        SW_SHOWNORMAL,
+                        show,
                     )
                 };
                 // Values above 32 mean success.

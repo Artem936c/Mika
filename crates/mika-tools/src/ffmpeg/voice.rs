@@ -138,7 +138,17 @@ pub(crate) fn wav16k_args(input: &Path, demuxer: &str, out: &Path) -> Vec<String
 pub(crate) fn ogg_opus_args(input: &Path, demuxer: &str, out: &Path) -> Vec<String> {
     Cmd::new()
         .input_as(demuxer, &[], input)
+        // A note needs only the first audio stream. FFmpeg otherwise copies
+        // tags such as the original title, author and comment into OpusTags.
         .args(&s(&[
+            "-map",
+            "0:a:0",
+            "-map_metadata",
+            "-1",
+            "-map_metadata:s",
+            "-1",
+            "-map_chapters",
+            "-1",
             "-vn",
             "-sn",
             "-dn",
@@ -155,6 +165,9 @@ pub(crate) fn ogg_opus_args(input: &Path, demuxer: &str, out: &Path) -> Vec<Stri
         ]))
         .output(out)
 }
+
+#[cfg(test)]
+mod note_probe;
 
 #[cfg(test)]
 mod tests {
@@ -215,7 +228,7 @@ mod tests {
     fn a_voice_message_is_mono_opus_in_ogg() {
         assert_eq!(
             ogg_opus_args(p("C:\\T\\in.wav"), "wav", p("C:\\T\\out.ogg")).join(" "),
-            format!("{PREFIX} -format_whitelist wav -protocol_whitelist file -i file:C:\\T\\in.wav -vn -sn -dn -ac 1 -ar 48000 -c:a libopus -b:a 32k -application voip -n file:C:\\T\\out.ogg")
+            format!("{PREFIX} -format_whitelist wav -protocol_whitelist file -i file:C:\\T\\in.wav -map 0:a:0 -map_metadata -1 -map_metadata:s -1 -map_chapters -1 -vn -sn -dn -ac 1 -ar 48000 -c:a libopus -b:a 32k -application voip -n file:C:\\T\\out.ogg")
         );
     }
 

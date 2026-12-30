@@ -1,0 +1,14 @@
+TDLib 1.8.72 and the Windows x64 NuGet package
+https://github.com/tdlib/td
+https://github.com/ForNeVeR/tdlib.native
+Copyright 2018-2026 TDLib authors and tdlib.native contributors.
+See TDLib-BSL-1.0.txt.
+
+OpenSSL 3.5.10
+Copyright 1998-2026 The OpenSSL Project Authors.
+Copyright 1995-1998 Eric A. Young, Tim J. Hudson.
+See OpenSSL-Apache-2.0.txt.
+
+zlib 1.4
+Copyright 1995-2026 Jean-loup Gailly and Mark Adler.
+See zlib.txt.

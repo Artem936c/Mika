@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::with_com;
 use super::wnd::{process_id, top_level};
-use crate::sys::{OcrWord, Screen, Shot};
+use crate::sys::{OcrWord, Rect, Screen, Shot};
 
 pub struct GdiScreen;
 
@@ -255,6 +255,7 @@ fn grab(
     window: Option<u64>,
     max_side: u32,
     from_screen: bool,
+    fragment: Option<(Rect, Rect)>,
 ) -> Result<(Vec<u8>, u32, u32, f32, (i32, i32)), String> {
     super::physical_pixels();
     // SAFETY: GDI calls on handles owned by `Gdi`; buffers outlive the calls that fill them.
@@ -278,6 +279,25 @@ fn grab(
         };
         if width <= 0 || height <= 0 {
             return Err("нечего снимать: у окна нет размера".into());
+        }
+        if let Some((surface, part)) = fragment {
+            if from_screen
+                || hwnd.is_none()
+                || max_side != 0
+                || (surface.x, surface.y) != origin
+                || (surface.w, surface.h) != (width, height)
+                || crate::observation::clip(
+                    part,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: width,
+                        h: height,
+                    },
+                ) != Some(part)
+            {
+                return Err("Область окна изменилась".into());
+            }
         }
         let screen = GetDC(None);
         if screen.is_invalid() {
@@ -303,6 +323,11 @@ fn grab(
             && hwnd.is_some_and(|h| {
                 PrintWindow(h, full_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
             });
+        if !printed && !from_screen && hwnd.is_some() {
+            // Copying the desktop here could include another app covering the target.
+            let _ = SelectObject(full_dc, old_full);
+            return Err("Не удалось получить отдельный снимок выбранного окна.".into());
+        }
         let mut shown = Vec::new();
         if !printed {
             let hidden = from_screen.then(OwnWindowsHidden::new);
@@ -323,8 +348,11 @@ fn grab(
             .map_err(|_| "Windows не дал снять экран".to_string())?;
         }
 
-        let (out_w, out_h, factor) = fit(width, height, max_side);
-        let result = if factor > 1.0 {
+        // For a personal indicator keep the rest in GDI. Only the agreed
+        // rectangle crosses GetDIBits, the encoder and the local OCR boundary.
+        let (out_w, out_h, factor) =
+            fragment.map_or_else(|| fit(width, height, max_side), |(_, p)| (p.w, p.h, 1.0));
+        let result = if factor > 1.0 || fragment.is_some() {
             let small_dc = CreateCompatibleDC(Some(screen));
             gdi.dcs.push(small_dc);
             let small = CreateCompatibleBitmap(screen, out_w, out_h);
@@ -333,20 +361,39 @@ fn grab(
             }
             gdi.bitmaps.push(small);
             let old_small = SelectObject(small_dc, small.into());
-            SetStretchBltMode(small_dc, HALFTONE);
-            let _ = StretchBlt(
-                small_dc,
-                0,
-                0,
-                out_w,
-                out_h,
-                Some(full_dc),
-                0,
-                0,
-                width,
-                height,
-                SRCCOPY,
-            );
+            if let Some((_, part)) = fragment {
+                let ok = BitBlt(
+                    small_dc,
+                    0,
+                    0,
+                    out_w,
+                    out_h,
+                    Some(full_dc),
+                    part.x,
+                    part.y,
+                    SRCCOPY,
+                );
+                if ok.is_err() {
+                    SelectObject(small_dc, old_small);
+                    SelectObject(full_dc, old_full);
+                    return Err("Не удалось прочитать фрагмент".into());
+                }
+            } else {
+                SetStretchBltMode(small_dc, HALFTONE);
+                let _ = StretchBlt(
+                    small_dc,
+                    0,
+                    0,
+                    out_w,
+                    out_h,
+                    Some(full_dc),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SRCCOPY,
+                );
+            }
             SelectObject(small_dc, old_small);
             small
         } else {
@@ -377,7 +424,7 @@ fn grab(
             &mut info,
             DIB_RGB_COLORS,
         );
-        if rows == 0 {
+        if rows != out_h {
             return Err("Windows не отдал пиксели снимка".into());
         }
         let mut rgb = Vec::with_capacity(out_w as usize * out_h as usize * 3);
@@ -485,8 +532,12 @@ fn ocr_result(
 }
 
 impl Screen for GdiScreen {
+    fn fragment(&self, window: u64, surface: Rect, part: Rect) -> Result<Vec<u8>, String> {
+        let (rgb, width, height, _, _) = grab(Some(window), 0, false, Some((surface, part)))?;
+        encode_png(&rgb, width, height)
+    }
     fn capture(&self, window: Option<u64>, max_side: u32) -> Result<Shot, String> {
-        let (rgb, width, height, factor, origin) = grab(window, max_side, false)?;
+        let (rgb, width, height, factor, origin) = grab(window, max_side, false, None)?;
         Ok(Shot {
             png: encode_png(&rgb, width, height)?,
             width,
@@ -497,7 +548,7 @@ impl Screen for GdiScreen {
     }
 
     fn capture_visible(&self, window: u64, max_side: u32) -> Result<Shot, String> {
-        let (rgb, width, height, factor, origin) = grab(Some(window), max_side, true)?;
+        let (rgb, width, height, factor, origin) = grab(Some(window), max_side, true, None)?;
         Ok(Shot {
             png: encode_png(&rgb, width, height)?,
             width,

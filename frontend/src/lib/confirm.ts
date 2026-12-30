@@ -10,6 +10,7 @@ export interface Assessment {
   target: string;
   reason: string;
   scope: string;
+  permission?: 'window' | 'focus' | 'cloud' | 'inbox' | 'documents';
   /** A class of calls one "always" rule covers whole (decision 0044). */
   rule_class?: 'system_info';
 }
@@ -79,7 +80,7 @@ export function reducePending(p: Pending | null, event: unknown, now: number): P
       id: e.id,
       tool: e.tool,
       assessment: e.assessment,
-      allowAlways: e.allow_always === true && e.assessment.level !== 'high',
+      allowAlways: e.allow_always === true && !e.assessment.permission && e.assessment.level !== 'high',
       deadline: now + timeout * 1000,
     };
   }

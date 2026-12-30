@@ -71,6 +71,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  @container dialogue (max-width: 530px) {
+    .wx { align-items: stretch; flex-direction: column; gap: 10px; }
+    .f { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .f div { max-width: none; padding-inline: 6px; }
+    small { white-space: normal; overflow-wrap: anywhere; }
+  }
   .f b {
     display: block;
     font-size: 14px;

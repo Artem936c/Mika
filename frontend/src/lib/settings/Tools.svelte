@@ -120,6 +120,13 @@
     if (!error) note = t('island.saved');
   }
 
+  let labError = $state('');
+  async function openLab() {
+    labError = '';
+    try { await invoke('open_control_lab'); }
+    catch (e) { labError = String(e); }
+  }
+
   function setNotify(change: Partial<ToolSettings['notifications']>) {
     if (!s) return;
     const n = { ...s.notifications, ...change };
@@ -147,6 +154,12 @@
       onchange={(v) => run('set_screen_enabled', { value: v })}
     />
   </div>
+
+  <div class="acts">
+    <button class="bt" onclick={openLab}>{t('lab.entry')}</button>
+  </div>
+  <p class="hint">{t('lab.entry_detail')}</p>
+  {#if labError}<p class="err" role="alert">{labError}</p>{/if}
 
   <div class="lbl">{t('tools.notify')}</div>
   <div class="stack">

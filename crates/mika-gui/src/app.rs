@@ -8,12 +8,13 @@ use mika_core::agent::{system_prompt, Agent};
 use mika_core::commands::CommandStore;
 use mika_core::config::{mcp_token_key, Config, TtsEngine, TELEGRAM_SECRET_KEY};
 use mika_core::confirm::Confirmations;
+use mika_core::conversation::{self, Conversation, Recognition, SpeechEvent, TurnEffect};
 use mika_core::gate::Gate;
 use mika_core::llm::SpeechToText;
 use mika_core::memory::Memory;
 use mika_core::paths::{config_path, database_path};
 use mika_core::policy::{AuditLog, PolicyGate, RuleStore};
-use mika_core::schedule::{run_scheduler, ReminderStore};
+use mika_core::schedule::ReminderStore;
 use mika_core::secrets::{KeyringSecretStore, SecretStore};
 use mika_core::session::{Origin, Session};
 use mika_core::storage::Db;
@@ -202,7 +203,7 @@ fn save_line(
 }
 
 /// Writes the record of a save and remembers what is in the file now.
-fn note_save(now: &Config, saved: &Result<(), String>) {
+pub(crate) fn note_save(now: &Config, saved: &Result<(), String>) {
     let mut before = SAVED.lock();
     let (level, line) = save_line(before.as_ref(), now, saved);
     log::log!(target: "app", level, "{line}");
@@ -259,6 +260,16 @@ fn job_report(job: &mika_core::bgjobs::JobView) -> Option<JobReport> {
     let named = format!("{JOB_DATA} название — «{}»", note_data(title, NOTE_TITLE));
     let told = note_data(text, NOTE_TEXT);
     Some(match job.state {
+        JobState::Done if job.incomplete() => {
+            let counts = job.mark.as_ref().and_then(|m| m.counts)?;
+            let summary = tr("bgjob.incomplete")
+                .replace("{passed}", &counts.passed.to_string())
+                .replace("{total}", &counts.total.to_string());
+            JobReport {
+                note: format!("Фоновое задание №{id} выполнено частично. {named}. Итог — {told}"),
+                remark: Some((summary.clone(), summary)),
+            }
+        }
         JobState::Done => JobReport {
             note: format!("Фоновое задание №{id} закончено. {named}; итог — {told}"),
             remark: Some((
@@ -331,9 +342,25 @@ pub struct Ctx {
     pub voice: Arc<dyn Voice>,
     /// Mirrors `voice.speak_replies`.
     pub speaker: SpeakerSwitch,
+    pub(crate) profile_level: Arc<std::sync::atomic::AtomicU8>,
     pub mic: Arc<dyn Microphone>,
     /// The same microphone, for changing its device from the settings.
-    system_mic: Arc<mika_audio::SystemMicrophone>,
+    pub(crate) system_mic: Arc<mika_audio::SystemMicrophone>,
+    pub(crate) places: crate::places::Host,
+    pub(crate) readings: crate::live::Host,
+    pub(crate) inbox: crate::inbox::Host,
+    pub(crate) graph: crate::load::Host,
+    pub(crate) music: crate::player::Host,
+    pub(crate) games: mika_tools::game_session::Host,
+    pub(crate) routes: crate::task_routes::Routes,
+    pub(crate) papers: crate::papers::Host,
+    pub(crate) starts: crate::flow_starts::Host,
+    pub(crate) flow_runner: crate::flow_runner::Host,
+    pub(crate) demo: crate::demonstration::Host,
+    pub(crate) replay: mika_tools::replay::host::Host,
+    pub(crate) personal: crate::personal_widgets::Host,
+    pub(crate) fields: mika_tools::widget_region::hub::FieldHub,
+    pub(crate) coach: Arc<crate::coaching::Host>,
     /// Set while a phrase is being recorded.
     recording: Mutex<Option<Arc<MicControl>>>,
     live: Live,
@@ -348,7 +375,8 @@ pub struct Ctx {
     /// The engine that listens now, after the fallback (decision 0048).
     pub wake_engine_used: Mutex<mika_core::config::WakeEngineChoice>,
     /// Set while the user talks to her by voice: she listens again after answering.
-    follow_up: AtomicBool,
+    follow_up: mika_core::disclosure::VoiceDialog,
+    conversation: Mutex<Conversation>,
     /// What she has said in the current reply, to tell her own voice from the user.
     speaking: Mutex<String>,
     /// A newer version found by the last check.
@@ -358,12 +386,13 @@ pub struct Ctx {
     /// Bumped on every change of the voice state: an older restore gives up.
     duck_turn: std::sync::atomic::AtomicU64,
     /// Text the user selected in another program and sent here by the shortcut.
-    pub selection: Mutex<Option<crate::selection::Selection>>,
+    pub selection: Mutex<crate::selection::SelectionSlot>,
     /// Her face now; set in `setup`. Her voice follows it.
     pub emotion: std::sync::OnceLock<mika_core::emotion::EmotionHandle>,
     /// The last face shown and since when.
     face_since: Arc<Mutex<(mika_core::emotion::Emotion, std::time::Instant)>>,
     /// Read the calendar link again now.
+    pub day: Mutex<crate::planner::DeskDay>,
     pub calendar_wake: Arc<tokio::sync::Notify>,
     /// Look over the documents now.
     pub docs_wake: Arc<tokio::sync::Notify>,
@@ -376,6 +405,14 @@ pub struct Ctx {
     screen_ask: Arc<ScreenAskState>,
     /// Files attached to the message being typed (decision 0053).
     pub attachments: crate::attachments::Pending,
+}
+
+pub fn recognition_mode(voice: &mika_core::config::VoiceConfig) -> Recognition {
+    mika_core::tinyasr::choose(
+        voice,
+        crate::vosk::installed(),
+        mika_core::tinyasr::Engine::bundled().is_some(),
+    )
 }
 
 /// How an attempt to hear a phrase ended.
@@ -404,6 +441,37 @@ fn audible(volume: Arc<dyn mika_tools::sys::Volume>) -> mika_audio::speech::Audi
     })
 }
 
+/// Must run before both the journal and Ctx::build. The journal already
+/// reads config.toml and writes a startup marker inside a profile override.
+pub fn check_profile() -> bool {
+    use mika_core::upgrade::{check_development_profile, ProfileBlock};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+    if !mika_core::paths::DEVELOPMENT {
+        return true;
+    }
+    let key = match check_development_profile(&database_path()) {
+        Ok(()) => return true,
+        Err(ProfileBlock::PreviousRelease) => "error.previous_profile",
+        Err(ProfileBlock::Unverified) => "error.unverified_profile",
+    };
+    let message = mika_core::i18n::tr_in(crate::lang::detect(), key);
+    eprintln!("{message}");
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let body = wide(&message);
+    let title = wide(mika_core::paths::PROFILE_NAME);
+    // SAFETY: both buffers stay valid and NUL-terminated for the call. No
+    // parent window exists yet. The paths and database contents stay private.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_ICONWARNING | MB_OK,
+        );
+    }
+    false
+}
+
 impl Ctx {
     pub fn build(bus: EventBus, state: StateHandle) -> Result<Ctx, String> {
         let fresh = crate::lang::is_first_start(&config_path(), &database_path());
@@ -420,6 +488,9 @@ impl Ctx {
         // Before the voice is picked and the system prompt is written.
         let config = {
             let mut config = config;
+            if fresh {
+                config.window.mode = mika_core::config::WindowMode::Window;
+            }
             crate::lang::start(&mut config, fresh);
             config
         };
@@ -450,7 +521,12 @@ impl Ctx {
         let av_outputs = mika_tools::ffmpeg::Outputs::default();
         let home_city = Arc::new(RwLock::new(config.island.city.clone()));
         let disabled = config.tools.disabled_groups.clone();
-        let voice: Arc<dyn Voice> = Arc::new(mika_audio::win::WindowsVoice::new());
+        let profile_level = Arc::new(std::sync::atomic::AtomicU8::new(
+            config.tuning().volume.unwrap_or(100),
+        ));
+        let voice: Arc<dyn Voice> = Arc::new(mika_audio::win::WindowsVoice::with_level(
+            profile_level.clone(),
+        ));
         voice.configure(&config.voice.voice, config.voice.rate);
         let speaker = SpeakerSwitch::new(config.voice.speak_replies);
         let mut config = config;
@@ -481,15 +557,22 @@ impl Ctx {
         let speech_cache = Arc::new(mika_core::speech_cache::SpeechCache::new(
             mika_core::paths::speech_cache_dir(),
         ));
-        let live =
-            Live::new(config.clone(), secrets.clone()).with_speech_cache(speech_cache.clone());
+        let live = Live::new(config.clone(), secrets.clone())
+            .with_disclosure(mika_core::disclosure::Disclosure::new(confirms.clone()))
+            .with_speech_cache(speech_cache.clone());
         let speech = live.clone();
         let voice_state = state.clone();
         let memory = Memory::new(db.clone(), Some(Arc::new(live.clone())));
-        let docs = mika_tools::docs::DocIndex::new(db.clone(), Some(Arc::new(live.clone())));
+        let selection = config.clone();
+        let profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let docs = mika_tools::docs::DocIndex::new(db.clone(), Some(Arc::new(live.clone())))
+            .with_folders(move || {
+                mika_tools::docs::folder_paths(&selection.lock().docs.folders, &profile)
+            });
         let tracking = config.lock().tracking.clone();
         let task_board = mika_core::task::TaskBoard::new(bus.clone());
-        let jobs = mika_core::bgjobs::JobBoard::new(bus.clone());
+        let jobs = mika_core::bgjobs::JobBoard::new(bus.clone())
+            .with_disclosure(live.disclosure().clone());
         // A recording takes the sound of the computer and, when asked, the
         // microphone of the voice input; the switch is read at every call.
         let mic_switch = config.clone();
@@ -497,7 +580,7 @@ impl Ctx {
             sound: Arc::new(mika_audio::sound_capture::SystemSound::new(
                 system_mic.clone(),
             )),
-            mic_allowed: Arc::new(move || mic_switch.lock().privacy.microphone_enabled),
+            mic_allowed: Arc::new(move || mic_switch.lock().auto_listen()),
         };
         let env = ToolEnv::windows(
             db.clone(),
@@ -520,6 +603,7 @@ impl Ctx {
                 calendar: Default::default(),
                 docs,
                 ffmpeg_path: ffmpeg_path.clone(),
+                voice_notes: Default::default(),
                 stt: Arc::new(speech.clone()),
                 av_outputs: av_outputs.clone(),
                 triggers: mika_core::triggers::TriggerStore::new(db.clone()),
@@ -533,13 +617,27 @@ impl Ctx {
                 skills: Default::default(),
             },
         );
+        // Personal dictation is not part of the speech cache.
+        crate::voice_notes::configure(
+            &env,
+            config.clone(),
+            Live::new(config.clone(), secrets.clone()).with_disclosure(speech.disclosure().clone()),
+        );
         let direct = mika_tools::direct::Direct::new(&env);
-        let speaker = speaker.with_audible(audible(env.volume.clone()));
+        let coach = Arc::new(crate::coaching::Host::default());
+        let volume = audible(env.volume.clone());
+        let quiet = coach.clone();
+        let speaker = speaker.with_audible(Arc::new(move || !quiet.silent() && volume()));
         let env_volume = env.volume.clone();
         let mut registry = ToolRegistry::new();
         mika_tools::register_all(&mut registry, &env, &disabled);
+        registry.register_desktop(Arc::new(mika_core::coaching::CoachTool(coach.clone())));
 
-        let provider = mika_providers::build_or_placeholder(&llm, secrets.as_ref());
+        let provider = mika_providers::build_or_placeholder_with(
+            &llm,
+            secrets.as_ref(),
+            speech.disclosure().clone(),
+        );
         let agent = Agent::new(
             provider,
             Arc::new(registry),
@@ -592,12 +690,12 @@ impl Ctx {
                 } else {
                     RETELL_PROMPT
                 });
-                mika_core::llm::complete(
+                mika_core::disclosure::without_prompt(mika_core::llm::complete(
                     provider.as_ref(),
                     prompt,
                     &reply,
                     std::time::Duration::from_secs(12),
-                )
+                ))
                 .await
             })
         }));
@@ -614,6 +712,11 @@ impl Ctx {
 
         let commands = CommandStore::new(db.clone());
         let session = Session::new(agent, confirms, bus.clone());
+        let direct = direct.with_orders(session.orders.clone());
+        let windows = env.windows.clone();
+        session.set_window_probe(Arc::new(move |id| {
+            mika_tools::observation::probe(&*windows, id)
+        }));
         let _ = asked_from.set(Arc::downgrade(&session));
         session.set_commands(commands.clone());
         session.set_skills(mika_core::skills::SkillStore::new(db.clone()));
@@ -664,8 +767,24 @@ impl Ctx {
             telegram_status: Mutex::new(String::new()),
             voice,
             speaker,
+            profile_level,
             mic: system_mic.clone(),
             system_mic,
+            fields: Default::default(),
+            demo: Default::default(),
+            games: Default::default(),
+            routes: Default::default(),
+            papers: Default::default(),
+            flow_runner: Default::default(),
+            replay: Default::default(),
+            starts: Default::default(),
+            personal: Default::default(),
+            places: Default::default(),
+            readings: Default::default(),
+            graph: Default::default(),
+            inbox: Default::default(),
+            music: Default::default(),
+            coach,
             recording: Mutex::new(None),
             live: speech,
             speech_cache,
@@ -674,7 +793,8 @@ impl Ctx {
             wake: Mutex::new(None),
             wake_status: Mutex::new("off".into()),
             wake_engine_used: Mutex::new(mika_core::config::WakeEngineChoice::Windows),
-            follow_up: AtomicBool::new(false),
+            follow_up: Default::default(),
+            conversation: Default::default(),
             speaking: Mutex::new(String::new()),
             update: Mutex::new(None),
             ducker: Arc::new(mika_tools::system::Ducker::new(
@@ -682,12 +802,13 @@ impl Ctx {
                 std::process::id(),
             )),
             duck_turn: std::sync::atomic::AtomicU64::new(0),
-            selection: Mutex::new(None),
+            selection: Mutex::default(),
             emotion: std::sync::OnceLock::new(),
             face_since: Arc::new(Mutex::new((
                 mika_core::emotion::Emotion::Neutral,
                 std::time::Instant::now(),
             ))),
+            day: Default::default(),
             calendar_wake: Default::default(),
             docs_wake: Default::default(),
             direct,
@@ -701,6 +822,9 @@ impl Ctx {
     /// Must run inside the async runtime.
     pub fn start_background(self: &Arc<Self>) {
         self.watch_voice_dialog();
+        crate::voice_notes::watch(self);
+        crate::target_grid::watch(self);
+        crate::coaching::watch(self);
         // The day log, the price lists and the budget warnings (decision 0028).
         tauri::async_runtime::spawn(mika_core::daylog::run_recorder(
             mika_core::daylog::DayLog(self.db.clone()),
@@ -722,42 +846,7 @@ impl Ctx {
                 ctx.cost_pause(&pause);
             }
         }));
-        let session = self.session.clone();
-        let notes = self.session.clone();
-        tauri::async_runtime::spawn(run_scheduler(
-            self.reminders.clone(),
-            self.bus.clone(),
-            // A scheduled task is a paid turn nobody asked for just now: with
-            // the budget reached its notification still comes, the turn does
-            // not start (decision 0028).
-            move |text| {
-                if mika_core::costs::unattended_allowed() {
-                    session.submit_task(&text);
-                } else {
-                    log::info!(
-                        target: "jobs",
-                        "scheduled task not started: the budget is reached"
-                    );
-                }
-            },
-        ));
-        // A fired reminder joins the conversation, so "snooze it" has something to refer to.
-        let mut events = self.bus.subscribe();
-        tauri::async_runtime::spawn(async move {
-            use mika_core::schedule::ReminderKind;
-            use tokio::sync::broadcast::error::RecvError;
-            loop {
-                match events.recv().await {
-                    Ok(mika_core::Event::ReminderFired {
-                        text,
-                        kind: ReminderKind::Remind,
-                        ..
-                    }) => notes.agent.append_note(&format!("⏰ Напоминание: {text}")),
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        });
+        crate::planner::start(self);
         tauri::async_runtime::spawn(mika_audio::run_speaker(
             self.bus.clone(),
             self.voice.clone(),
@@ -801,7 +890,7 @@ impl Ctx {
                 }
             }
         });
-        if self.config.lock().updates.check_at_start {
+        if self.config.lock().updates.should_check_at_start() {
             let this = self.clone();
             tauri::async_runtime::spawn(async move {
                 // What came of it is written by the check itself.
@@ -840,6 +929,7 @@ impl Ctx {
         self.start_briefing();
         self.start_rhythm();
         self.start_companion();
+        self.start_flow_sources();
         self.start_calendar();
         self.start_docs();
         self.start_observer();
@@ -851,7 +941,8 @@ impl Ctx {
     fn start_observer(self: &Arc<Self>) {
         let config = self.config.clone();
         let tools = self.config.clone();
-        let session = self.session.clone();
+        let offers = Arc::downgrade(self);
+        let daily = self.config.clone();
         let held = self.session.clone();
         let me = Arc::downgrade(self);
         tauri::async_runtime::spawn(mika_tools::observe::run(mika_tools::observe::ServiceDeps {
@@ -871,15 +962,24 @@ impl Ctx {
                     .iter()
                     .any(|group| group == "windows")
             }),
-            // With the budget reached a scenario does not run (decision 0028).
-            paid_allowed: Arc::new(mika_core::costs::unattended_allowed),
+            offers_allowed: Arc::new(move || {
+                !daily
+                    .lock()
+                    .tools
+                    .disabled_groups
+                    .iter()
+                    .any(|g| g == "daily")
+            }),
             // The pause after a full stop holds every run (decision 0045).
             paused: Arc::new(move |name: &str| {
                 held.pause()
                     .skip(mika_core::pause::SkipKind::Scenario, name)
             }),
-            // An ordinary task: every action of it asks as usual.
-            on_task: Arc::new(move |shown: &str, full: &str| session.submit_task_as(shown, full)),
+            on_offer: Arc::new(move |label, draft| {
+                if let Some(ctx) = offers.upgrade() {
+                    crate::planner::offer(&ctx, label, draft);
+                }
+            }),
             on_tell: Arc::new(move |text: &str, kind: &str| {
                 if let Some(ctx) = me.upgrade() {
                     ctx.tell(text, kind);
@@ -920,6 +1020,9 @@ impl Ctx {
                 };
                 let Some(ctx) = me.upgrade() else { break };
                 ctx.session.agent.append_note(&report.note);
+                if ctx.coach.silent() {
+                    continue;
+                }
                 if let Some((text, said)) = &report.remark {
                     ctx.remark_said(text, "job", Some(said));
                 }
@@ -1130,7 +1233,7 @@ impl Ctx {
         let (on, name, language, choice) = {
             let c = self.config.lock();
             (
-                c.privacy.microphone_enabled && c.voice.wake_enabled,
+                c.auto_listen() && c.voice.wake_enabled,
                 c.assistant.wake_phrase.clone(),
                 c.voice.stt_language.clone(),
                 c.voice.wake_engine,
@@ -1197,8 +1300,29 @@ impl Ctx {
     /// phrase puts her to sleep (decision 0050).
     fn on_wake(self: &Arc<Self>, heard: &str) {
         use mika_audio::wake::HeardKind;
+        if !self.config.lock().auto_listen() {
+            return;
+        }
         let name = self.config.lock().assistant.wake_phrase.clone();
         match mika_audio::wake::heard_kind(heard, &name) {
+            Some(HeardKind::EndDialog | HeardKind::Interrupt) => {
+                if !self.conversation.lock().continuous()
+                    || ((self.voice.busy() || self.state.get() == AssistantState::Speaking)
+                        && mika_audio::wake::is_echo(heard, &self.speaking.lock()))
+                {
+                    return;
+                }
+                if conversation::is_end(heard) {
+                    self.full_stop(false);
+                    return;
+                }
+                // Interrupt before the next transcription. Invalidate pending
+                // actions even if the replacement never arrives.
+                if self.is_recording() {
+                    return;
+                }
+                self.freeze_speech();
+            }
             Some(HeardKind::Stop) => return self.on_stop_word(heard),
             Some(HeardKind::Sleep) => return self.on_sleep_word(heard),
             _ => {}
@@ -1223,7 +1347,12 @@ impl Ctx {
             crate::window::summon(app);
         }
         let ctx = self.clone();
-        tauri::async_runtime::spawn(async move { ctx.listen_and_submit().await });
+        tauri::async_runtime::spawn(async move {
+            if ctx.config.lock().auto_listen() {
+                ctx.listen_once(false, false, ctx.session.capture_voice())
+                    .await;
+            }
+        });
     }
 
     /// A stop word without the name: a full stop, if she is busy and the
@@ -1301,10 +1430,18 @@ impl Ctx {
     /// Stops the reply, the task, the speech and the listening, but not the
     /// background jobs: another conversation is opened (decision 0052).
     pub fn stop_for_switch(&self) {
+        self.disclosure().end_conversation();
         self.stop_all(false, false);
     }
 
     fn stop_all(&self, pause: bool, jobs: bool) -> mika_core::pause::StopReport {
+        crate::selection::revoke(self);
+        crate::task_routes::reset(self);
+        self.games.stop();
+        self.starts.stop();
+        self.flow_runner.stop();
+        self.replay.stop();
+        self.tool_env().shared.voice_notes.clear();
         let report = mika_core::pause::StopReport {
             speech: self.state.get() == AssistantState::Speaking || self.voice.busy(),
             listening: self.is_recording(),
@@ -1318,6 +1455,9 @@ impl Ctx {
         // A retelling still being made and the sentences already queued.
         self.speaker.cancel();
         self.voice.stop();
+        if let Some(app) = self.app.get() {
+            crate::body::reset(app);
+        }
         report
     }
 
@@ -1330,7 +1470,14 @@ impl Ctx {
             .updates
             .effective_manifest_url()
             .to_string();
+        if url.is_empty() {
+            return Err(crate::strings::tr("general.update_dev"));
+        }
         let found = crate::update::check(&url).await?;
+        let config = self.config.lock();
+        if config.updates.effective_manifest_url() != url {
+            return Ok(None);
+        }
         *self.update.lock() = found.clone();
         Ok(found)
     }
@@ -1342,31 +1489,91 @@ impl Ctx {
         }
     }
 
+    /// A recording retains its original route. Changing the selection or
+    /// revoking the mic while it was open discards it instead of rerouting.
+    async fn recognize_input(&self, mode: Recognition, wav: &[u8]) -> Result<String, String> {
+        let language = {
+            let c = self.config.lock();
+            if !c.privacy.microphone_enabled
+                || recognition_mode(&c.voice) != mode
+                || (c.voice.on_call && mode == Recognition::Configured)
+            {
+                return Err(String::new());
+            }
+            c.voice.stt_language.clone()
+        };
+        match mode {
+            Recognition::Tiny => {
+                mika_core::tinyasr::Engine::bundled()
+                    .ok_or_else(|| crate::strings::tr("error.stt_off"))?
+                    .transcribe(wav, &language)
+                    .await
+            }
+            Recognition::Local => crate::vosk::transcribe(wav).await,
+            Recognition::Configured => self.live.transcribe(wav).await,
+            Recognition::Unavailable => Err(crate::strings::tr("error.stt_off")),
+        }
+    }
+
     /// Records one phrase and recognises it. A second call while recording
     /// finishes the phrase early. The microphone opens only when the user allowed it.
     pub async fn hear(&self) -> Result<Heard, String> {
-        let (allowed, has_model) = {
+        self.hear_for(&self.session.capture_voice(), false).await
+    }
+
+    async fn hear_for(
+        &self,
+        capture: &mika_core::session::VoiceCapture,
+        manual: bool,
+    ) -> Result<Heard, String> {
+        self.hear_mode(capture, manual, None).await
+    }
+
+    /// A dedicated local editor supplies its own cancellation handle.
+    /// Its recording cannot interrupt another tool or change to an online route.
+    pub(crate) async fn hear_mode(
+        &self,
+        capture: &mika_core::session::VoiceCapture,
+        manual: bool,
+        local: Option<Arc<MicControl>>,
+    ) -> Result<Heard, String> {
+        if !capture.is_current() {
+            return Err(String::new());
+        }
+        let (allowed, recognition) = {
             let c = self.config.lock();
+            let mode = recognition_mode(&c.voice);
+            // Only a deliberate push-to-talk with an already permitted local
+            // recognizer can end a call by voice. A profile never starts it.
+            let permitted = c.can_listen_to_command(
+                manual,
+                matches!(mode, Recognition::Tiny | Recognition::Local),
+            );
             (
-                c.privacy.microphone_enabled,
-                !c.voice.stt_model.trim().is_empty(),
+                permitted
+                    && (local.is_none()
+                        || !c.voice.on_call
+                            && matches!(mode, Recognition::Tiny | Recognition::Local)),
+                mode,
             )
         };
         if !allowed {
             log::info!(target: "voice", "voice question refused: reason=microphone_off");
             return Err(crate::strings::tr("error.mic_off"));
         }
-        if !has_model {
+        if recognition == Recognition::Unavailable {
             log::info!(target: "voice", "voice question refused: reason=no_recognition_model");
             return Err(crate::strings::tr("error.stt_off"));
         }
         let control = {
             let mut slot = self.recording.lock();
             if let Some(running) = slot.as_ref() {
-                running.finish();
+                if local.is_none() {
+                    running.finish();
+                }
                 return Ok(Heard::Finished);
             }
-            let control = Arc::new(MicControl::default());
+            let control = local.unwrap_or_else(|| Arc::new(MicControl::default()));
             *slot = Some(control.clone());
             control
         };
@@ -1380,7 +1587,16 @@ impl Ctx {
         };
         self.state.set(AssistantState::Listening);
         let mic = self.mic.clone();
-        let recorded = tauri::async_runtime::spawn_blocking(move || mic.record(&control)).await;
+        let stop_recording = control.clone();
+        let mut recording = tauri::async_runtime::spawn_blocking(move || mic.record(&control));
+        let recorded = tokio::select! {
+            biased;
+            _=capture.cancelled()=> {
+                stop_recording.cancel();
+                recording.await
+            },
+            recorded=&mut recording=>recorded,
+        };
         *self.recording.lock() = None;
         let wav = match recorded {
             Ok(Ok(wav)) => wav,
@@ -1402,11 +1618,18 @@ impl Ctx {
         } else {
             self.state.set(rest);
         }
-        // A full stop while the phrase is recognised drops it (decision 0045).
-        let stopped = self.session.stop_token();
+        // Keep the original generation across recording, network and submit.
         let asked = std::time::Instant::now();
-        let text = self.live.transcribe(&wav).await;
-        if stopped.is_cancelled() {
+        let text = if capture.is_current() {
+            tokio::select! {
+                biased;
+                _=capture.cancelled()=> Err(String::new()),
+                result=self.recognize_input(recognition,&wav)=>result,
+            }
+        } else {
+            Err(String::new())
+        };
+        if !capture.is_current() {
             if self.state.get() == AssistantState::Thinking {
                 self.state.set(AssistantState::Idle);
             }
@@ -1435,84 +1658,288 @@ impl Ctx {
     pub async fn listen_and_submit(&self) {
         // The user asked her to listen: the pause is over (decision 0045).
         self.session.addressed("listen");
-        self.listen_once(false).await;
+        let capture = self.session.capture_voice();
+        self.listen_once(false, true, capture).await;
     }
 
-    /// Records one phrase and sends it. After a spoken question she listens
-    /// again once her answer is said; silence then ends the conversation quietly.
-    async fn listen_once(&self, follow_up: bool) {
-        match self.hear().await {
-            // «Стой», «перестань слушать»: a stop, not a question for the
-            // model, which would only say it stopped (decision 0048).
+    async fn listen_once(
+        &self,
+        follow_up: bool,
+        manual: bool,
+        capture: mika_core::session::VoiceCapture,
+    ) {
+        // A second push-to-talk ends the first recording. It must not
+        // replace the turn that still owns its recognition result.
+        if let Some(running) = self.recording.lock().as_ref() {
+            if !follow_up {
+                running.finish();
+            }
+            return;
+        }
+        let turn = self.follow_up.begin();
+        if !follow_up {
+            let continuous = {
+                let c = self.config.lock();
+                c.auto_listen() && c.voice.continuous
+            };
+            let mut conversation = self.conversation.lock();
+            if !conversation.continuous() {
+                conversation.reduce(SpeechEvent::Start(continuous));
+            }
+        }
+        let mut explicit = manual;
+        let mut preview;
+        let mut routes;
+        let heard = loop {
+            routes = Some(crate::task_routes::capture(self));
+            preview = self.inbox.at_capture();
+            let heard = self.hear_for(&capture, std::mem::take(&mut explicit)).await;
+            if !matches!(&heard, Err(message) if message==&MicError::NoSpeech.to_string())
+                || !self.conversation.lock().continuous()
+                || !self.config.lock().auto_listen()
+                || !self.follow_up.is_current(turn)
+                || !capture.is_current()
+            {
+                break heard;
+            }
+            // No model request on silence. The user may still revoke the
+            // microphone or end this specific turn during the short gap.
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            if !self.follow_up.is_current(turn) || !capture.is_current() {
+                self.finish_turn(turn);
+                return;
+            }
+        };
+        if !self.follow_up.is_current(turn) || !capture.is_current() {
+            self.finish_turn(turn);
+            return;
+        }
+        match heard {
             Ok(Heard::Text(text)) if mika_core::pause::only_stop_words(&text) => {
-                log::info!(
-                    target: "voice",
-                    "spoken phrase is a stop, she stops everything: follow_up={follow_up}"
-                );
+                log::info!(target:"voice","spoken stop: follow_up={follow_up}");
                 self.full_stop(true);
             }
-            // «Усни»: she sleeps and does not listen after it (decision 0050).
             Ok(Heard::Text(text)) if self.session.asks_sleep(&text) => {
-                log::info!(
-                    target: "voice",
-                    "spoken phrase asks her to sleep: follow_up={follow_up}"
-                );
-                self.end_voice_dialog();
-                self.session.submit_from(&text, Origin::Voice);
+                self.finish_turn(turn);
+                capture.submit(&text);
+            }
+            Ok(Heard::Text(text))
+                if routes
+                    .take()
+                    .is_some_and(|r| crate::task_routes::prompt(self, &text, r))
+                    || crate::flow_starts::prompt(
+                        self,
+                        &text,
+                        mika_core::flow_start::Origin::Voice,
+                    )
+                    || self.papers.prompt(self, &text)
+                    || crate::game_notes::prompt(self, &text) =>
+            {
+                self.finish_turn(turn);
+            }
+            Ok(Heard::Text(text)) if mika_tools::inbox::says_send(&text) => {
+                // Only the original local transcription is eligible, before
+                // corrections, dictionary expansion, skill or model routing.
+                let result = self.inbox.spoken(self, preview, &capture).await;
+                if result.is_err() && capture.is_current() && !self.config.lock().voice.on_call {
+                    self.remark(&crate::strings::tr("inb.speechLost"), "inbox", false);
+                }
+                self.finish_turn(turn);
             }
             Ok(Heard::Text(text)) => {
-                self.follow_up.store(true, Ordering::Relaxed);
-                self.session.submit_from(&text, Origin::Voice);
+                if let Some(generation) = capture.guide_at_start() {
+                    if self.fields.voice(&text, generation).await {
+                        self.finish_turn(turn);
+                        return;
+                    }
+                }
+                self.route_heard(turn, capture, &text);
             }
-            Ok(Heard::Finished) => {}
-            Err(message) if message.is_empty() => {}
-            Err(_) if follow_up => {
-                self.follow_up.store(false, Ordering::Relaxed);
-            }
+            Ok(Heard::Finished) => self.finish_turn(turn),
             Err(message) => {
-                self.bus.publish(mika_core::Event::Error { message });
+                // Silence, cancelled capture and STT errors all expire grants.
+                self.finish_turn(turn);
+                if !follow_up && !message.is_empty() {
+                    self.bus.publish(mika_core::Event::Error { message });
+                }
             }
         }
     }
 
-    /// The conversation by voice is over: typed text, «Стоп», an error.
-    pub fn end_voice_dialog(&self) {
-        self.follow_up.store(false, Ordering::Relaxed);
+    fn finish_turn(&self, turn: u64) {
+        let mut conversation = self.conversation.lock();
+        if self.follow_up.is_current(turn) {
+            conversation.reduce(SpeechEvent::End);
+            self.follow_up.finish_if_current(turn, self.disclosure());
+        }
     }
 
-    /// After an answer to a spoken question: waits until she has said it all,
-    /// then listens for the next question, as smart speakers do.
-    async fn listen_after_answer(self: Arc<Self>, at: AssistantState) {
-        // The last sentences reach the voice a moment after the turn ends.
+    /// Interrupt locally. The new turn never inherits the old order's rights.
+    fn freeze_speech(&self) {
+        self.conversation.lock().reduce(SpeechEvent::Interrupt);
+        self.session.stop();
+        self.speaker.cancel();
+        self.voice.stop();
+    }
+
+    pub fn remember_spelling(&self, word: conversation::Spelling) -> Result<(), String> {
+        word.save_into(&mut self.config.lock().voice.spellings)?;
+        self.save_config()
+    }
+
+    fn route_heard(&self, turn: u64, capture: mika_core::session::VoiceCapture, text: &str) {
+        use tauri::Emitter;
+        use TurnEffect::*;
+        if !capture.is_current() || !self.follow_up.is_current(turn) {
+            return;
+        }
+        let spellings = self.config.lock().voice.spellings.clone();
+        let corrected = conversation::correct(text, &spellings);
+        let effect = self
+            .conversation
+            .lock()
+            .reduce(SpeechEvent::Heard(&corrected));
+        if !self.follow_up.answered(turn) || !capture.is_current() {
+            self.finish_turn(turn);
+            return;
+        }
+        let remark = |text: String| {
+            self.bus.publish(mika_core::Event::Remark {
+                text,
+                kind: "voice".into(),
+            })
+        };
+        match effect {
+            Finish => {
+                self.full_stop(false);
+                return;
+            }
+            Freeze | AskAgain => {
+                self.freeze_speech();
+                remark("Остановилась. Повтори исправленную команду.".into());
+            }
+            Ignore | Listen => {}
+            Remember(word) => {
+                let written = word.written.clone();
+                remark(match self.remember_spelling(word) {
+                    Ok(()) => format!("Добавила в личный словарь «{written}»."),
+                    Err(error) => error,
+                });
+            }
+            Preview(command) => {
+                let action = mika_core::quick::match_quick(
+                    &command,
+                    mika_core::i18n::lang(),
+                    &["мика", "mika"],
+                );
+                let target = match action {
+                    Some(mika_core::quick::QuickAction::TelegramScroll) => "Telegram Desktop",
+                    Some(
+                        mika_core::quick::QuickAction::NotepadWrap(_)
+                        | mika_core::quick::QuickAction::OpenApp(mika_core::quick::App::Notepad),
+                    ) => "Блокнот",
+                    Some(_) => "Windows",
+                    None => "цель не определена",
+                };
+                remark(format!(
+                    "Проба · {target} · «{command}». Действий не выполняла."
+                ));
+            }
+            Dictate(body) => {
+                if let Some(app) = self.app.get() {
+                    let _=app.emit_to("island",crate::tray::UI_CHANNEL,serde_json::json!({"action":"voice_draft","text":conversation::dictate(&body,&spellings)}));
+                }
+            }
+            Say(body) => {
+                *self.speaking.lock() = body.clone();
+                if self.coach.silent() {
+                    remark(body);
+                } else {
+                    self.voice.speak(&body);
+                }
+            }
+            Submit(command) => {
+                if capture.submit(&command) == mika_core::session::Submitted::Empty {
+                    self.finish_turn(turn);
+                }
+                return;
+            }
+            Replace(command) => {
+                let Some(replacement) = capture.replace_turn() else {
+                    self.finish_turn(turn);
+                    return;
+                };
+                self.conversation.lock().reduce(SpeechEvent::Interrupt);
+                self.speaker.cancel();
+                self.voice.stop();
+                if !self.follow_up.is_current(turn)
+                    || replacement.submit(&command) == mika_core::session::Submitted::Empty
+                {
+                    self.finish_turn(turn);
+                }
+                return;
+            }
+        }
+        // Local replies do not emit model state transitions. Re-arm exactly
+        // once through the same delay and turn checks as an ordinary answer.
+        self.bus.publish(mika_core::Event::StateChanged {
+            from: AssistantState::Listening,
+            to: self.state.get(),
+        });
+    }
+
+    /// Typed text, «Стоп», finite-mode silence or an error ends the dialog.
+    pub fn end_voice_dialog(&self) {
+        self.conversation.lock().reduce(SpeechEvent::End);
+        self.follow_up.end(self.disclosure());
+    }
+
+    /// Carry the same generation across the delay before the next phrase.
+    async fn listen_after_answer(
+        self: Arc<Self>,
+        at: AssistantState,
+        turn: u64,
+        capture: mika_core::session::VoiceCapture,
+    ) {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         while self.voice.busy() && std::time::Instant::now() < deadline {
-            if self.state.get() != at || !self.follow_up.load(Ordering::Relaxed) {
+            if self.state.get() != at || self.follow_up.ready() != Some(turn) {
+                return;
+            }
+            if !capture.is_current() {
+                self.finish_turn(turn);
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        // The tail of her voice must not reach the microphone.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let wanted = {
             let c = self.config.lock();
             c.voice.follow_up
-                && c.privacy.microphone_enabled
-                && !c.voice.stt_model.trim().is_empty()
+                && c.auto_listen()
+                && recognition_mode(&c.voice) != Recognition::Unavailable
         };
-        if !wanted {
-            self.end_voice_dialog();
+        if self.follow_up.ready() != Some(turn) || self.state.get() != at || self.is_recording() {
             return;
         }
-        if !self.follow_up.load(Ordering::Relaxed) || self.state.get() != at || self.is_recording()
-        {
+        if !capture.is_current() {
             return;
         }
-        self.listen_once(true).await;
+        if !wanted || self.voice.busy() {
+            self.follow_up
+                .close_after_reply(turn, at == AssistantState::Idle, self.disclosure());
+            return;
+        }
+        self.listen_once(true, false, capture).await;
     }
 
     /// Gives other programs their sound back now. Blocking.
+    pub fn media_ducked(&self) -> bool {
+        self.ducker.ducked()
+    }
     pub fn restore_media(&self) {
+        self.duck_turn.fetch_add(1, Ordering::AcqRel);
         self.ducker.restore();
     }
 
@@ -1522,20 +1949,39 @@ impl Ctx {
         let state = self.state.get();
         matches!(state, AssistantState::Listening | AssistantState::Speaking)
             || self.voice.busy()
-            || (state == AssistantState::Thinking && self.follow_up.load(Ordering::Relaxed))
+            || (state == AssistantState::Thinking && self.follow_up.ready().is_some())
     }
 
     /// Lowers other programs when she starts listening or speaking and brings
     /// them back a moment after she is done.
     fn duck_for(self: &Arc<Self>, to: AssistantState) {
-        if !self.config.lock().voice.duck_media {
-            return;
+        {
+            let cfg = self.config.lock();
+            if !cfg.voice.duck_media
+                || cfg.voice.on_call
+                || cfg
+                    .tools
+                    .disabled_groups
+                    .iter()
+                    .any(|group| group == "system" || group == "media")
+            {
+                return;
+            }
         }
-        let turn = self.duck_turn.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn = self.duck_turn.fetch_add(1, Ordering::AcqRel) + 1;
         if matches!(to, AssistantState::Listening | AssistantState::Speaking) {
             if !self.ducker.ducked() {
-                let ducker = self.ducker.clone();
-                tauri::async_runtime::spawn_blocking(move || ducker.duck());
+                let ctx = self.clone();
+                let grant = self.session.orders.queue_local();
+                tauri::async_runtime::spawn_blocking(move || {
+                    ctx.ducker.duck_while(|program| {
+                        let enabled = ctx.config.lock().voice.duck_media;
+                        enabled
+                            && grant.is_current()
+                            && crate::player::permits_volume(&ctx, program)
+                            && ctx.duck_turn.load(Ordering::Acquire) == turn
+                    });
+                });
             }
             return;
         }
@@ -1555,8 +2001,10 @@ impl Ctx {
                 calm = if ctx.wants_quiet() { 0 } else { calm + 1 };
             }
             if let Some(ctx) = me.upgrade() {
-                let ducker = ctx.ducker.clone();
-                tauri::async_runtime::spawn_blocking(move || ducker.restore());
+                tauri::async_runtime::spawn_blocking(move || {
+                    ctx.ducker
+                        .restore_if(|| ctx.duck_turn.load(Ordering::Acquire) == turn);
+                });
             }
         });
     }
@@ -1587,10 +2035,12 @@ impl Ctx {
                         ctx.cancel_listening();
                     }
                     Event::StateChanged { to, .. }
-                        if matches!(to, AssistantState::Idle | AssistantState::AwaitingConfirm)
-                            && ctx.follow_up.load(Ordering::Relaxed) =>
+                        if matches!(to, AssistantState::Idle | AssistantState::AwaitingConfirm) =>
                     {
-                        tauri::async_runtime::spawn(ctx.listen_after_answer(to));
+                        if let Some(turn) = ctx.follow_up.ready() {
+                            let capture = ctx.session.capture_voice();
+                            tauri::async_runtime::spawn(ctx.listen_after_answer(to, turn, capture));
+                        }
                     }
                     _ => {}
                 }
@@ -1598,14 +2048,19 @@ impl Ctx {
         });
     }
 
+    pub(crate) fn disclosure(&self) -> &mika_core::disclosure::Disclosure {
+        self.live.disclosure()
+    }
+
     /// Rebuilds the LLM provider from the current config and secrets.
     pub fn reload_provider(&self) {
         let cfg = self.config.lock().llm.clone();
         self.session
             .agent
-            .set_provider(mika_providers::build_or_placeholder(
+            .set_provider(mika_providers::build_or_placeholder_with(
                 &cfg,
                 self.secrets.as_ref(),
+                self.disclosure().clone(),
             ));
         // The address may have changed, and the budget currency follows it.
         self.apply_cost_settings();
@@ -1741,7 +2196,11 @@ impl Ctx {
 
     pub fn set_web_enabled(&self, value: bool) -> Result<(), String> {
         self.config.lock().tools.web_enabled = value;
-        self.web_enabled.store(value, Ordering::Relaxed);
+        self.web_enabled.store(value, Ordering::Release);
+        if !value {
+            self.readings.disconnect();
+            self.inbox.stop();
+        }
         self.save_config()
     }
 
@@ -1749,6 +2208,8 @@ impl Ctx {
         self.config.lock().privacy.screen_enabled = value;
         self.screen_enabled.store(value, Ordering::Relaxed);
         if !value {
+            self.games.revoke();
+            self.fields.stop_all();
             // A picture taken for a question must not outlive the permission.
             self.screen_ask_cancel();
         }
@@ -2062,17 +2523,14 @@ impl Ctx {
             Err(Some(crate::strings::tr(key)))
         };
 
-        let (allowed, has_model) = {
+        let (allowed, recognition) = {
             let c = self.config.lock();
-            (
-                c.privacy.microphone_enabled,
-                !c.voice.stt_model.trim().is_empty(),
-            )
+            (c.auto_listen(), recognition_mode(&c.voice))
         };
         if !allowed {
             return stop("error.mic_off", "microphone_off");
         }
-        if !has_model {
+        if recognition == Recognition::Unavailable {
             return stop("error.stt_off", "no_recognition_model");
         }
         // Also what keeps a tool of a running turn from starting a dictation
@@ -2129,19 +2587,21 @@ impl Ctx {
         // Switched off after the phrase was said: the sound goes nowhere.
         let still_on = || {
             let c = self.config.lock();
-            c.dictation.enabled && c.privacy.microphone_enabled
+            c.dictation.enabled && c.auto_listen()
         };
         let recognise = |wav: Vec<u8>| async move {
-            self.live.transcribe(&wav).await.map_err(|why| {
-                // What the provider or the reader of its answer said, never
-                // what was dictated.
-                log::warn!(
-                    target: "voice",
-                    "dictation stopped: reason=recognition_failed error={}",
-                    mika_core::journal::error_text(&why)
-                );
-                Some(dictation_failed(&why))
-            })
+            let text = self.recognize_input(recognition, &wav).await;
+            text.map(|text| conversation::dictate(&text, &self.config.lock().voice.spellings))
+                .map_err(|why| {
+                    // What the provider or the reader of its answer said, never
+                    // what was dictated.
+                    log::warn!(
+                        target: "voice",
+                        "dictation stopped: reason=recognition_failed error={}",
+                        mika_core::journal::error_text(&why)
+                    );
+                    Some(dictation_failed(&why))
+                })
         };
         let typing = |target: &mika_tools::sys::WindowInfo| {
             self.ui(dictation_payload("typing", &target.process))
@@ -2339,12 +2799,16 @@ impl Ctx {
                     "direct",
                     "hotkey",
                 );
-                ctx.env
-                    .shared
-                    .vision
-                    .ask(&kept.shot.png, &asked)
-                    .await
-                    .map(|answer| answer.trim().to_string())
+                let source = mika_core::disclosure::Source::snapshot(&format!(
+                    "{} · {}",
+                    kept.window.process, kept.window.title
+                ));
+                mika_core::disclosure::with_sources(
+                    vec![source],
+                    ctx.env.shared.vision.ask(&kept.shot.png, &asked),
+                )
+                .await
+                .map(|answer| answer.trim().to_string())
             });
         });
         Ok(())
@@ -2625,6 +3089,7 @@ mod tests {
         use super::{job_report, JobReport};
         use mika_core::bgjobs::{JobState, JobView};
         let job = |state: JobState, text: &str| JobView {
+            mark: None,
             id: 3,
             kind: "video_compress".into(),
             title: "Сжать «отпуск.mp4»".into(),
@@ -2655,6 +3120,22 @@ mod tests {
             "{said}"
         );
 
+        let mut batch = job(JobState::Done, "SECRET");
+        batch.mark = Some(mika_core::bgjobs::RunMark {
+            run: "run-a".into(),
+            seq: 17,
+            updated_ms: 43,
+            counts: Some(mika_core::bgjobs::JobCounts {
+                passed: 47,
+                failed: 1,
+                total: 48,
+            }),
+        });
+        let (hint, batch_said) = job_report(&batch).unwrap().remark.unwrap();
+        for message in [hint, batch_said] {
+            assert!(message.contains("47") && message.contains("48"));
+            assert!(!message.contains("SECRET") && !message.contains("отпуск"));
+        }
         let mut rec = job(JobState::Done, "Запись сохранена: C:\\v\\з.mp4.");
         rec.live = true;
         let (_, rec_said) = job_report(&rec).unwrap().remark.unwrap();

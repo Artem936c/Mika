@@ -185,6 +185,35 @@ pub fn pick_open(
     .map(|paths| paths.into_iter().next())
 }
 
+/// Only the document desk offers the separate checked importer.
+pub fn pick_for_desk(owner: isize, title: &str) -> Result<Vec<PathBuf>, String> {
+    let formats = format!(
+        "{};*.doc;*.xls;*.ppt;*.odt;*.ods;*.odp",
+        mika_core::document_scope::attachment_filter()
+    );
+    pick_open_many(
+        owner,
+        title,
+        &[
+            (&tr("chat.attach_filter_known"), &formats),
+            (&tr("chat.attach_filter_all"), "*.*"),
+        ],
+    )
+}
+
+/// Keep file previews and the chat paperclip on the same format list.
+pub fn pick_documents(owner: isize, title: &str) -> Result<Vec<PathBuf>, String> {
+    let known = mika_core::document_scope::attachment_filter();
+    pick_open_many(
+        owner,
+        title,
+        &[
+            (&tr("chat.attach_filter_known"), &known),
+            (&tr("chat.attach_filter_all"), "*.*"),
+        ],
+    )
+}
+
 /// Blocking, like `pick_open`, and several files may be chosen. `filters`
 /// are the entries of the type list, the first one shown. Empty when the
 /// user cancelled.

@@ -13,6 +13,15 @@ use tokio_util::sync::CancellationToken;
 use crate::sys::{RadioKind, Radios, Runner};
 use crate::util::{arg_u64, failed, schema};
 
+/// Called inside the worker, immediately before a hardware write. A COM
+/// thread can still be waiting on the system after the async caller stopped.
+pub(crate) fn ensure_control() -> Result<(), String> {
+    if mika_core::work_order::current().is_some_and(|ctx| !ctx.claim_control()) {
+        return Err("Управление остановлено.".into());
+    }
+    Ok(())
+}
+
 fn radio_kind(s: &str) -> Result<(RadioKind, &'static str), ToolError> {
     match s {
         "wifi" => Ok((RadioKind::Wifi, "Wi-Fi")),
@@ -76,7 +85,7 @@ impl Tool for RadioTool {
         &self,
         args: Value,
         _a: Approval,
-        _c: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let (kind, name) = radio_kind(arg_str(&args, "device")?)?;
         let action = arg_str(&args, "action")?;
@@ -87,12 +96,16 @@ impl Tool for RadioTool {
             _ => None,
         };
         // WinRT calls block; keep them off the async workers.
-        let state = tokio::task::spawn_blocking(move || {
+        let state = tokio::task::spawn_blocking(mika_core::work_order::captured(move || {
             if let Some(on) = want {
+                if cancel.is_cancelled() {
+                    return Err("Управление остановлено.".into());
+                }
+                ensure_control()?;
                 radios.set(kind, on)?;
             }
             radios.get(kind)
-        })
+        }))
         .await
         .map_err(|e| failed(e.to_string()))?
         .map_err(failed)?;
@@ -186,6 +199,7 @@ impl Tool for BrightnessTool {
     ) -> Result<ToolOutput, ToolError> {
         if arg_str(&args, "action")? == "set" {
             let level = arg_u64(&args, "level").unwrap_or(50).min(100);
+            ensure_control().map_err(failed)?;
             self.powershell(&wmi_set(level), cancel).await?;
             return Ok(ToolOutput::new(format!("Яркость {level}%.")));
         }

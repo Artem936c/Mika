@@ -1,0 +1,34 @@
+[data-bundle]{scroll-margin-top:18px;font-variant-numeric:tabular-nums;min-width:0}
+.bundle-title,.bundle-save,.bundle-intro>div,.bundle-sources,.bundle-diff,.bundle-switch b{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;
+}
+.bundle-save{margin:18px 0 8px;padding-top:16px;border-top:1px solid var(--line)}
+.bundle-intro,.bundle-sources{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}
+.bundle-sources h3{width:100%}
+.bundle-diff,.bundle-intro>div,.bundle-sources{justify-content:flex-start}
+.bundle-diff{font-weight:720;letter-spacing:-.03em;font-size:21px}
+.bundle-diff del{color:var(--warning)}
+[data-papers] .bundle-sources button,[data-papers] [data-bundle-back]{font-size:13px}
+.bundle-switch{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
+[data-papers] .bundle-switch button{display:grid;text-align:left;gap:0;justify-content:stretch;padding:10px 12px}
+[data-papers] .bundle-switch .conflict{color:var(--warning)}
+.bundle-switch b{gap:3px}
+.bundle-switch small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[data-papers] .bundle-location{font-size:13px;margin-top:13px}
+.bundle-slides{margin-top:15px}
+.bundle-slides section:first-child{
+ background:radial-gradient(ellipse at 90% 4%,#544486 0%,transparent 56%),#262144;
+ color:white;padding:clamp(16px,3cqw,29px);border-radius:11px
+}
+.bundle-slides section:first-child>span{font-size:12px;color:#dfd5ff;font-weight:680}
+.bundle-slides strong{font-size:clamp(30px,4.6cqw,47px);display:block;letter-spacing:-.04em}
+.bundle-slides .bundle-chart{display:grid;gap:12px;grid-template-columns:17% 1fr 24%;align-items:center;margin-top:14px;font-size:13px}
+.bundle-chart b:last-child{text-align:right}
+.bundle-chart i{height:9px;border-radius:3px;background:#b8afff}
+.bundle-chart:first-of-type i{background:#70dcba}
+.bundle-slides .bundle-chart:nth-last-child(3) i{background:#70dcba}
+[data-papers] .bundle-slides>p{margin:8px 0 16px;white-space:pre-wrap;font-size:13px}
+@container papers (max-width:540px){
+ .bundle-switch{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .bundle-slides .bundle-chart{grid-template-columns:22% 1fr 30%;gap:6px}
+}

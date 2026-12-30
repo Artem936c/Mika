@@ -1,5 +1,6 @@
 <script lang="ts">
   // Plan of the running task: steps with their state, progress and a stop button.
+  import { invoke } from '@tauri-apps/api/core';
   import Icon from './Icon.svelte';
   import { t } from './i18n';
   import { progress, type TaskView } from './task';
@@ -7,26 +8,69 @@
   let { task, onstop, onhide }: { task: TaskView; onstop: () => void; onhide: () => void } = $props();
 
   const p = $derived(progress(task));
+  const waiting = $derived(task.order?.phase === 'paused' || task.order?.phase === 'waiting');
+  let sending = $state(false);
+  let errorAt = $state(0);
+
+  async function act(action: 'pause' | 'resume' | 'cancel') {
+    const order = task.order;
+    if (!order) return onstop();
+    if (sending && action !== 'cancel') return;
+    sending = true;
+    errorAt = 0;
+    const ok = await invoke<boolean>('order_action', {
+      taskId: order.task_id, epoch: order.epoch, action,
+    }).catch(() => false);
+    if (!ok) errorAt = order.seq;
+    sending = false;
+  }
 </script>
 
 <div class="task" class:fin={task.finished} class:bad={task.finished && !task.ok}>
   <div class="head">
     <b title={task.title}>{task.title}</b>
     <span class="cnt">
-      {#if task.finished}{t(task.ok ? 'task.done' : 'task.failed')} · {/if}{t('task.progress', { done: p.done, total: p.total })}
+      {#if task.order}
+        <span role="status" class:wait={waiting}>
+          {task.order.phase === 'completed' && !task.ok ? t('task.failed') : t(`task.phase.${task.order.phase}`)}
+        </span>
+      {:else if task.finished}
+        {t(task.ok ? 'task.done' : 'task.failed')}
+      {/if}
+      {#if p.total}
+        {#if task.order || task.finished} · {/if}{t('task.progress', { done: p.done, total: p.total })}
+      {/if}
     </span>
-    <span class="bar"><i style:width="{p.total ? (p.done / p.total) * 100 : 0}%"></i></span>
+    {#if p.total}
+      <span class="bar"><i style:width="{(p.done / p.total) * 100}%"></i></span>
+    {/if}
     {#if task.finished}
       <button class="ib sm" title={t('task.hide')} aria-label={t('task.hide')} onclick={onhide}><Icon name="x" size={13} /></button>
     {:else}
-      <button class="ib sm stop" title={t('task.stop')} aria-label={t('task.stop')} onclick={onstop}><Icon name="stop" size={13} /></button>
+      <button class="ib sm stop" title={t('task.stop')} aria-label={t('task.stop')} onclick={() => act('cancel')}><Icon name="stop" size={13} /></button>
     {/if}
   </div>
+  {#if task.order?.windows}
+    <div class="access">
+      <Icon name="mon" size={12} />{t('task.phase.windows', { count: task.order.windows })}
+      {#if task.order.focus} · {t('task.phase.focus')}{/if}
+      {#if task.order.phase === 'paused'}
+        <button class="bt sm" disabled={sending} onclick={() => act('resume')}>{t('task.resume')}</button>
+      {:else}
+        <button class="bt sm" disabled={sending} onclick={() => act('pause')}>{t('task.pause')}</button>
+      {/if}
+    </div>
+  {/if}
+  {#if task.order?.seq === errorAt && !task.finished}
+    <div class="error" role="alert">{t(task.order.phase === 'paused' ? 'task.resume_failed' : 'task.action_failed')}</div>
+  {/if}
+  {#if p.total}
   <ol>
     {#each task.steps as s, i (i)}
-      <li class={s.status} title={t(`task.status.${s.status}`)}>
+      <li class={s.status} title={s.status === 'active' && task.order ? t(`task.phase.${task.order.phase}`) : t(`task.status.${s.status}`)}>
         <span class="mk">
-          {#if s.status === 'active'}<span class="orb"></span>
+          {#if s.status === 'active' && !task.finished}
+            {#if waiting}<span class="pause-mark"></span>{:else}<span class="orb"></span>{/if}
           {:else if s.status === 'done'}<Icon name="check" size={12} />
           {:else if s.status === 'failed'}<Icon name="x" size={12} />
           {:else}<i class="dot"></i>{/if}
@@ -35,6 +79,7 @@
       </li>
     {/each}
   </ol>
+  {/if}
 </div>
 
 <style>
@@ -68,7 +113,12 @@
     font-size: 13px;
     font-weight: 700;
   }
+  .access { color: var(--mute); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }
+  .access button { margin-left: auto; }
+  .error { margin-top: 5px; font-size: 12px; color: var(--bad); }
+  .wait { color: var(--warn); }
   .cnt {
+    margin-left: auto;
     flex: none;
     color: var(--mute);
     font-variant-numeric: tabular-nums;
@@ -146,6 +196,12 @@
     height: 5px;
     border-radius: 50%;
     background: rgba(255, 255, 255, 0.3);
+  }
+  .pause-mark {
+    width: 7px;
+    height: 9px;
+    border-inline: 2px solid var(--warn);
+    box-sizing: border-box;
   }
   .orb {
     width: 11px;

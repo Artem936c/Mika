@@ -1,11 +1,10 @@
+import { sampleFigure } from './model/figure';
 import { describe, expect, it } from 'vitest';
 import {
   BLINK,
   EMOTION_ORDER,
   EYE_LAYERS,
-  MOTIONS,
   MOUTH_LAYERS,
-  POKE_MOTION,
   blinkPause,
   canGesture,
   gesturePause,
@@ -41,12 +40,10 @@ describe('idle life and motion', () => {
     expect(gesturePause(0.999)).toBeLessThanOrEqual(10000);
   });
 
-  it('every emotion but neutral moves the body once', () => {
-    for (const e of EMOTION_ORDER) {
-      if (e === 'neutral') expect(MOTIONS[e]).toBeUndefined();
-      else expect(MOTIONS[e]!.frames.length, e).toBeGreaterThan(1);
-    }
-    expect(POKE_MOTION.ms).toBeGreaterThan(0);
+  it('every expression has a distinct pose anchored at the hips', () => {
+    const poses = EMOTION_ORDER.map((e) => sampleFigure({ elapsed: 1, idle: false }, e, 0));
+    expect(new Set(poses.map(p => JSON.stringify(p))).size).toBe(EMOTION_ORDER.length);
+    for (const pose of poses) expect(pose.hips).toBe(0);
   });
 });
 

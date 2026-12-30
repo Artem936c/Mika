@@ -239,6 +239,17 @@ impl Tool for ReadFileTool {
     }
 }
 
+async fn append_to(
+    file: &mut (impl tokio::io::AsyncWrite + Unpin),
+    data: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    file.write_all(data).await?;
+    // A Tokio File may have accepted the final buffer but not yet written
+    // it. Wait for the write and propagate late errors before claiming success.
+    file.flush().await
+}
+
 pub struct WriteFileTool {
     pub user_profile: String,
 }
@@ -297,14 +308,13 @@ impl Tool for WriteFileTool {
                 .map_err(|e| failed(e.to_string()))?;
         }
         if arg_bool(&args, "append") {
-            use tokio::io::AsyncWriteExt;
             let mut f = tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&p)
                 .await
                 .map_err(|e| failed(e.to_string()))?;
-            f.write_all(text.as_bytes())
+            append_to(&mut f, text.as_bytes())
                 .await
                 .map_err(|e| failed(e.to_string()))?;
         } else {
@@ -538,9 +548,9 @@ mod tests {
     #[tokio::test]
     async fn find_files_matches_name_case_insensitive() {
         let (d, prof) = profile();
-        std::fs::create_dir_all(d.path().join("Documents\\Отчёты")).unwrap();
-        std::fs::write(d.path().join("Documents\\Отчёты\\Годовой ОТЧЁТ.docx"), b"").unwrap();
-        std::fs::write(d.path().join("Documents\\other.txt"), b"").unwrap();
+        std::fs::create_dir_all(d.path().join("Documents/Отчёты")).unwrap();
+        std::fs::write(d.path().join("Documents/Отчёты/Годовой ОТЧЁТ.docx"), b"").unwrap();
+        std::fs::write(d.path().join("Documents/other.txt"), b"").unwrap();
         let out = run(
             &FindFilesTool { user_profile: prof },
             json!({"query": "отчёт"}),
@@ -551,6 +561,17 @@ mod tests {
         assert!(out.contains("Отчёты"), "{out}");
         assert!(out.contains("Годовой ОТЧЁТ.docx"), "{out}");
         assert!(!out.contains("other.txt"));
+    }
+
+    #[tokio::test]
+    async fn append_acknowledges_only_bytes_visible_to_a_reader() {
+        let mut file = tokio::io::BufWriter::new(Vec::<u8>::new());
+        append_to(&mut file, b"line 2").await.unwrap();
+        assert_eq!(file.get_ref(), b"line 2");
+        let (writer, reader) = tokio::io::duplex(16);
+        drop(reader);
+        let mut failed = tokio::io::BufWriter::new(writer);
+        assert!(append_to(&mut failed, b"not saved").await.is_err());
     }
 
     #[tokio::test]

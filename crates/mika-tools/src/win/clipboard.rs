@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{
+    GetLastError, GlobalFree, SetLastError, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -13,6 +15,40 @@ use windows::Win32::System::Memory::{
 };
 
 use crate::sys::{Clipboard, SavedClip};
+use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+/// EmptyClipboard needs an owner. The worker owns this message-only static
+/// window until *after* CloseClipboard. All formats are rendered eagerly.
+struct Owner(HWND);
+impl Owner {
+    fn new() -> Result<Self, String> {
+        // SAFETY: system class, constant wide strings, no caller data.
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map(Self)
+        .map_err(|_| "Не удалось подготовить буфер обмена.".to_string())
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: valid window owned by this thread, destroyed exactly once.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
 
 /// Standard clipboard format of a file list.
 const CF_HDROP: u32 = 15;
@@ -66,9 +102,12 @@ struct Opened;
 
 impl Opened {
     fn new() -> Result<Self, String> {
+        Self::open(None)
+    }
+    fn open(owner: Option<HWND>) -> Result<Self, String> {
         for _ in 0..10 {
             // SAFETY: no pointers; `Drop` closes it.
-            if unsafe { OpenClipboard(None) }.is_ok() {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Ok(Opened);
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -104,24 +143,129 @@ fn read(format: u32) -> Option<Vec<u8>> {
     }
 }
 
-/// Hands a copy of the bytes to the open clipboard.
-fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
-    // SAFETY: the memory is allocated, filled within its size and handed to
-    // the clipboard, which owns it after a successful SetClipboardData.
-    unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
-            .map_err(|_| "не хватило памяти".to_string())?;
-        let ptr = GlobalLock(mem) as *mut u8;
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(mem));
-            return Err("не хватило памяти".into());
+/// Allocate every block before emptying the clipboard. Blocks that were
+/// not handed to Windows are freed even on a partial failure.
+struct Block(u32, HGLOBAL);
+impl Block {
+    fn new(format: u32, bytes: &[u8]) -> Result<Self, String> {
+        if format == 0 || bytes.is_empty() {
+            return Err(UNSAFE.to_owned());
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-        let _ = GlobalUnlock(mem);
-        if SetClipboardData(format, Some(HANDLE(mem.0))).is_err() {
-            let _ = GlobalFree(Some(mem));
-            return Err("Windows не принял данные в буфер обмена".into());
+        // SAFETY: copy within the allocated block while locked.
+        unsafe {
+            let block = Self(
+                format,
+                GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+                    .map_err(|_| "Не хватило памяти.".to_owned())?,
+            );
+            let ptr = GlobalLock(block.1) as *mut u8;
+            if ptr.is_null() {
+                return Err("Не хватило памяти.".into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            let _ = GlobalUnlock(block.1);
+            Ok(block)
         }
+    }
+    fn put(self) -> Result<(), String> {
+        // SAFETY: holds the clipboard open. Ownership only changes on success.
+        unsafe { SetClipboardData(self.0, Some(HANDLE(self.1 .0))) }
+            .map_err(|_| "Windows не принял данные в буфер обмена.".to_string())?;
+        std::mem::forget(self);
+        Ok(())
+    }
+}
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: this handle belongs to us until a successful put.
+        let _ = unsafe { GlobalFree(Some(self.1)) };
+    }
+}
+
+const UNSAFE:&str="Буфер изменился или содержит данные, которые нельзя надёжно вернуть. Результат оставлен для просмотра.";
+
+/// Strict mode is for a preview the user wants to apply. Avoid reading
+/// unknown handle types or discarding custom data from the user's last copy.
+fn save_open(strict: bool) -> Result<SavedClip, String> {
+    let kept: Vec<u32> = KEPT.into_iter().chain(kept_named()).collect();
+    let marks = history_marks();
+    let cloud = register(w!("CanUploadToCloudClipboard"));
+    let mut formats = Vec::new();
+    let mut size = 0usize;
+    let (mut text_alias, mut bitmap_alias) = (false, false);
+    let mut format = 0;
+    loop {
+        // SAFETY: exclusive clipboard access. Distinguish an empty clipboard
+        // from an enumeration failure before proceeding with a paste.
+        unsafe {
+            SetLastError(ERROR_SUCCESS);
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                if strict && GetLastError() != ERROR_SUCCESS {
+                    return Err(UNSAFE.into());
+                }
+                break;
+            }
+        }
+        let data = if marks.contains(&format) || format == cloud {
+            if strict && marks[..2].contains(&format) {
+                return Err(UNSAFE.into());
+            }
+            Some(read(format).unwrap_or_else(|| 0u32.to_le_bytes().to_vec()))
+        } else if kept.contains(&format) {
+            read(format)
+        } else {
+            // Windows synthesizes legacy text/bitmap aliases automatically.
+            if !strict {
+                continue;
+            }
+            match format {
+                1 | 7 => {
+                    text_alias = true;
+                    continue;
+                }
+                2 => {
+                    bitmap_alias = true;
+                    continue;
+                }
+                _ => {}
+            }
+            return Err(UNSAFE.into());
+        };
+        if let Some(bytes) = data {
+            size = size.saturating_add(bytes.len());
+            if strict && size > MAX_FORMAT_BYTES {
+                return Err(UNSAFE.into());
+            }
+            formats.push((format, bytes));
+        } else if strict {
+            return Err(UNSAFE.into());
+        }
+    }
+    if (text_alias && !formats.iter().any(|(f, _)| *f == 13))
+        || (bitmap_alias && !formats.iter().any(|(f, _)| *f == 8 || *f == 17))
+    {
+        return Err(UNSAFE.into());
+    }
+    Ok(SavedClip { formats })
+}
+fn prepare(saved: &SavedClip) -> Result<Vec<Block>, String> {
+    saved
+        .formats
+        .iter()
+        .map(|(format, bytes)| Block::new(*format, bytes))
+        .collect()
+}
+fn replace_open(blocks: Vec<Block>) -> Result<(), String> {
+    empty()?;
+    let mut lost = 0;
+    for b in blocks {
+        if b.put().is_err() {
+            lost += 1;
+        }
+    }
+    if lost > 0 {
+        return Err(format!("В буфер обмена не вернулись {lost} форматов."));
     }
     Ok(())
 }
@@ -151,6 +295,9 @@ pub fn drop_files(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 impl Clipboard for WinClipboard {
+    fn sequence(&self) -> Option<u32> {
+        Some(sequence())
+    }
     fn get(&self) -> Result<String, String> {
         arboard::Clipboard::new()
             .and_then(|mut c| c.get_text())
@@ -164,51 +311,72 @@ impl Clipboard for WinClipboard {
     }
 
     fn set_files(&self, paths: &[PathBuf]) -> Result<(), String> {
-        let _open = Opened::new()?;
-        empty()
-            .and_then(|_| put(CF_HDROP, &drop_files(paths)))
-            .map_err(|_| "Windows не принял файл в буфер обмена".to_string())
+        let file_list = Block::new(CF_HDROP, &drop_files(paths))?;
+        let owner = Owner::new()?;
+        let _open = Opened::open(Some(owner.0))?;
+        replace_open(vec![file_list])
     }
-
-    /// Text, a picture, files, rich text and the marks of password managers,
-    /// in the order the clipboard lists them.
     fn save(&self) -> Result<SavedClip, String> {
-        let kept: Vec<u32> = KEPT.into_iter().chain(kept_named()).collect();
-        let marks = history_marks();
-        let cloud = register(w!("CanUploadToCloudClipboard"));
         let _open = Opened::new()?;
-        let mut formats = Vec::new();
-        // SAFETY: the clipboard is open; listing its formats reads no memory.
-        let mut format = unsafe { EnumClipboardFormats(0) };
-        while format != 0 {
-            if marks.contains(&format) || format == cloud {
-                // A mark counts by being there; it may come without data.
-                let bytes = read(format).unwrap_or_else(|| 0u32.to_le_bytes().to_vec());
-                formats.push((format, bytes));
-            } else if kept.contains(&format) {
-                if let Some(bytes) = read(format) {
-                    formats.push((format, bytes));
-                }
-            }
-            // SAFETY: as above.
-            format = unsafe { EnumClipboardFormats(format) };
-        }
-        Ok(SavedClip { formats })
+        save_open(false)
+    }
+    fn restore(&self, saved: &SavedClip) -> Result<(), String> {
+        let blocks = prepare(saved)?;
+        let owner = Owner::new()?;
+        let _open = Opened::open(Some(owner.0))?;
+        replace_open(blocks)
     }
 
-    fn restore(&self, saved: &SavedClip) -> Result<(), String> {
-        let _open = Opened::new()?;
+    fn stage_text(&self, expected: u32, text: &str) -> Result<(SavedClip, u32), String> {
+        if expected == 0 || text.contains('\0') {
+            return Err(UNSAFE.into());
+        }
+        let words: Vec<u8> = text
+            .encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let marks = history_marks();
+        let staged = vec![
+            Block::new(marks[0], &1u32.to_le_bytes())?,
+            Block::new(marks[2], &0u32.to_le_bytes())?,
+            Block::new(
+                register(w!("CanUploadToCloudClipboard")),
+                &0u32.to_le_bytes(),
+            )?,
+            Block::new(13, &words)?,
+        ];
+        let owner = Owner::new()?;
+        let _open = Opened::open(Some(owner.0))?;
+        if expected != sequence() {
+            return Err(UNSAFE.into());
+        }
+        let saved = save_open(true)?;
+        let rollback = prepare(&saved)?;
+        // A delayed render can move the sequence while saving.
+        if expected != sequence() {
+            return Err(UNSAFE.into());
+        }
         empty()?;
-        let lost = saved
-            .formats
-            .iter()
-            .filter(|(format, bytes)| put(*format, bytes).is_err())
-            .count();
-        if lost > 0 {
-            return Err(format!(
-                "в буфер обмена не вернулись {lost} форматов из {}",
-                saved.formats.len()
-            ));
+        for b in staged {
+            if let Err(error) = b.put() {
+                replace_open(rollback)?;
+                return Err(error);
+            }
+        }
+        let own = sequence();
+        if own == 0 {
+            replace_open(rollback)?;
+            return Err(UNSAFE.into());
+        }
+        Ok((saved, own))
+    }
+    fn restore_staged(&self, expected: u32, saved: &SavedClip) -> Result<(), String> {
+        let blocks = prepare(saved)?;
+        let owner = Owner::new()?;
+        let _open = Opened::open(Some(owner.0))?;
+        if expected == sequence() {
+            replace_open(blocks)?;
         }
         Ok(())
     }

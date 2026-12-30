@@ -29,3 +29,7 @@ testing = []
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "release_check"
+test = true

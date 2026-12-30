@@ -344,6 +344,9 @@ fn risk_word(level: RiskLevel) -> &'static str {
 
 /// Text and buttons of a question about an action.
 pub fn confirm_message(id: u64, a: &Assessment, allow_always: bool) -> (String, Vec<Button>) {
+    if a.local_only() {
+        return (tr("provider.tg_local_only"), Vec::new());
+    }
     let text = format!(
         "Нужно подтверждение · риск {}\n{}\n\n{}\n\nПочему: {}",
         risk_word(a.level),
@@ -525,6 +528,10 @@ async fn show_unseen(api: &dyn TelegramApi, session: &Arc<Session>, owner: i64, 
         session.submit_from(typed, Origin::Telegram);
         return;
     };
+    if p.assessment.local_only() {
+        voice::tell(api, owner, &tr("provider.tg_local_only")).await;
+        return;
+    }
     let (card, buttons) = confirm_message(p.id, &p.assessment, p.allow_always);
     let text = format!("{}\n\n{card}", tr("provider.tg_question_unseen"));
     match api.send(owner, &text, &buttons).await {
@@ -560,7 +567,7 @@ pub fn outgoing(event: &Event, origin: Origin) -> Option<(String, Vec<Button>)> 
             let told =
                 job.remote && !job.silent && matches!(job.state, JobState::Done | JobState::Failed);
             told.then(|| {
-                let mark = if job.state == JobState::Done {
+                let mark = if job.state == JobState::Done && !job.incomplete() {
                     "✅"
                 } else {
                     "⚠️"
@@ -660,6 +667,11 @@ pub async fn run_bridge_with(
                             match api.send(owner, &text, &buttons).await {
                                 // What was sent is hers and the owner's: its size only.
                                 Ok(()) => {
+                                    if let Event::ConfirmRequested { id, .. } = &e {
+                                        if !buttons.is_empty() {
+                                            session.question_shown(*id, Origin::Telegram);
+                                        }
+                                    }
                                     log::debug!("sent: what={what} chars={}", text.chars().count())
                                 }
                                 Err(err) => log::warn!(
@@ -1100,6 +1112,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_temporary_permission_stays_on_the_pc_even_after_a_remote_reply() {
+        use mika_core::tools::Permission;
+        let (s, _, _) = session();
+        for kind in [
+            Permission::Window,
+            Permission::Focus,
+            Permission::Cloud,
+            Permission::Inbox,
+            Permission::Documents,
+        ] {
+            let api = FakeApi::default();
+            let confirms = s.confirms.clone();
+            let a = Assessment::new(
+                RiskLevel::Medium,
+                "private_summary",
+                "private_path",
+                "private_reason",
+            )
+            .temporary(kind);
+            let task =
+                tokio::spawn(async move { confirms.ask("pc", &a, Duration::from_secs(10)).await });
+            wait_for(|| s.confirms.pending().is_some()).await;
+            let pending = s.confirms.pending().unwrap();
+            let (line, buttons) = confirm_message(pending.id, &pending.assessment, true);
+            assert!(!line.contains("private_") && buttons.is_empty());
+            for _ in 0..2 {
+                handle_update(
+                    &api,
+                    &s,
+                    42,
+                    Update::Text {
+                        from: 42,
+                        text: "yes".into(),
+                    },
+                )
+                .await;
+            }
+            s.question_shown(pending.id, Origin::Telegram);
+            assert_ne!(s.origin(), Origin::Telegram);
+            assert!(s.question_unseen(Origin::Telegram));
+            handle_update(
+                &api,
+                &s,
+                42,
+                Update::Button {
+                    from: 42,
+                    callback_id: "invalid".into(),
+                    data: format!("c:{}:once", pending.id),
+                },
+            )
+            .await;
+            assert!(api
+                .sent
+                .lock()
+                .iter()
+                .all(|(_, text, buttons)| !text.contains("private_") && buttons.is_empty()));
+            assert!(s
+                .confirms
+                .answer(pending.id, Answer::Once, DecidedBy::Telegram)
+                .is_err());
+            assert_eq!(s.confirms.pending(), Some(pending.clone()));
+            s.confirms
+                .answer(pending.id, Answer::Once, DecidedBy::Button)
+                .unwrap();
+            assert_eq!(task.await.unwrap(), (Answer::Once, DecidedBy::Button));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_or_unseen_buttons_cannot_authorize_a_new_question() {
+        let mut prior = None;
+        for _ in 0..2 {
+            let (s, _, _) = session();
+            let confirms = s.confirms.clone();
+            let a = Assessment::new(RiskLevel::Low, "time", "now", "test");
+            let task =
+                tokio::spawn(
+                    async move { confirms.ask("time", &a, Duration::from_secs(10)).await },
+                );
+            wait_for(|| s.confirms.pending().is_some()).await;
+            let id = s.confirms.pending().unwrap().id;
+            assert!(id > 0 && id < (1_u64 << 53));
+            assert!(s
+                .confirms
+                .answer(id, Answer::Once, DecidedBy::Telegram)
+                .is_err());
+            s.question_shown(id, Origin::Telegram);
+            if let Some(stale) = prior {
+                assert_ne!(id, stale);
+                assert!(s
+                    .confirms
+                    .answer(stale, Answer::Once, DecidedBy::Telegram)
+                    .is_err());
+            }
+            s.confirms
+                .answer(id, Answer::Once, DecidedBy::Telegram)
+                .unwrap();
+            assert_eq!(task.await.unwrap(), (Answer::Once, DecidedBy::Telegram));
+            prior = Some(id);
+        }
+    }
+
+    #[tokio::test]
     async fn a_card_that_did_not_reach_telegram_leaves_the_question_unseen() {
         /// Sends nothing.
         struct Offline;
@@ -1156,6 +1271,7 @@ mod tests {
             tokio::spawn(async move { confirms.ask("power", &high, Duration::from_secs(5)).await });
         wait_for(|| s.confirms.pending().is_some()).await;
         let id = s.confirms.pending().unwrap().id;
+        s.question_shown(id, Origin::Telegram);
         let forged = Update::Button {
             from: 42,
             callback_id: "cb".into(),
@@ -1194,6 +1310,7 @@ mod tests {
     fn a_finished_job_is_told_in_telegram_only_when_it_was_started_there_and_not_when_silent() {
         let made = |state: JobState, silent: bool, remote: bool| Event::BgJobUpdated {
             job: mika_core::bgjobs::JobView {
+                mark: None,
                 id: 3,
                 kind: "video_compress".into(),
                 title: "Сжать «отпуск.mp4»".into(),

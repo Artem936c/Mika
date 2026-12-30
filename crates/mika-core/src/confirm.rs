@@ -1,6 +1,6 @@
 //! Open confirmation requests. One at a time: tools run one after another.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,18 +71,19 @@ pub struct PendingView {
 struct Pending {
     view: PendingView,
     tx: oneshot::Sender<(Answer, DecidedBy)>,
+    sent_to_phone: bool,
 }
 
 pub struct Confirmations {
     bus: EventBus,
     state: StateHandle,
-    next_id: AtomicU64,
     pending: Mutex<Option<Pending>>,
 }
 
 /// Closes the request if the asking future is dropped (the reply was stopped).
 struct DropGuard<'a> {
     owner: &'a Confirmations,
+    restore: AssistantState,
     id: u64,
     done: bool,
 }
@@ -95,6 +96,7 @@ impl Drop for DropGuard<'_> {
         let mut p = self.owner.pending.lock();
         if p.as_ref().is_some_and(|p| p.view.id == self.id) {
             *p = None;
+            self.owner.state.restore_confirmation(self.restore);
             drop(p);
             log::info!("question dropped: id={} the reply was stopped", self.id);
             self.owner.bus.publish(Event::ConfirmResolved {
@@ -111,7 +113,6 @@ impl Confirmations {
         Arc::new(Self {
             bus,
             state,
-            next_id: AtomicU64::new(1),
             pending: Mutex::new(None),
         })
     }
@@ -123,7 +124,12 @@ impl Confirmations {
         assessment: &Assessment,
         timeout: Duration,
     ) -> (Answer, DecidedBy) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // Buttons can outlive the process. Keep ids exactly representable in JS.
+        let mut random = [0u8; 8];
+        if SystemRandom::new().fill(&mut random).is_err() {
+            return (Answer::Deny, DecidedBy::Policy);
+        }
+        let id = (u64::from_le_bytes(random) & ((1_u64 << 52) - 1)) + 1;
         let (tx, rx) = oneshot::channel();
         let view = PendingView {
             id,
@@ -131,12 +137,27 @@ impl Confirmations {
             assessment: assessment.clone(),
             allow_always: forever_block_for(assessment).is_none(),
         };
-        *self.pending.lock() = Some(Pending {
-            view: view.clone(),
-            tx,
-        });
+        let restore = {
+            let mut pending = self.pending.lock();
+            // A background request must never replace the owner's open
+            // question. No second prompt is accepted without a fresh action.
+            if pending.is_some() {
+                return (Answer::Deny, DecidedBy::Policy);
+            }
+            *pending = Some(Pending {
+                view: view.clone(),
+                tx,
+                sent_to_phone: false,
+            });
+            if tool == "cloud_disclosure" {
+                self.state.get()
+            } else {
+                AssistantState::Thinking
+            }
+        };
         let mut guard = DropGuard {
             owner: self,
+            restore,
             id,
             done: false,
         };
@@ -147,6 +168,9 @@ impl Confirmations {
             view.allow_always,
             timeout.as_secs()
         );
+        if let Some(order) = crate::work_order::current() {
+            order.progress(crate::work_order::Phase::Waiting);
+        }
         self.state.set(AssistantState::AwaitingConfirm);
         self.bus.publish(Event::ConfirmRequested {
             id,
@@ -173,8 +197,29 @@ impl Confirmations {
             answer: result.0,
             by: result.1,
         });
-        self.state.set(AssistantState::Thinking);
+        if self.pending.lock().is_none() {
+            self.state.restore_confirmation(restore);
+        }
         result
+    }
+
+    pub(crate) fn sent_to_phone(&self, id: u64) -> bool {
+        let mut slot = self.pending.lock();
+        let Some(p) = slot
+            .as_mut()
+            .filter(|p| p.view.id == id && !p.view.assessment.local_only())
+        else {
+            return false;
+        };
+        p.sent_to_phone = true;
+        true
+    }
+
+    pub(crate) fn unseen_on_phone(&self, id: u64) -> bool {
+        self.pending
+            .lock()
+            .as_ref()
+            .is_none_or(|p| p.view.id != id || !p.sent_to_phone || p.view.assessment.local_only())
     }
 
     pub fn answer(&self, id: u64, answer: Answer, by: DecidedBy) -> Result<(), ConfirmError> {
@@ -182,6 +227,9 @@ impl Confirmations {
         let Some(p) = slot.as_ref().filter(|p| p.view.id == id) else {
             return Err(ConfirmError::NotPending);
         };
+        if by == DecidedBy::Telegram && (p.view.assessment.local_only() || !p.sent_to_phone) {
+            return Err(ConfirmError::NotPending);
+        }
         if answer == Answer::Always {
             if let Some(why) = forever_block_for(&p.view.assessment) {
                 return Err(ConfirmError::ForeverNotAllowed(why));

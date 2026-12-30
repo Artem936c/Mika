@@ -36,12 +36,12 @@ const caring: Manner = {
   hands: 1,
   actions: ['hair', 'look_around', 'look_hand'],
   actionPause: 1,
-  autoPoses: ['clasped', 'relaxed', 'behind'],
+  autoPoses: ['relaxed', 'behind', 'hip'],
   rest: null,
 };
 
 export const MANNERS: Record<MannerId, Manner> = {
-  // Soft: the head a little to one side, the hands held before her.
+  // Soft: the head a little to one side, the arms at ease.
   caring,
   // Lively: the head up and tilted, more sway, bigger hands, more often busy.
   cheerful: {
@@ -60,17 +60,17 @@ export const MANNERS: Record<MannerId, Manner> = {
     hands: 0.8,
     actions: ['look_around', 'look_hand'],
     actionPause: 1.5,
-    autoPoses: ['relaxed', 'clasped'],
+    autoPoses: ['relaxed', 'behind'],
     rest: null,
   },
-  // The chin up, a hand on the hip or the arms crossed.
+  // The chin up, a hand on the hip or loose at her side.
   bold: {
     carriage: [-4, 0, 0],
     sway: 1.1,
     hands: 1.2,
     actions: ['stretch', 'look_around', 'hair'],
     actionPause: 1,
-    autoPoses: ['hip', 'crossed'],
+    autoPoses: ['hip', 'relaxed'],
     rest: null,
   },
   // Upright and composed: hardly any sway, rare idle actions.
@@ -80,7 +80,7 @@ export const MANNERS: Record<MannerId, Manner> = {
     hands: 0.8,
     actions: ['look_hand', 'look_around'],
     actionPause: 1.6,
-    autoPoses: ['clasped', 'behind'],
+    autoPoses: ['relaxed', 'behind'],
     rest: null,
   },
   // The head cocked to one side, a hand on the hip.
@@ -90,7 +90,7 @@ export const MANNERS: Record<MannerId, Manner> = {
     hands: 1.1,
     actions: ['hair', 'look_hand', 'look_around'],
     actionPause: 1,
-    autoPoses: ['hip', 'crossed'],
+    autoPoses: ['hip', 'relaxed'],
     rest: null,
   },
   // The head hangs, she barely moves, stretches now and then, and her eyes droop.
@@ -125,7 +125,7 @@ const arms = (pose: RigPose): RigPose =>
   Object.fromEntries(Object.entries(pose).filter(([bone]) => /Shoulder|Arm|Hand|Thumb|Index|Middle|Ring|Little/.test(bone)));
 
 const crossed = arms(REST_POSES.crossed);
-const atChest = arms(STATE_BODY.listening);
+const atEase = arms(STATE_BODY.listening);
 const startledArms = arms(EMOTION_BODY.surprise);
 
 /** Cross: she turns away with her arms crossed and shakes her head once. */
@@ -148,12 +148,12 @@ const STARTLE: Timeline = {
   ],
 };
 
-/** Shy of a touch: the hands go to her chest, the head down and away. */
+/** Shy of a touch: the head down and away. */
 const DUCK: Timeline = {
   ms: 1600,
   keys: [
-    { ...atChest, head: [12, -10, -4] },
-    { ...atChest, head: [12, -14, -5] },
+    { ...atEase, head: [12, -10, -4] },
+    { ...atEase, head: [12, -14, -5] },
   ],
 };
 
@@ -169,12 +169,12 @@ const DROWSE: Timeline = {
   keys: [{ head: [8, 0, 8] }, { head: [11, 0, 10] }],
 };
 
-/** Worried: the hands at her chest, the head down. */
+/** Worried: the head down. */
 const HUDDLE: Timeline = {
   ms: 1600,
   keys: [
-    { ...atChest, head: [8, 6, 0] },
-    { ...atChest, head: [9, 8, 0] },
+    { ...atEase, head: [8, 6, 0] },
+    { ...atEase, head: [9, 8, 0] },
   ],
 };
 

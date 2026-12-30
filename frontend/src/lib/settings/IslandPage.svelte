@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
+  import WindowField from '../widgets/WindowField.svelte';
   import Switch from '../Switch.svelte';
   import { t } from '../i18n';
   import { PALETTES, THEMES, accentShades, apply as applyTheme, type ThemeId, type ThemeView } from '../theme';
@@ -153,9 +154,11 @@
     {/each}
   </div>
 {/if}
+<div class="field-preview"><WindowField /></div>
 {#if error}<p class="err">{error}</p>{/if}
 
 <style>
+  .field-preview {margin-top:22px}
   .line {
     display: flex;
     gap: 8px;

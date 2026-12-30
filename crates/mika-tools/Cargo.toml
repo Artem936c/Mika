@@ -6,27 +6,59 @@ publish.workspace = true
 
 [dependencies]
 mika-core.workspace = true
-arboard.workspace = true
 async-trait.workspace = true
+base64.workspace = true
+libloading = "0.7.4"
+qrcodegen = "1.8.0"
+ring.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 png.workspace = true
 chrono.workspace = true
+cfb = "0.14"
+jiff = "0.2"
 flate2.workspace = true
+quick-xml = "0.42"
+sha2.workspace = true
+sha1 = "0.10"
+ignore = "0.4"
+crc32fast = "1"
+zip = { version = "6.0", default-features = false }
+csv = "1.4"
+encoding_rs = "0.8"
+pulldown-cmark = { version = "0.13", default-features = false }
+dejavu = "=2.37.0"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+lopdf = { version = "0.48", default-features = false }
 futures.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+semver = "1"
+proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
+syn = { version = "=2.0.119", default-features = false, features = ["full", "parsing"] }
+toml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sysinfo.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 tokio-tungstenite.workspace = true
-windows.workspace = true
+arboard.workspace = true
+sysinfo.workspace = true
+windows = { workspace = true, features = ["Win32_System_WindowsProgramming","Win32_System_Performance","Win32_System_Ole"] }
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_System_Com"] }
 windows-collections.workspace = true
+windows-core = "0.62"
 winreg.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 mika-core = { workspace = true, features = ["testing"] }

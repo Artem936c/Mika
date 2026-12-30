@@ -10,38 +10,101 @@ pub mod calendar;
 pub mod cliphist;
 pub mod commands;
 pub mod costs;
+pub mod csv_document;
 pub mod day;
+pub mod day_widgets;
+pub mod demonstration;
+pub mod desktop_route;
 pub mod devices;
 pub mod direct;
 pub mod docs;
+pub mod document_anchor;
+pub mod document_compare;
+#[cfg(any(windows, test))]
+pub mod document_editor;
+pub mod document_fidelity;
+pub mod document_import;
+pub mod document_probe;
 pub mod ffmpeg;
 pub mod files;
 pub mod focus;
+pub mod game_scene;
+pub mod game_session;
+pub mod ide_bridge;
 pub mod image;
+pub mod inbox;
+pub mod inbox_source;
 pub mod info;
 pub mod journal;
+pub mod live_widgets;
+pub mod mail_folder;
 pub mod media;
 pub mod memory;
 pub mod messenger;
 pub mod notes;
 pub mod notify;
+pub mod observation;
 pub mod observe;
+mod office_package;
+pub mod page_layout;
+pub mod papers;
+mod pdf_forms;
+mod pdf_pages;
+mod pdf_redact;
+mod pdf_verify;
+pub mod personal_telegram;
+pub mod pointer;
+pub mod presentation;
+pub mod project_apply;
+mod project_commands;
+pub mod project_contracts;
+pub mod project_create;
+pub mod project_debug;
+mod project_examples;
+mod project_git;
+pub mod project_inspect;
+pub mod project_preview;
+mod project_process;
+pub mod project_profiles;
+pub mod project_release;
+pub mod project_remote;
+pub mod project_review;
+pub mod project_review_notes;
+pub mod project_run;
+pub mod project_snapshot;
 pub mod rdp;
+mod read_guard;
 pub mod reminders;
+pub mod replay;
+pub mod report_content;
+pub mod report_pdf;
 pub mod research;
 pub mod screen;
 pub mod search;
+pub mod selection_ref;
 pub mod settings;
 pub mod shell;
 pub mod skills;
 pub mod sys;
 pub mod system;
+mod table_ocr;
+pub mod target_grid;
+pub mod telegram_desktop;
+pub mod text_document;
 pub mod todos;
+pub mod transfer_checks;
 pub mod ui;
 pub mod usage;
+pub mod voice_note;
 pub mod watch;
 pub mod web;
+pub mod widget_region;
+#[cfg(windows)]
 pub mod win;
+pub mod word_document;
+pub mod word_wrap;
+pub mod workbook;
+pub mod workspace;
 
 mod grid;
 mod util;
@@ -125,6 +188,7 @@ const HINTS: &[(&str, &str)] = &[
         "ui_read",
         "что в окне программы; первый шаг перед нажатием или вводом в окне",
     ),
+    ("ui_drag", "перетащить элемент мышью в другую область того же окна"),
     ("ui_click", "нажать кнопку или пункт в окне программы"),
     ("ui_type", "напечатать текст в окне программы"),
     ("ui_keys", "нажать клавиши в окне программы"),
@@ -181,12 +245,16 @@ const HINTS: &[(&str, &str)] = &[
         "вопрос по своим документам: договор, инструкция, что написано в файлах",
     ),
     (
+        "telegram_scroll",
+        "открыть личный чат Telegram прокруткой, проверить тёзок и заголовок, без поиска и отправки",
+    ),
+    (
         "messenger_send",
         "написать или отправить картинку, фото, файл человеку или в чат Telegram; путь к файлу — в file, не в text",
     ),
     (
         "chat_watch",
-        "отвечать кому-то в Telegram за пользователя, следить за перепиской",
+        "добавить имя для выбора чата Telegram без доступа к сообщениям",
     ),
     (
         "trigger_create",
@@ -299,14 +367,14 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
     reg.register(Arc::new(TaskStepTool(env.shared.tasks.clone())));
 
     if on("system") {
-        reg.register(Arc::new(system::VolumeTool(env.volume.clone())));
-        reg.register(Arc::new(system::AppVolumeTool(env.volume.clone())));
-        reg.register(Arc::new(system::PowerTool(env.power.clone())));
-        reg.register(Arc::new(system::ClipboardTool(env.clipboard.clone())));
+        reg.register_desktop(Arc::new(system::VolumeTool(env.volume.clone())));
+        reg.register_desktop(Arc::new(system::AppVolumeTool(env.volume.clone())));
+        reg.register_desktop(Arc::new(system::PowerTool(env.power.clone())));
+        reg.register_desktop(Arc::new(system::ClipboardTool(env.clipboard.clone())));
         reg.register(Arc::new(system::SystemInfoTool(env.probe.clone())));
         reg.register(Arc::new(system::SystemHealthTool(env.probe.clone())));
         reg.register(Arc::new(system::ProcessesTool(env.probe.clone())));
-        reg.register(Arc::new(system::KillProcessTool(env.runner.clone())));
+        reg.register_desktop(Arc::new(system::KillProcessTool(env.runner.clone())));
         reg.register(Arc::new(usage::ScreenTimeTool {
             store: usage::UsageStore(env.db.clone()),
             enabled: env.shared.app_time_on.clone(),
@@ -315,8 +383,8 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
             history: env.shared.clips.clone(),
             enabled: env.shared.clipboard_on.clone(),
         }));
-        reg.register(Arc::new(devices::RadioTool(env.radios.clone())));
-        reg.register(Arc::new(devices::BrightnessTool(env.runner.clone())));
+        reg.register_desktop(Arc::new(devices::RadioTool(env.radios.clone())));
+        reg.register_desktop(Arc::new(devices::BrightnessTool(env.runner.clone())));
         // The journal the app installed: what it did and what failed.
         reg.register(Arc::new(journal::JournalReadTool(None)));
     }
@@ -334,23 +402,36 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
     };
 
     if on("apps") {
-        reg.register(Arc::new(
+        reg.register_desktop(Arc::new(
             apps::OpenAppTool::with_start_menu(env.launcher.clone())
                 .waiting_for_window(env.windows.clone(), ui_env.own_process.clone()),
         ));
         // Tabs are read like the rest of a window: only with the window tools on.
         let tabs_ui = on("windows").then(|| env.ui.clone());
-        reg.register(Arc::new(apps::ListWindowsTool {
+        reg.register_desktop(Arc::new(apps::ListWindowsTool {
             windows: env.windows.clone(),
             ui: tabs_ui.clone(),
         }));
-        reg.register(Arc::new(apps::FocusWindowTool {
+        reg.register_desktop(Arc::new(apps::FocusWindowTool {
             windows: env.windows.clone(),
             ui: tabs_ui,
         }));
-        reg.register(Arc::new(apps::CloseAppTool(env.windows.clone())));
-        reg.register(Arc::new(ui::ArrangeWindowTool(ui_env.clone())));
-        reg.register(Arc::new(messenger::MessengerSendTool(screen::ScreenEnv {
+        reg.register_desktop(Arc::new(apps::CloseAppTool(env.windows.clone())));
+        reg.register_desktop(Arc::new(ui::ArrangeWindowTool(ui_env.clone())));
+        if on("windows") {
+            reg.register_desktop(Arc::new(telegram_desktop::TelegramScrollTool {
+                env: screen::ScreenEnv {
+                    ui: ui_env.clone(),
+                    screen: env.screen.clone(),
+                    enabled: env.shared.screen_enabled.clone(),
+                    user_profile: profile.clone(),
+                },
+                launcher: env.launcher.clone(),
+                notes: env.shared.voice_notes.clone(),
+                db: env.db.clone(),
+            }));
+        }
+        reg.register_desktop(Arc::new(messenger::MessengerSendTool(screen::ScreenEnv {
             ui: ui_env.clone(),
             screen: env.screen.clone(),
             enabled: env.shared.screen_enabled.clone(),
@@ -379,7 +460,7 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
             trash: env.trash.clone(),
             user_profile: profile.clone(),
         }));
-        reg.register(Arc::new(files::OpenPathTool {
+        reg.register_desktop(Arc::new(files::OpenPathTool {
             launcher: env.launcher.clone(),
             user_profile: profile.clone(),
         }));
@@ -404,27 +485,27 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
             trash: env.trash.clone(),
             user_profile: profile.clone(),
         }));
-        reg.register(Arc::new(docs::DocsSearchTool(env.shared.docs.clone())));
+        reg.register_desktop(Arc::new(docs::DocsSearchTool(env.shared.docs.clone())));
     }
 
     if on("browser") {
-        reg.register(Arc::new(browser::BrowserOpenTool {
+        reg.register_desktop(Arc::new(browser::BrowserOpenTool {
             browser: env.browser.clone(),
             enabled: env.shared.web_enabled.clone(),
         }));
-        reg.register(Arc::new(browser::BrowserReadTool(env.browser.clone())));
-        reg.register(Arc::new(browser::BrowserClickTool(env.browser.clone())));
-        reg.register(Arc::new(browser::BrowserTypeTool(env.browser.clone())));
-        reg.register(Arc::new(browser::BrowserScrollTool(env.browser.clone())));
-        reg.register(Arc::new(browser::BrowserBackTool(env.browser.clone())));
+        reg.register_desktop(Arc::new(browser::BrowserReadTool(env.browser.clone())));
+        reg.register_desktop(Arc::new(browser::BrowserClickTool(env.browser.clone())));
+        reg.register_desktop(Arc::new(browser::BrowserTypeTool(env.browser.clone())));
+        reg.register_desktop(Arc::new(browser::BrowserScrollTool(env.browser.clone())));
+        reg.register_desktop(Arc::new(browser::BrowserBackTool(env.browser.clone())));
     }
 
     if on("shell") {
-        reg.register(Arc::new(shell::RunShellTool(env.runner.clone())));
+        reg.register_desktop(Arc::new(shell::RunShellTool(env.runner.clone())));
     }
 
     if on("web") {
-        reg.register(Arc::new(web::OpenUrlTool(env.launcher.clone())));
+        reg.register_desktop(Arc::new(web::OpenUrlTool(env.launcher.clone())));
         reg.register(Arc::new(web::WebSearchTool {
             http: env.http.clone(),
             enabled: web.clone(),
@@ -459,6 +540,10 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
     }
 
     if on("daily") {
+        reg.register_desktop(Arc::new(day_widgets::BeforeMeeting(
+            day_widgets::Planner::new(env.db.clone()),
+            env.shared.calendar.clone(),
+        )));
         let reminders = ReminderStore::new(env.db.clone());
         reg.register(Arc::new(reminders::ReminderSetTool(reminders.clone())));
         reg.register(Arc::new(reminders::ReminderListTool(reminders.clone())));
@@ -467,7 +552,7 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
         reg.register(Arc::new(todos::TodoListTool(env.db.clone())));
         reg.register(Arc::new(todos::TodoDoneTool(env.db.clone())));
         reg.register(Arc::new(todos::TodoRemoveTool(env.db.clone())));
-        reg.register(Arc::new(focus::FocusModeTool(env.shared.focus.clone())));
+        reg.register_desktop(Arc::new(focus::FocusModeTool(env.shared.focus.clone())));
         reg.register(Arc::new(calendar::CalendarTool(
             env.shared.calendar.clone(),
         )));
@@ -486,7 +571,7 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
     }
 
     if on("media") {
-        reg.register(Arc::new(media::MediaControlTool(env.media.clone())));
+        reg.register_desktop(Arc::new(media::MediaControlTool(env.media.clone())));
         reg.register(Arc::new(media::NowPlayingTool(env.media.clone())));
     }
 
@@ -569,11 +654,20 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
     }
 
     if on("windows") {
-        reg.register(Arc::new(ui::UiReadTool(ui_env.clone())));
-        reg.register(Arc::new(ui::UiClickTool(ui_env.clone())));
-        reg.register(Arc::new(ui::UiTypeTool(ui_env.clone())));
-        reg.register(Arc::new(ui::UiKeysTool(ui_env.clone())));
-        reg.register(Arc::new(ui::UiScrollTool(ui_env.clone())));
+        reg.register_desktop(Arc::new(target_grid::TargetGridTool(ui_env.clone())));
+        reg.register_desktop(Arc::new(word_wrap::NotepadWrapTool(ui_env.clone())));
+        reg.register_desktop(Arc::new(ui::UiReadTool(
+            ui_env.clone(),
+            on("screen").then(|| ui::PixelReader {
+                screen: env.screen.clone(),
+                enabled: env.shared.screen_enabled.clone(),
+            }),
+        )));
+        reg.register_desktop(Arc::new(ui::UiDragTool(ui_env.clone())));
+        reg.register_desktop(Arc::new(ui::UiClickTool(ui_env.clone())));
+        reg.register_desktop(Arc::new(ui::UiTypeTool(ui_env.clone())));
+        reg.register_desktop(Arc::new(ui::UiKeysTool(ui_env.clone())));
+        reg.register_desktop(Arc::new(ui::UiScrollTool(ui_env.clone())));
     }
 
     if on("screen") {
@@ -583,16 +677,16 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
             enabled: env.shared.screen_enabled.clone(),
             user_profile: profile.clone(),
         };
-        reg.register(Arc::new(screen::ScreenLookTool {
+        reg.register_desktop(Arc::new(screen::ScreenLookTool {
             env: screen_env.clone(),
             vision: env.shared.vision.clone(),
         }));
-        reg.register(Arc::new(screen::ScreenTextTool(screen_env.clone())));
-        reg.register(Arc::new(screen::ScreenClickTool {
+        reg.register_desktop(Arc::new(screen::ScreenTextTool(screen_env.clone())));
+        reg.register_desktop(Arc::new(screen::ScreenClickTool {
             env: screen_env.clone(),
             vision: env.shared.vision.clone(),
         }));
-        reg.register(Arc::new(screen::ScreenshotTool(screen_env)));
+        reg.register_desktop(Arc::new(screen::ScreenshotTool(screen_env)));
     }
 
     if on("images") {
@@ -603,6 +697,7 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
     }
 
     if on("commands") {
+        reg.register(Arc::new(selection_ref::TextEdit));
         let commands = CommandStore::new(env.db.clone());
         reg.register(Arc::new(commands::CommandSaveTool(commands.clone())));
         reg.register(Arc::new(commands::CommandListTool(commands.clone())));
@@ -620,7 +715,7 @@ pub fn register_all(reg: &mut ToolRegistry, env: &ToolEnv, disabled: &[String]) 
 
     if on("rdp") {
         reg.register(Arc::new(rdp::RdpListTool(env.rdp.clone())));
-        reg.register(Arc::new(rdp::RdpOpenTool {
+        reg.register_desktop(Arc::new(rdp::RdpOpenTool {
             source: env.rdp.clone(),
             launcher: env.launcher.clone(),
         }));
@@ -632,12 +727,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_tools_are_registered_before_their_first_assessment() {
+        let (env, _) = testing::env();
+        let mut reg = ToolRegistry::new();
+        register_all(&mut reg, &env, &[]);
+        for name in [
+            "ui_read",
+            "ui_click",
+            "ui_drag",
+            "ui_keys",
+            "ui_type",
+            "ui_scroll",
+            "browser_click",
+            "messenger_send",
+            "telegram_scroll",
+            "notepad_wrap",
+            "target_grid",
+            "screen_click",
+            "focus_window",
+            "open_app",
+        ] {
+            assert!(reg.controls_desktop(name), "{name}");
+        }
+        for name in ["get_time", "task_plan", "note_create", "bg_jobs"] {
+            assert!(!reg.controls_desktop(name), "{name}");
+        }
+    }
+
+    #[test]
     fn every_tool_has_unique_name_and_object_schema() {
         let (env, _) = testing::env();
         let mut reg = ToolRegistry::new();
         register_all(&mut reg, &env, &[]);
         let specs = reg.specs();
-        assert_eq!(specs.len(), 116);
+        assert_eq!(specs.len(), 122);
+        assert!(reg.get("day_plan").is_some());
+        assert!(reg.get("text_edit").is_some());
+        let mut disabled = ToolRegistry::new();
+        register_all(&mut disabled, &env, &["commands".into()]);
+        assert!(disabled.get("text_edit").is_none());
+        assert!(specs.iter().any(|s| s.name == "notepad_wrap"));
+        assert!(specs.iter().any(|s| s.name == "telegram_scroll"));
         for s in specs {
             assert_eq!(s.parameters["type"], "object", "{}", s.name);
             assert!(!s.description.is_empty());

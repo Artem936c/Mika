@@ -392,6 +392,7 @@ export function reduceChat(items: ChatItem[], event: unknown): ChatItem[] {
       let found = false;
       const next = items.map((it) => {
         if (it.kind !== 'tool' || it.data?.kind !== 'bg_job' || it.data.job.id !== job.id) return it;
+        if (newestJob(it.data.job,{[job.id]:job}) !== job) return it;
         found = true;
         return { ...it, data };
       });
@@ -524,6 +525,7 @@ const TOOL_GROUPS: Record<string, MessageKey> = {
   messenger_send: 'tool.message',
   ui_read: 'tool.ui',
   ui_click: 'tool.ui',
+  ui_drag: 'tool.ui',
   ui_type: 'tool.ui',
   ui_keys: 'tool.ui',
   ui_scroll: 'tool.ui',

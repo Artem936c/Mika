@@ -1,0 +1,51 @@
+import {expect, it} from 'vitest';
+import {rememberProject, forgetProject, pickProject, recordProjectJob, routeProjectJob} from './session';
+
+it('keeps only the active copy and routes a job to its own root', () => {
+  const active={key:170, task:5, epoch:2, root:0, mode:'files' as const, focus:4, example:null};
+  rememberProject(active);
+  recordProjectJob(999, 123, 2);
+  expect(routeProjectJob(123)).toBe(false);
+  recordProjectJob(170, 7, 2);
+  expect(routeProjectJob(7)).toBe(true);
+  rememberProject({...active,mode:'edits'});
+  expect(pickProject()).toMatchObject({key:170, root:2, mode:'checks',focus:null});
+  recordProjectJob(170, 9, 1);
+  expect(routeProjectJob(7)).toBe(false);
+  rememberProject({...active, key:171});
+  forgetProject(170);
+  expect(pickProject()).toMatchObject({key:171,mode:'files'});
+  expect(routeProjectJob(9)).toBe(false);
+  forgetProject(171);
+  expect(pickProject()).toBeNull();
+});
+
+it('delivers a filter once on navigation or immediately for a mounted job', async () => {
+  const {isProjectJob, forgetProjectJob, watchProjectPage, watchProjectFilter}=await import('./session');
+  const values:boolean[]=[], roots:number[]=[];
+  rememberProject({key:9,task:11,epoch:2,mode:'skips',root:1,focus:0,example:null});
+  recordProjectJob(9, 72, 3);
+  expect(isProjectJob(73)).toBe(false);
+  expect(isProjectJob(72)).toBe(true);
+  expect(routeProjectJob(72,true)).toBe(true);
+  expect(pickProject()).toMatchObject({mode:'checks',root:3});
+  watchProjectFilter(72,v=>values.push(v))();
+  const forgetView=watchProjectFilter(72,v=>values.push(v));
+  expect(values).toEqual([true]);
+  const leave=watchProjectPage(root=>roots.push(root));
+  routeProjectJob(72,false);
+  expect(values).toEqual([true,false]);
+  expect(roots).toEqual([3]);
+  leave();
+  forgetView();
+  routeProjectJob(72,true);
+  recordProjectJob(9,73,1);
+  expect(isProjectJob(72)).toBe(false);
+  watchProjectFilter(73,v=>values.push(v))();
+  expect(values).toEqual([true,false]);
+  forgetProjectJob(9);
+  expect(isProjectJob(73)).toBe(false);
+  recordProjectJob(9,73,1);
+  forgetProject(9);
+  expect(isProjectJob(73)).toBe(false);
+});

@@ -38,6 +38,10 @@ pub struct ChatMessage {
     /// stored before had none: the field may be missing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Local provenance of the payload. Never send keys or window identity,
+    /// persist them in chat history or accept them from the model.
+    #[serde(skip)]
+    pub needs: Vec<crate::disclosure::Need>,
 }
 
 /// What an attached file became (decision 0053).
@@ -73,7 +77,13 @@ impl ChatMessage {
             tool_call_id: None,
             images: Vec::new(),
             attachments: Vec::new(),
+            needs: Vec::new(),
         }
+    }
+
+    pub fn from_source(mut self, source: crate::disclosure::Source) -> Self {
+        self.needs.push(crate::disclosure::Need::text(source));
+        self
     }
 
     pub fn system(content: impl Into<String>) -> Self {
@@ -320,6 +330,11 @@ pub trait TextModel: Send + Sync {
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
+    /// Raw tool traffic from a completed task must not be replayed to an
+    /// external provider as conversation text.
+    fn remote(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str;
     async fn stream(&self, req: LlmRequest) -> Result<LlmStream, LlmError>;
 }

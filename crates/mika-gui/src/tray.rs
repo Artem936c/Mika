@@ -28,6 +28,13 @@ pub fn selection_shortcut_label() -> String {
 /// Shows the island, gives it focus and tells the page to open the chat.
 /// It comes to the front even over a full-screen program.
 pub fn open_chat(app: &AppHandle) {
+    show_window(app);
+    let _ = app.emit(UI_CHANNEL, serde_json::json!({ "action": "open_chat" }));
+}
+
+/// The selection event already routes to either the pending visual
+/// command or chat. A second open_chat would override that choice.
+pub(crate) fn show_window(app: &AppHandle) {
     window::summon(app);
     if let Some(w) = app.get_webview_window("island") {
         if !w.is_visible().unwrap_or(true) {
@@ -35,7 +42,6 @@ pub fn open_chat(app: &AppHandle) {
         }
         let _ = w.set_focus();
     }
-    let _ = app.emit(UI_CHANNEL, serde_json::json!({ "action": "open_chat" }));
 }
 
 /// `name` is the assistant name shown as the icon tooltip.

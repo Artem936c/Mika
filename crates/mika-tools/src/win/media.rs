@@ -6,9 +6,10 @@ use windows::Media::Control::{
 };
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
 
-use super::input::SendInputDevice;
 use super::with_com;
-use crate::sys::{Input, Media, MediaAction, Track};
+use crate::live_widgets::player::{Stream, Switch};
+use crate::sys::{Media, MediaAction, Track};
+use windows::Media::Control::GlobalSystemMediaTransportControlsSession as Session;
 
 pub struct WinMedia;
 
@@ -56,9 +57,73 @@ fn current() -> windows::core::Result<Option<Track>> {
     }))
 }
 
+fn list() -> windows::core::Result<Vec<(Stream, Session)>> {
+    let manager = SessionManager::RequestAsync()?.join()?;
+    let sessions = manager.GetSessions()?;
+    let mut out = vec![];
+    let total = sessions.Size()?;
+    if total > 64 {
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ));
+    }
+    for i in 0..total {
+        let session = sessions.GetAt(i)?;
+        let id = session.SourceAppUserModelId()?.to_string();
+        let props = session.TryGetMediaPropertiesAsync()?.join()?;
+        let title = props.Title()?.to_string();
+        let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+        let playing = session.GetPlaybackInfo()?.PlaybackStatus()? == PlaybackStatus::Playing;
+        out.push((
+            Stream {
+                app: app_name(&id),
+                id,
+                title,
+                artist,
+                playing,
+            },
+            session,
+        ));
+    }
+    Ok(out)
+}
 impl Media for WinMedia {
+    fn streams(&self) -> Result<Vec<Stream>, String> {
+        with_com(COINIT_MULTITHREADED, || {
+            list()
+                .map(|rows| rows.into_iter().map(|(s, _)| s).collect())
+                .map_err(|_| "media".to_string())
+        })
+    }
+    fn switch(&self, expected: &Stream, action: Switch) -> Result<(), String> {
+        let expected = expected.clone();
+        with_com(COINIT_MULTITHREADED, move || {
+            let mut choices = list()
+                .map_err(|_| "media")?
+                .into_iter()
+                .filter(|(s, _)| s.id.eq_ignore_ascii_case(&expected.id));
+            let (stream, session) = choices.next().ok_or("changed")?;
+            if choices.next().is_some() || stream != expected {
+                return Err("changed".into());
+            }
+            crate::devices::ensure_control()?;
+            let issued = match action {
+                Switch::Pause if stream.playing => session.TryPauseAsync(),
+                Switch::Play if !stream.playing => session.TryPlayAsync(),
+                Switch::Next => session.TrySkipNextAsync(),
+                Switch::Previous => session.TrySkipPreviousAsync(),
+                _ => return Err("changed".into()),
+            };
+            if issued.and_then(|op| op.join()).unwrap_or(false) {
+                Ok(())
+            } else {
+                Err("unsupported".into())
+            }
+        })
+    }
+
     fn control(&self, action: MediaAction) -> Result<(), String> {
-        SendInputDevice.chord(&[media_key(action)])
+        super::input::media_key(media_key(action))
     }
 
     fn now_playing(&self) -> Result<Option<Track>, String> {

@@ -6,6 +6,8 @@
   import Avatar from './Avatar.svelte';
   import AvFilesCard from './AvFilesCard.svelte';
   import BgJobCard from './BgJobCard.svelte';
+  import Widget from './Widget.svelte';
+  import { jobFeed } from './widgetFeed';
   import { dragRegion, toggleMaximize } from './drag';
   import ConfirmCard from './ConfirmCard.svelte';
   import Conversations from './Conversations.svelte';
@@ -19,9 +21,12 @@
   import SelectionCard from './SelectionCard.svelte';
   import ScreenAskCard from './ScreenAskCard.svelte';
   import type { ScreenAsk } from './hotkeys';
-  import type { Selection } from './selection';
+  import type { Selection, Rewrite } from './selection';
+  import ReportProof from './papers/ReportProof.svelte';
   import TaskPanel from './TaskPanel.svelte';
   import type { TaskView } from './task';
+  import MicLesson from './MicLesson.svelte';
+  import VoiceNoteCard from './VoiceNoteCard.svelte';
   import WeatherCard from './WeatherCard.svelte';
   import type { Emotion } from './avatar';
   import { attachView, formatSeconds, inlineMarkup, type ChatItem, type PendingChip } from './chat';
@@ -47,6 +52,7 @@
     onjournal = () => {},
     oncrashclose = () => {},
     onanswer,
+    onreport,
     onsend,
     onstop,
     onclose,
@@ -61,7 +67,7 @@
     ontaskhide = () => {},
     onpoke,
     selection = null,
-    onselection = () => {},
+    onselection = async () => null,
     onselectionpaste = async () => {},
     onselectionclose = () => {},
     screenAsk = null,
@@ -90,6 +96,7 @@
     onjournal?: () => void;
     oncrashclose?: () => void;
     onanswer: (a: 'once' | 'always' | 'deny') => void;
+    onreport?:()=>void;
     onsend: (text: string) => void;
     onstop: () => void;
     onclose: () => void;
@@ -110,9 +117,9 @@
     onpoke?: (part: import('./model/touch').TouchPart | null) => Promise<unknown> | void;
     /** Text selected in another program, sent by the shortcut. */
     selection?: Selection | null;
-    onselection?: (action: string) => void;
-    onselectionpaste?: () => Promise<void>;
-    onselectionclose?: () => void;
+    onselection?: (id: string, action: string) => Promise<Rewrite | null>;
+    onselectionpaste?: (id: string, preview: string) => Promise<void>;
+    onselectionclose?: (id: string) => void;
     /** A picture of a window that waits for the user's question. */
     screenAsk?: ScreenAsk | null;
     onscreenaskclose?: () => void;
@@ -127,6 +134,9 @@
   let conversations = $state(false);
   let input: HTMLTextAreaElement | undefined = $state();
   const busy = $derived(status !== 'idle');
+  const phase = $derived(task && !task.finished ? task.order?.phase : undefined);
+  const paused = $derived(phase === 'paused' || phase === 'waiting');
+  const activity = $derived(phase ? t(`task.phase.${phase}`) : t(stateLabel(status)));
 
   // What makes the list longer at its end: a new row, more text in the last one, a card or a mark under it.
   // A row that only redraws itself must not pull the list down: a background job reports every second,
@@ -275,7 +285,7 @@
       <div class="girlbox"><Avatar view="full" {emotion} talking={talkingNow(status === 'speaking')} {onpoke} /></div>
       <div class="plate">
         <b>{name}</b>
-        <span><i class="live" class:busy></i>{t(stateLabel(status)).toLowerCase()}</span>
+        <span><i class="live" class:busy={busy && !paused} class:paused></i>{activity.toLowerCase()}</span>
       </div>
     </div>
   {/if}
@@ -283,16 +293,16 @@
   <div class="chatcol">
     <header class="cbar" use:dragRegion={{ ondouble: windowed ? toggleMaximize : undefined }} title={t('chat.drag_title')}>
       {#if !wide}
-        <span title={t(stateLabel(status))}><Avatar view="head" {emotion} size={30} talking={talkingNow(status === 'speaking')} /></span>
+        <span title={activity}><Avatar view="head" {emotion} size={30} talking={talkingNow(status === 'speaking')} /></span>
       {/if}
-      <button class="tg" class:on={speak} title={t('chat.speak_title')} aria-pressed={speak} onclick={() => onspeak(!speak)}>
-        <Icon name={speak ? 'vol' : 'mute'} size={14} />{t('chat.speak')}
+      <button class="tg" class:on={speak} title={t('chat.speak_title')} aria-label={t('chat.speak')} aria-pressed={speak} onclick={() => onspeak(!speak)}>
+        <Icon name={speak ? 'vol' : 'mute'} size={14} /><span>{t('chat.speak')}</span>
       </button>
-      <button class="tg" class:on={mic} title={t('chat.mic_title')} aria-pressed={mic} onclick={() => onmic(!mic)}>
-        <Icon name="mic" size={14} />{t('chat.mic')}
+      <button class="tg" class:on={mic} title={t('chat.mic_title')} aria-label={t('chat.mic')} aria-pressed={mic} onclick={() => onmic(!mic)}>
+        <Icon name="mic" size={14} /><span>{t('chat.mic')}</span>
       </button>
-      <button class="tg" class:on={screen} title={t('chat.screen_title')} aria-pressed={screen} onclick={() => onscreen(!screen)}>
-        <Icon name="mon" size={14} />{t('chat.screen')}
+      <button class="tg" class:on={screen} title={t('chat.screen_title')} aria-label={t('chat.screen')} aria-pressed={screen} onclick={() => onscreen(!screen)}>
+        <Icon name="mon" size={14} /><span>{t('chat.screen')}</span>
       </button>
       <span class="grow"></span>
       <button class="ib" class:on={conversations} title={t('chat.conversations_title')} aria-label={t('chat.conversations')} aria-expanded={conversations} onclick={() => (conversations = !conversations)}><Icon name="chats" /></button>
@@ -353,6 +363,7 @@
               <button class="offer" title={t('chat.skill_offer_title')} onclick={() => onskill(offer)}><Icon name="star" size={13} /><span>{t('chat.skill_offer')}</span></button>
             {/if}
           {:else if it.kind === 'tool'}
+            {#if it.data?.kind !== 'bg_job'}
             <div class="stp" class:fail={it.ok === false} title={it.name}>
               {#if it.pending}
                 <span class="orb"></span>
@@ -371,6 +382,7 @@
               {/if}
               {#if it.ms !== undefined}<span class="ms">· {t('chat.seconds', { value: formatSeconds(it.ms) })}</span>{/if}
             </div>
+            {/if}
             {#if it.data?.kind === 'weather'}
               <WeatherCard data={it.data} />
             {:else if it.data?.kind === 'image'}
@@ -382,7 +394,13 @@
             {:else if it.data?.kind === 'av_files'}
               <AvFilesCard files={it.data.files} />
             {:else if it.data?.kind === 'bg_job'}
-              <BgJobCard job={it.data.job} />
+              {#if it.data.job.mark}
+                <Widget initial={it.data.job}/>
+              {:else if $jobFeed.masked}
+                <span>{t('job.private')}</span>
+              {:else}
+                <BgJobCard job={it.data.job} />
+              {/if}
             {:else if it.data?.kind === 'ffmpeg_missing'}
               <FfmpegCard />
             {:else if it.data?.kind === 'research_report'}
@@ -405,14 +423,19 @@
       </div>
     </div>
 
-    {#if task}
+    {#if task && (task.steps.length || !task.finished || task.order?.phase === 'stopped')}
       <TaskPanel {task} {onstop} onhide={ontaskhide} />
     {/if}
     {#if pending}
       <ConfirmCard {pending} {onanswer} compact />
     {/if}
+    {#if !pending&&onreport&&windowed}<ReportProof go={onreport}/>{/if}
+    {#if !pending}<MicLesson />{/if}
+    {#if $jobFeed.ready&&!$jobFeed.masked}<VoiceNoteCard />{/if}
     {#if selection}
-      <SelectionCard {selection} {busy} onaction={onselection} onpaste={onselectionpaste} onclose={onselectionclose} />
+      {#key selection.id}
+        <SelectionCard {selection} {busy} onaction={onselection} onpaste={onselectionpaste} onclose={onselectionclose} />
+      {/key}
     {/if}
     {#if screenAsk}
       <ScreenAskCard ask={screenAsk} {busy} {mic} listening={status === 'listening'} onclose={onscreenaskclose} />
@@ -518,6 +541,11 @@
     width: 270px;
     translate: -50% 0;
   }
+  .girlbox:has(:global(.mview.whole)) {width: 70%;}
+  .girlbox:has(:global(canvas[data-mika-figure])) {
+    /* Reserve horizontal reach including fingertips on both sides. */
+    width: min(74%, 246px);
+  }
   .plate {
     position: absolute;
     left: 14px;
@@ -556,6 +584,10 @@
     background: var(--ok);
     box-shadow: 0 0 10px var(--ok);
   }
+  .live.paused {
+    background: var(--warn);
+    box-shadow: 0 0 10px var(--warn);
+  }
   .live.busy {
     background: var(--c);
     box-shadow: 0 0 10px var(--c);
@@ -563,6 +595,7 @@
 
   /* ---- chat column ---- */
   .chatcol {
+    container: dialogue / inline-size;
     position: relative;
     display: flex;
     flex-direction: column;
@@ -577,6 +610,19 @@
     gap: 8px;
     padding: 0 14px;
     border-bottom: 1px solid var(--line);
+  }
+  @container dialogue (max-width: 586px) {
+    .cbar { gap: 5px; padding-inline: 10px; }
+    .cbar .tg { padding-inline: 8px; }
+  }
+  @container dialogue (max-width: 532px) {
+    .cbar { gap: 4px; padding-inline: 8px; }
+    .cbar .tg { width: 30px; justify-content: center; padding: 0; }
+    .cbar .tg span { display: none; }
+  }
+  @container dialogue (max-width: 354px) {
+    .cbar { gap: 3px; padding-inline: 6px; }
+    .cbar > span:first-child { display: none; }
   }
   .grow {
     flex: 1;

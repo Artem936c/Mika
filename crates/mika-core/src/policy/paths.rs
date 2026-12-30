@@ -23,6 +23,65 @@ pub enum PathAccess {
     Delete,
 }
 
+/// A project path comes from native selection or an enumerated child.
+/// Refuse Win32 aliases, device names, alternate streams and invisible
+/// control characters before resolving the path on any host.
+pub fn project_path(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() || path.parent().is_none() {
+        return false;
+    }
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || raw.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
+    {
+        return false;
+    }
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => {
+                let Some(s) = name.to_str() else {
+                    return false;
+                };
+                if s.is_empty()||s.ends_with([' ','.']) || s.contains(['\\',':','*','?','"','<','>','|'])
+                    ||s.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'|'\u{200e}'|'\u{200f}')){return false;}
+                let stem = s
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_ascii_uppercase();
+                if matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                ) {
+                    return false;
+                }
+                let port = stem
+                    .strip_prefix("LPT")
+                    .or_else(|| stem.strip_prefix("COM"));
+                if port.is_some_and(|v| {
+                    v.chars().count() == 1
+                        && v.starts_with([
+                            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³',
+                        ])
+                }) {
+                    return false;
+                }
+            }
+            Component::Prefix(p) if !matches!(p.kind(), std::path::Prefix::Disk(_)) => {
+                return false
+            }
+            Component::ParentDir | Component::CurDir => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Backslashes, no `.` or `..` parts, no trailing separator. `..` never climbs above the root.
 pub fn normalize_path(path: &str) -> String {
     let p = path.trim().trim_matches('"').replace('/', "\\");

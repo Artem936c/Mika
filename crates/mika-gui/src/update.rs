@@ -182,7 +182,9 @@ async fn fetch(m: &Manifest) -> Result<PathBuf, String> {
     if !sha256_hex(&bytes).eq_ignore_ascii_case(m.sha256.trim()) {
         return Err("контрольная сумма скачанного установщика не совпала: он не запущен".into());
     }
-    let dir = std::env::temp_dir().join("Mika").join("update");
+    let dir = std::env::temp_dir()
+        .join(mika_core::paths::PROFILE_NAME)
+        .join("update");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("Mika_{}_setup.exe", m.version.trim()));
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;

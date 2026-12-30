@@ -5,6 +5,8 @@
 import { listen } from '@tauri-apps/api/event';
 import { isAssistantState, type AssistantState } from '../island';
 import type { Emotion } from '../avatar';
+import { model } from './state.svelte';
+import { BodyTrack, desktopAim, eventTime, type Signal } from './behavior';
 import type { Scene } from './scene';
 import type { TouchPart } from './touch';
 
@@ -16,8 +18,8 @@ interface Live {
   sentAt: number;
   /** The cursor in logical pixels of the window, and when it last moved. */
   cursor: { x: number; y: number; movedAt: number } | null;
-  /** How many gestures were asked of her: the built-in pictures hop on each. */
-  gestures: number;
+  /** If the target sits behind her, keep it visible and clickable. */
+  shelter: -1 | 0 | 1;
 }
 
 const live = $state<Live>({
@@ -25,19 +27,28 @@ const live = $state<Live>({
   working: false,
   sentAt: -Infinity,
   cursor: null,
-  gestures: 0,
+  shelter: 0,
 });
 
 export { live };
+export const bodyTrack = new BodyTrack();
 
 /** Takes one event of the bus. */
 export function onLiveEvent(payload: unknown, now = performance.now()) {
-  const e = payload as {
-    type?: string;
-    to?: unknown;
-    name?: unknown;
-    motion?: unknown;
-  };
+  let e = payload as Signal & { motion?: unknown; shelter?: number; relative?: [number,number] };
+  if (e?.type === 'body_target' && Array.isArray(e.relative)) {
+    const aim = desktopAim(e.relative[0], e.relative[1], !model.id || !!model.failed);
+    if (aim) e = { ...e, ...aim };
+  }
+  const before = bodyTrack.cuts;
+  if (!bodyTrack.event(e, now)) return;
+  if (bodyTrack.cuts !== before) {
+    live.shelter = 0;
+    shown?.interrupt();
+  }
+  if (e.type === 'body_target' && (e.side === 1 || e.side === -1) && bodyTrack.at(now).cue === 'show') {
+    live.shelter = e.shelter === 1 || e.shelter === -1 ? e.shelter : 0;
+  }
   switch (e?.type) {
     case 'state_changed':
       if (isAssistantState(e.to)) live.state = e.to;
@@ -51,11 +62,10 @@ export function onLiveEvent(payload: unknown, now = performance.now()) {
       live.working = false;
       break;
     case 'user_text':
-      live.sentAt = now;
+      live.sentAt = eventTime(e, now);
       break;
     case 'avatar_gesture':
-      if (typeof e.name !== 'string') break;
-      live.gestures += 1;
+      if (typeof e.name !== 'string' || now - eventTime(e, now) > 500) break;
       shown?.perform({
         name: e.name,
         motion: typeof e.motion === 'string' ? e.motion : null,
@@ -88,7 +98,9 @@ export function locate(clientX: number, clientY: number): TouchPart | null {
 
 /** Her body answers a click on `part`, after the face the click brought when known. */
 export function react(part: TouchPart, emotion?: Emotion) {
-  shown?.react(part, emotion);
+  if (!shown) {
+    bodyTrack.play(part === 'hand' ? 'wave' : (emotion ?? 'nod'), performance.now());
+  } else shown.react(part, emotion);
 }
 
 /** Asks how opaque the living model is under a point; false without one. The answer comes after her next frame. */

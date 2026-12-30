@@ -1,0 +1,290 @@
+[
+  {
+    "id": "press_once",
+    "title": "Одно нажатие",
+    "events": "D0 U35",
+    "expected": -1
+  },
+  {
+    "id": "hold_is_not_double",
+    "title": "Удержание и автоповтор",
+    "events": "D0 D65 D120 U400",
+    "expected": -1
+  },
+  {
+    "id": "two_physical_presses",
+    "title": "Два физических нажатия",
+    "events": "D0 U40 D175 U230",
+    "expected": 175
+  },
+  {
+    "id": "at_599",
+    "title": "За 1 мс до границы",
+    "events": "D0 U150 D599",
+    "expected": 599
+  },
+  {
+    "id": "at_600",
+    "title": "Ровно 600 мс",
+    "events": "D0 U150 D600",
+    "expected": 600
+  },
+  {
+    "id": "at_601",
+    "title": "За пределами окна",
+    "events": "D0 U150 D601",
+    "expected": -1
+  },
+  {
+    "id": "synthetic_pair",
+    "title": "Два синтетических нажатия",
+    "events": "d5 u15 d25 u60",
+    "expected": -1
+  },
+  {
+    "id": "synthetic_then_real",
+    "title": "После синтетического только одно физическое",
+    "events": "d0 u5 D10 U25",
+    "expected": -1
+  },
+  {
+    "id": "ignore_synthetic_press",
+    "title": "Синтетическое между физическими",
+    "events": "D100 U150 d200 u210 D300",
+    "expected": 300
+  },
+  {
+    "id": "late_then_pair",
+    "title": "Новая пара после паузы",
+    "events": "D0 U10 D650 U700 D800",
+    "expected": 800
+  },
+  {
+    "id": "release_only",
+    "title": "Отпускание без нажатия",
+    "events": "U40 U60",
+    "expected": -1
+  },
+  {
+    "id": "after_long_hold",
+    "title": "Долгое удержание и позднее второе нажатие",
+    "events": "D100 U720 D740",
+    "expected": -1
+  },
+  {
+    "id": "empty_input",
+    "title": "Нет событий",
+    "events": "",
+    "expected": -1
+  },
+  {
+    "id": "press_no_up",
+    "title": "Нажатие без отпускания",
+    "events": "D15",
+    "expected": -1
+  },
+  {
+    "id": "physical_then_script",
+    "title": "Автоматическое событие после физического",
+    "events": "D0 U10 d100 u140",
+    "expected": -1
+  },
+  {
+    "id": "stray_up",
+    "title": "Лишнее отпускание в начале",
+    "events": "U0 D30 U45 D180",
+    "expected": 180
+  },
+  {
+    "id": "up_twice",
+    "title": "Два отпускания в середине",
+    "events": "D0 U10 U20 D90",
+    "expected": 90
+  },
+  {
+    "id": "up_and_scripts",
+    "title": "Отпускание между синтетическими событиями",
+    "events": "d0 U50 d200",
+    "expected": -1
+  },
+  {
+    "id": "same_tick",
+    "title": "Отдельные события в одном такте",
+    "events": "D0 U0 D0",
+    "expected": 0
+  },
+  {
+    "id": "press_next_tick",
+    "title": "Второе нажатие через 1 мс",
+    "events": "D23 U23 D24",
+    "expected": 24
+  },
+  {
+    "id": "down_up_same_time",
+    "title": "Отпускание в момент второго нажатия",
+    "events": "D99 U135 D135",
+    "expected": 135
+  },
+  {
+    "id": "triple",
+    "title": "Пара среди трёх нажатий",
+    "events": "D10 U20 D30 U40 D50",
+    "expected": 30
+  },
+  {
+    "id": "long_idle",
+    "title": "Перерыв в минуту",
+    "events": "D40 U150 D60040 U61000",
+    "expected": -1
+  },
+  {
+    "id": "three_spaced",
+    "title": "Три медленных нажатия",
+    "events": "D1 U4 D602 U610 D1203",
+    "expected": -1
+  },
+  {
+    "id": "repeat_timeout",
+    "title": "Сдвиг начала окна после позднего нажатия",
+    "events": "D1 U4 D602 U620 D1202",
+    "expected": 1202
+  },
+  {
+    "id": "fast_after_idle",
+    "title": "Два быстрых нажатия после простоя",
+    "events": "D0 U2 D7000 U7005 D7010",
+    "expected": 7010
+  },
+  {
+    "id": "at_limit_offset",
+    "title": "Граница при ненулевом старте",
+    "events": "D3220 U3300 D3820",
+    "expected": 3820
+  },
+  {
+    "id": "over_limit_offset",
+    "title": "Поздняя пара при ненулевом старте",
+    "events": "D3220 U3300 D3821",
+    "expected": -1
+  },
+  {
+    "id": "inside_offset",
+    "title": "Перед границей при ненулевом старте",
+    "events": "D3220 U3300 D3819",
+    "expected": 3819
+  },
+  {
+    "id": "held_then_up",
+    "title": "Почти всё окно занято первым нажатием",
+    "events": "D40 U639 D640",
+    "expected": 640
+  },
+  {
+    "id": "noise_before",
+    "title": "Синтетический ввод перед парой",
+    "events": "u0 d5 d10 u25 D50 U70 D170",
+    "expected": 170
+  },
+  {
+    "id": "noise_on_boundary",
+    "title": "Синтетическое событие ровно на границе",
+    "events": "D0 U1 d600 u610 D611",
+    "expected": -1
+  },
+  {
+    "id": "noise_many",
+    "title": "Поток синтетических событий",
+    "events": "d1 d2 d3 u4 d5 u6 d7 u8",
+    "expected": -1
+  },
+  {
+    "id": "noise_after_one",
+    "title": "Служебные события после одиночного нажатия",
+    "events": "D0 U3 u4 u5 d6",
+    "expected": -1
+  },
+  {
+    "id": "release_between_noisy",
+    "title": "Настоящее отпускание между служебными",
+    "events": "D4 d15 U25 u30 D604",
+    "expected": 604
+  },
+  {
+    "id": "two_pairs",
+    "title": "Первый сигнал из двух пар",
+    "events": "D1 U2 D3 U4 D5 U6 D7",
+    "expected": 3
+  },
+  {
+    "id": "long_sequence",
+    "title": "Пара в конце длинной последовательности",
+    "events": "D0 U2 D800 U900 D1500 U1550 D2200 U2300 D2510",
+    "expected": 2510
+  },
+  {
+    "id": "held_across_window",
+    "title": "Отпускание после закрытия окна",
+    "events": "D77 U780 D900 U950",
+    "expected": -1
+  },
+  {
+    "id": "up_before_first",
+    "title": "Начальная серия отпусканий",
+    "events": "U0 U10 U20 D400 U450",
+    "expected": -1
+  },
+  {
+    "id": "noise_during_hold",
+    "title": "Синтетическое отпускание и обычное удержание",
+    "events": "D0 u10 d50 U200",
+    "expected": -1
+  },
+  {
+    "id": "large_clock",
+    "title": "Большие отметки времени",
+    "events": "D4294967290 U4294967298 D4294967350",
+    "expected": 4294967350
+  },
+  {
+    "id": "wide_limit",
+    "title": "Граница после 32 бит",
+    "events": "D4294967296 U4294967300 D4294967896",
+    "expected": 4294967896
+  },
+  {
+    "id": "wide_late",
+    "title": "Опоздание после 32 бит",
+    "events": "D4294967296 U4294967300 D4294967897",
+    "expected": -1
+  },
+  {
+    "id": "many_ups",
+    "title": "Несколько отпусканий не дают пару",
+    "events": "U4 U5 U6 U7 U8",
+    "expected": -1
+  },
+  {
+    "id": "isolated_script",
+    "title": "Синтетическое нажатие с обычным отпусканием",
+    "events": "d1 U2 D6 U7",
+    "expected": -1
+  },
+  {
+    "id": "late_first_real",
+    "title": "Долгий простой перед первой парой",
+    "events": "D3600000 U3600050 D3600300",
+    "expected": 3600300
+  },
+  {
+    "id": "middle_out",
+    "title": "Ни одна пара не укладывается в окно",
+    "events": "D1 U580 D620 U625 D1221",
+    "expected": -1
+  },
+  {
+    "id": "different_noise",
+    "title": "Шум между тремя настоящими событиями",
+    "events": "D10 U50 d110 u125 D650 U690 d810 D990",
+    "expected": 990
+  }
+]

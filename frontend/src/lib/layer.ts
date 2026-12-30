@@ -4,7 +4,11 @@
 import { cubicOut } from 'svelte/easing';
 import type { TransitionConfig } from 'svelte/transition';
 
+const reduceMotion = () =>
+  typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
 export function layerIn(_node: Element): TransitionConfig {
+  if (reduceMotion()) return { duration: 0 };
   return {
     delay: 160,
     duration: 400,
@@ -14,6 +18,7 @@ export function layerIn(_node: Element): TransitionConfig {
 }
 
 export function layerOut(_node: Element): TransitionConfig {
+  if (reduceMotion()) return { duration: 0 };
   return {
     duration: 220,
     css: (t) => `opacity:${t};filter:blur(${(1 - t) * 10}px);pointer-events:none`,

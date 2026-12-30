@@ -61,8 +61,21 @@
   }
 
   async function finish() {
-    await invoke('finish_onboarding').catch(() => {});
-    ondone();
+    try {
+      await invoke('finish_onboarding');
+      ondone();
+    } catch (e) {
+      note = String(e);
+    }
+  }
+
+  async function startLocal() {
+    try {
+      await invoke('set_cloud_access', { ask: false });
+      await finish();
+    } catch (e) {
+      note = String(e);
+    }
   }
 </script>
 
@@ -87,8 +100,15 @@
       </div>
     {:else if step === 0}
       <h3 use:dragRegion>{t('welcome.step_provider')}</h3>
-      <p class="lead">{t('welcome.provider_lead')}</p>
-      <Providers />
+      <div class="local">
+        <button class="bt pri" onclick={startLocal}>{t('welcome.local')}</button>
+        <span>{t('welcome.local_hint', { name })}</span>
+      </div>
+      <details>
+        <summary>{t('welcome.connect')}</summary>
+        <p class="lead">{t('welcome.provider_lead')}</p>
+        <Providers />
+      </details>
     {:else}
       <h3 use:dragRegion>{t('welcome.step_privacy')}</h3>
       <p class="lead">{t('welcome.privacy_lead')}</p>
@@ -111,7 +131,6 @@
         {#if step > 0}<button class="bt" onclick={() => (step -= 1)}>{t('welcome.back')}</button>{/if}
         {#if step === 0}<button class="link" onclick={() => (restoring = true)}>{t('backup.welcome_link')}</button>{/if}
         <span class="grow"></span>
-        <button class="link" onclick={finish}>{t('welcome.skip')}</button>
         {#if step === 0}
           <button class="bt pri" onclick={() => (step = 1)}>{t('welcome.next')}</button>
         {:else}
@@ -181,6 +200,36 @@
     color: var(--mute);
     font-size: 13.5px;
   }
+  details {
+    border: 1px solid var(--line2);
+    border-radius: 16px;
+    padding: 0 16px;
+    background: rgb(255 255 255 / 2%);
+  }
+  details[open] { padding-bottom: 16px; }
+  summary {
+    cursor: pointer;
+    font-weight: 700;
+    padding: 16px 0;
+    font-size: 14px;
+    color: var(--ink-v);
+  }
+  summary:focus-visible { outline: 2px solid var(--v); }
+  .local {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    padding: 14px;
+    margin: 8px 0 16px;
+    background: rgba(var(--v-rgb), 0.11);
+    border: 1px solid rgba(var(--v-rgb), 0.26);
+    border-radius: 16px;
+    color: var(--ink2);
+    font-size: 12px;
+    line-height: 1.48;
+  }
+  .local span { flex: 1 1 200px; }
   .stack {
     display: grid;
     gap: 10px;

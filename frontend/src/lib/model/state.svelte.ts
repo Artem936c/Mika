@@ -42,6 +42,7 @@ export interface Look {
   scale: number;
   frame: 'full' | 'waist' | 'close';
   idle_actions: boolean;
+  motion_percent: number;
   /** The user's animation she loops at rest; empty: the rest pose. */
   idle_motion: string;
   /** Whose manner her body takes: the id of the character in force (decision 0055). */
@@ -53,6 +54,7 @@ export const DEFAULT_LOOK: Look = {
   scale: 1,
   frame: 'full',
   idle_actions: true,
+  motion_percent: 100,
   idle_motion: '',
 };
 let look = $state<Look>({ ...DEFAULT_LOOK });

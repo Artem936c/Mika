@@ -1,0 +1,50 @@
+.import-editor{display:flex;flex-direction:column;align-items:stretch;gap:14px}
+.import-editor>button{align-self:flex-start}
+.import-editor label,.import-controls>*{min-width:0}
+.import-editor label{display:grid;gap:5px;font-size:13px;font-weight:630}
+.import-editor label :is(textarea,select){font-weight:500;font-size:14px}
+.import-editor textarea{
+ width:100%;min-height:6.5em;resize:vertical;font:inherit;line-height:1.5;min-width:0;
+ border-radius:12px;border:1px solid var(--line);padding:12px;color:var(--ink);background:var(--panel)
+}
+.import-editor textarea:focus{outline:2px solid var(--accent);outline-offset:2px}
+.import-controls,.import-fields,.import-compare{display:grid;align-items:end;gap:12px}
+.import-fields{grid-template-columns:repeat(3,minmax(0,1fr))}
+.import-controls{display:flex;flex-wrap:wrap}
+.import-controls label{flex:1 1 134px}
+.import-controls label:first-child{flex:1.6 1 170px}
+[data-papers] .import-editor p{margin:0}
+.import-title,.import-confirm,.import-recap,.import-summary{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.import-title{justify-content:space-between}
+.import-editor .paper-success{border:none;padding:0;margin:0}
+.import-editor .paper-bottom{margin-top:0}
+.import-recap span{background:var(--soft);padding:5px 9px;font-size:12px;border-radius:9px;font-weight:560;color:var(--sub)}
+.import-summary{background:var(--glow);padding:15px;border-radius:14px;justify-content:space-between}
+.import-summary strong{font-variant-numeric:tabular-nums;display:block;color:var(--accent);font-size:22px}
+.import-summary>div:first-child{flex:1 1 220px}
+.import-scroll{overflow:auto;overscroll-behavior:contain;max-height:53vh;border:1px solid var(--line);border-radius:13px}
+.import-scroll table{font-size:13px;border-collapse:separate;border-spacing:0;width:100%;text-align:left;font-variant-numeric:tabular-nums}
+.import-scroll :is(td,th){padding:10px;min-width:95px;max-width:290px;border-bottom:1px solid var(--line);vertical-align:top;white-space:pre-wrap}
+.import-scroll :is(td,th):first-child{min-width:68px}
+.import-scroll thead th{position:sticky;top:0;z-index:1;background:var(--panel)}
+.import-scroll tbody th{color:var(--sub);font-weight:560}
+.import-scroll tbody tr:last-child>*{border-bottom:none}
+.import-scroll tbody tr:not(.import-problem):hover{background:var(--soft)}
+.import-scroll :is(span,small){display:block}
+.import-scroll :is(b,small):not(:only-child){margin-top:3px}
+.import-scroll .import-omit td:not(:last-child){color:var(--sub);text-decoration:line-through}
+.import-scroll .import-problem{background:color-mix(in srgb,var(--warning) 7%,transparent)}
+.import-scroll .paper-alert{display:block}
+.import-compare{grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+.import-compare>div{background:var(--soft);min-width:0;border-radius:13px;padding:15px;max-height:46vh;overflow:auto}
+.import-compare>div+div{background:var(--glow)}
+[data-papers] .import-compare p{font-size:15px;color:var(--ink);white-space:pre-wrap;margin-top:8px}
+@container papers (min-width:710px){.paper-start .paper-options{grid-template-columns:repeat(2,minmax(0,1fr));gap:3cqw}}
+@container papers (max-width:890px){.import-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container papers (max-width:540px){
+ .paper-bar .paper-tabs{flex-wrap:wrap;justify-content:flex-start;max-width:100%}
+ .import-controls{gap:9px}
+ .import-compare,.import-fields{grid-template-columns:1fr}
+ .import-scroll :is(td,th){padding:8px}
+ .import-summary strong{font-size:18px}
+}

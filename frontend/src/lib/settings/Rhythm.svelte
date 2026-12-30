@@ -2,6 +2,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { onDestroy, onMount } from 'svelte';
   import Switch from '../Switch.svelte';
+  import DocumentReview from './DocumentReview.svelte';
   import { t } from '../i18n';
   import {
     calendarArgs,
@@ -264,6 +265,7 @@
 
   <div class="lbl">{t('tools.docs')}</div>
   <p class="hint">{t('tools.docs_sub')}</p>
+  <DocumentReview />
   <div class="folders">
     {#each folders as f (f)}
       <div class="folder">

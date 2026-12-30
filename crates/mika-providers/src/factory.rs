@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use mika_core::config::{LlmConfig, ProviderKind};
+use mika_core::disclosure::{Disclosure, Source};
 use mika_core::llm::{ChatMessage, LlmError, LlmProvider, LlmRequest};
 use mika_core::secrets::{Secret, SecretStore};
 
@@ -29,6 +30,14 @@ pub fn build_provider(
     cfg: &LlmConfig,
     secrets: &dyn SecretStore,
 ) -> Result<Arc<dyn LlmProvider>, LlmError> {
+    build_provider_with(cfg, secrets, Disclosure::default())
+}
+
+pub fn build_provider_with(
+    cfg: &LlmConfig,
+    secrets: &dyn SecretStore,
+    access: Disclosure,
+) -> Result<Arc<dyn LlmProvider>, LlmError> {
     let key = secrets
         .get(&cfg.kind.secret_key())
         .map_err(|e| LlmError::NotConfigured(e.to_string()))?;
@@ -38,9 +47,17 @@ pub fn build_provider(
     }
     let model = cfg.model.trim().to_string();
     Ok(match cfg.kind {
-        ProviderKind::Openai => Arc::new(OpenAiProvider::new(url, model, key)),
-        ProviderKind::Ollama => Arc::new(OpenAiProvider::new(url, model, key).named("ollama")),
-        ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(url, model, key)),
+        ProviderKind::Openai => {
+            Arc::new(OpenAiProvider::new(url, model, key).with_disclosure(access))
+        }
+        ProviderKind::Ollama => Arc::new(
+            OpenAiProvider::new(url, model, key)
+                .with_disclosure(access)
+                .named("ollama"),
+        ),
+        ProviderKind::Anthropic => {
+            Arc::new(AnthropicProvider::new(url, model, key).with_disclosure(access))
+        }
     })
 }
 
@@ -62,7 +79,15 @@ impl LlmProvider for UnconfiguredProvider {
 
 /// Like `build_provider`, but never fails.
 pub fn build_or_placeholder(cfg: &LlmConfig, secrets: &dyn SecretStore) -> Arc<dyn LlmProvider> {
-    build_provider(cfg, secrets).unwrap_or_else(|e| {
+    build_or_placeholder_with(cfg, secrets, Disclosure::default())
+}
+
+pub fn build_or_placeholder_with(
+    cfg: &LlmConfig,
+    secrets: &dyn SecretStore,
+    access: Disclosure,
+) -> Arc<dyn LlmProvider> {
+    build_provider_with(cfg, secrets, access).unwrap_or_else(|e| {
         log::warn!(
             "the model provider is not ready, the chat will say what to fix: kind={:?} error={e}",
             cfg.kind
@@ -78,7 +103,7 @@ pub async fn probe(provider: &dyn LlmProvider) -> Result<Duration, LlmError> {
     let start = Instant::now();
     let mut stream = provider
         .stream(LlmRequest {
-            messages: vec![ChatMessage::user("Ответь одним словом: ок")],
+            messages: vec![ChatMessage::user("Ответь одним словом: ок").from_source(Source::Test)],
             tools: Vec::new(),
         })
         .await?;

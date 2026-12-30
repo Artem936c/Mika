@@ -24,6 +24,8 @@
   });
   const left = $derived(secondsLeft(pending, now));
   const level = $derived(pending.assessment.level);
+  const scope = $derived(pending.assessment.permission);
+  const allow = $derived(scope === 'cloud' ? 'confirm.conversation' : scope ? 'confirm.task' : 'confirm.once');
   // A target written in lines is shown whole, as far as the card has room: on the
   // island `confirmShape` makes that room, in the chat the card is as tall as it needs.
   const listed = $derived(pending.assessment.target.includes('\n'));
@@ -32,10 +34,10 @@
   const whole = $derived(showsWhole(pending.tool));
 </script>
 
-<div class="cf lvl-{level}" class:compact>
+<div class="cf lvl-{level}" class:compact class:temporary={!!scope}>
   <div class="hd">
-    <Icon name={level === 'high' ? 'shield' : 'term'} />
-    <span>{t(confirmHead(level))}</span>
+    <Icon name={scope === 'window' ? 'mon' : scope || level === 'high' ? 'shield' : 'term'} />
+    <span>{t(scope ? `confirm.${scope}_title` : confirmHead(level))}</span>
     <span class="timer" title={t('confirm.timer_title')}>{t('chat.seconds', { value: left })}</span>
   </div>
   {#if untranslated(pending, lang())}<p class="untr">{t('confirm.untranslated')}</p>{/if}
@@ -43,13 +45,15 @@
   <pre class:whole style:max-height={listed && !whole ? `${confirmTargetHeight(CONFIRM_LINES)}px` : undefined}>{pending.assessment.target}</pre>
   <p class="why">{pending.assessment.reason}</p>
   <div class="acts">
-    <button class="bt pri" onclick={() => onanswer('once')}><Icon name="check" />{t('confirm.once')}</button>
+    <button class="bt pri" onclick={() => onanswer('once')}><Icon name="check" />{t(allow)}</button>
+    {#if !scope}
     <button class="bt" disabled={!pending.allowAlways} title={t(alwaysTitle(pending))} onclick={() => onanswer('always')}>
       {t(alwaysLabel(pending))}
     </button>
+    {/if}
     <button class="bt no" onclick={() => onanswer('deny')}>{t('confirm.deny')}</button>
   </div>
-  {#if !compact}
+  {#if !compact && !scope}
     <p class="hint">{t(pending.allowAlways ? 'confirm.hint' : 'confirm.hint_no_always')}</p>
   {/if}
 </div>
@@ -149,6 +153,23 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
+  .temporary h3 {
+    max-height: 4em;
+    overflow: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 16px;
+  }
+  .temporary .why {
+    display: block;
+    overflow: auto;
+    color: var(--ink);
+    opacity: .87;
+    max-height: 5.8em;
+    line-height: 1.4;
+  }
+  .temporary .acts { margin-top: auto; }
+  .temporary .acts .bt { font-size: 13px; }
   .compact .why {
     margin: 8px 0 11px;
   }

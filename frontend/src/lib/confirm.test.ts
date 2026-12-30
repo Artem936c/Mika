@@ -15,6 +15,12 @@ describe('reducePending', () => {
       deadline: 61_000,
     });
   });
+  it('temporary permissions never offer a permanent grant', () => {
+    for (const permission of ['window', 'focus', 'cloud']) {
+      const p = reducePending(null, { ...req, assessment: { ...assessment, permission } }, 0);
+      expect(p?.allowAlways).toBe(false);
+    }
+  });
   it('high risk never allows always even if the event says so', () => {
     const p = reducePending(null, { ...req, assessment: { ...assessment, level: 'high' } }, 0);
     expect(p?.allowAlways).toBe(false);

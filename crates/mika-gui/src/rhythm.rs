@@ -2,7 +2,9 @@
 //! copied texts, meetings from the calendar, the index of documents.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,18 +73,7 @@ fn seed() -> u64 {
     Local::now().timestamp_subsec_nanos() as u64
 }
 
-/// Folder paths from the settings, with `~` for the user's folder.
-pub fn folder_paths(folders: &[String], profile: &str) -> Vec<PathBuf> {
-    folders
-        .iter()
-        .map(|f| f.trim())
-        .filter(|f| !f.is_empty())
-        .map(|f| match f.strip_prefix('~') {
-            Some(rest) => PathBuf::from(format!("{profile}{rest}")),
-            None => PathBuf::from(f),
-        })
-        .collect()
-}
+use mika_tools::docs::folder_paths;
 
 /// One folder written another way: letter case, slashes, a separator at the end.
 fn folder_key(path: &str) -> String {
@@ -275,6 +266,16 @@ impl Ctx {
         if text.trim().is_empty() {
             return;
         }
+        let tune = self
+            .config
+            .try_lock()
+            .map(|c| c.tuning())
+            .unwrap_or_else(mika_core::workplace::Tuning::silent);
+        if (kind == "life" && !tune.suggests(false)) || (kind == "break" && !tune.suggests(true)) {
+            return;
+        }
+        let said =
+            said.filter(|_| tune.tips || !matches!(kind, "life" | "break" | "calendar" | "coach"));
         let pause = self.session.pause();
         let paused = pause.is_on();
         if paused {
@@ -502,6 +503,7 @@ impl Ctx {
                     _ = wake.notified() => last_read = None,
                 }
                 let Some(ctx) = me.upgrade() else { break };
+                let ticket = ctx.day.lock().revision;
                 let cfg = ctx.config.lock().calendar.clone();
                 let state = ctx.tool_env().shared.calendar.clone();
                 let url = ctx
@@ -512,7 +514,9 @@ impl Ctx {
                     .map(|s| s.expose().to_string())
                     .filter(|s| !s.trim().is_empty());
                 let Some(url) = url.filter(|_| cfg.enabled) else {
-                    state.disconnect();
+                    if state.connected() {
+                        crate::planner::detach(&ctx);
+                    }
                     last_read = None;
                     continue;
                 };
@@ -530,26 +534,36 @@ impl Ctx {
                                 Ok(parsed) => {
                                     // Read every quarter of an hour: detail.
                                     log::debug!("calendar read: events={}", parsed.len());
-                                    state.set(parsed, Local::now().timestamp());
+                                    crate::planner::refresh(&ctx, ticket, &url, Ok(parsed));
                                 }
                                 Err(e) => {
                                     log::warn!("calendar not understood, the meetings known before stay: {e}");
-                                    state.fail(&tr("calendar.not_ics"));
+                                    crate::planner::refresh(
+                                        &ctx,
+                                        ticket,
+                                        &url,
+                                        Err(tr("calendar.not_ics")),
+                                    );
                                 }
                             }
                         }
-                        Ok(_) => state.fail(&tr("calendar.not_ics")),
+                        Ok(_) => {
+                            crate::planner::refresh(&ctx, ticket, &url, Err(tr("calendar.not_ics")))
+                        }
                         Err(e) => {
                             // The link is a secret and is never part of the text.
                             log::warn!(
                                 "calendar not read, the meetings known before stay: {}",
                                 mika_core::journal::error_text(&e)
                             );
-                            state.fail(&e);
+                            crate::planner::refresh(&ctx, ticket, &url, Err(e));
                         }
                     }
                 }
-                if cfg.remind_min == 0 {
+                if cfg.remind_min == 0
+                    || ctx.config.lock().voice.on_call
+                    || ticket != ctx.day.lock().revision
+                {
                     continue;
                 }
                 let now = Local::now().naive_local();
@@ -559,6 +573,9 @@ impl Ctx {
                     .map(|m| starting_soon(&m, now, cfg.remind_min))
                     .unwrap_or_default();
                 for m in soon {
+                    if crate::planner::covered(&ctx, m.start, &m.title) {
+                        continue;
+                    }
                     let key = (m.uid.clone(), m.start.and_utc().timestamp());
                     if !announced.insert(key) {
                         continue;

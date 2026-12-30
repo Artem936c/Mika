@@ -29,6 +29,7 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 struct Watch {
     /// When she looked last, unix seconds.
     last_look: Option<i64>,
+    epoch: Option<u64>,
     said: Said,
     /// Why she did not look at the last tick: written once per change.
     held: Option<Hold>,
@@ -79,6 +80,15 @@ impl Ctx {
     }
 
     async fn companion_tick(self: &Arc<Self>, w: &mut Watch) {
+        // Manual sessions own the game context. Discard responses and
+        // recent lines even if the user switched back during inference.
+        let epoch = self.games.background();
+        if epoch != w.epoch {
+            w.epoch = epoch;
+            w.said.forget_lines();
+            w.program = None;
+        }
+        let Some(epoch) = epoch else { return };
         let cfg = self.config.lock().companion.clone();
         if !cfg.enabled {
             w.held = Some(Hold::Off);
@@ -113,11 +123,14 @@ impl Ctx {
         }
         w.held = None;
         w.last_look = Some(now);
-        self.companion_look(w).await;
+        self.companion_look(w, epoch).await;
     }
 
     /// One look: the picture, the model, maybe a line.
-    async fn companion_look(self: &Arc<Self>, w: &mut Watch) {
+    async fn companion_look(self: &Arc<Self>, w: &mut Watch, epoch: u64) {
+        if self.games.background() != Some(epoch) {
+            return;
+        }
         let started = Instant::now();
         // Every refusal comes before the picture: «Экран», her own window,
         // the blind zone by the title of the window in front.
@@ -133,6 +146,9 @@ impl Ctx {
                 return;
             }
         };
+        if self.games.background() != Some(epoch) {
+            return;
+        }
         let program = front.window.process.clone();
         // The window in front may have changed since the scene was read:
         // the picture of a program that is no game is dropped unsent.
@@ -169,12 +185,21 @@ impl Ctx {
         let system = core::system_prompt(lang, &name, &persona);
         let question = core::question(lang, &program, &w.said.recent());
         let vision = self.tool_env().shared.vision.clone();
+        if self.games.background() != Some(epoch) {
+            return;
+        }
         let asked = tokio::time::timeout(
             ASK_TIMEOUT,
-            vision.ask_as(&system, &front.shot.png, &question),
+            mika_core::disclosure::without_prompt(mika_core::disclosure::with_sources(
+                vec![mika_core::disclosure::Source::snapshot(&program)],
+                vision.ask_as(&system, &front.shot.png, &question),
+            )),
         )
         .await;
         drop(front);
+        if self.games.background() != Some(epoch) {
+            return;
+        }
         let ms = started.elapsed().as_millis();
         let answer = match asked {
             Ok(Ok(answer)) => answer,

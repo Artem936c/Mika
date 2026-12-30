@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Esc · Recorded gestures</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 system-ui; background: #171521; color: #f2f0fc }
+  main { width: min(88vw, 30rem); margin: 15vh auto }
+  h1 { letter-spacing: -.04em; font-weight: 600 }
+  input, button { box-sizing: border-box; border-radius: .6rem; padding: .7rem; font: inherit }
+  input { width: 100%; margin: .5rem 0 1.2rem; border: 1px solid #766d93; background: #2f2b40 }
+  button { background: #c8b6ff; color: #1c1634; border: 0; cursor: pointer }
+  output { display: block; margin-top: 1rem; color: #9ce3c6 }
+</style>
+<main>
+  <h1>Recorded Esc gestures</h1>
+  <form>
+    <label>Down (D) and up (U) in milliseconds
+      <input value="D0 D65 D120 U400" required pattern="[DUdu][0-9]+( [DUdu][0-9]+)*">
+    </label>
+    <button>Replay</button>
+    <output aria-live="polite"></output>
+  </form>
+</main>
+<script type="module">
+  import { firstStop } from "./gesture.mjs";
+  document.querySelector("form").onsubmit = (event) => {
+    event.preventDefault();
+    const ms = firstStop(document.querySelector("input").value);
+    document.querySelector("output").value = ms < 0 ? "No signal" : ms + " ms";
+  };
+</script>
+</html>

@@ -121,11 +121,22 @@ pub enum Event {
         w: i32,
         h: i32,
     },
+    /// Instructional highlight with no mouse operation. The non-serialized
+    /// window identity can only be resolved while its owner is still current.
+    UiGuide {
+        task: crate::work_order::TaskId,
+        area: [i32; 4],
+        bounds: [i32; 4],
+    },
     /// How long one stage of a reply took: `stt` (speech to text), `llm` (first
     /// piece of the answer), `tts` (first sound of the spoken answer).
     Timing {
         stage: String,
         ms: u64,
+    },
+    /// Actual execution, including turns without a model-generated plan.
+    OrderUpdated {
+        order: crate::work_order::OrderView,
     },
     /// The whole state of the running multi-step task, sent after every change.
     TaskUpdated {
@@ -175,6 +186,26 @@ pub enum Event {
     },
 }
 
+/// UI metadata only. Existing consumers still see the original tagged event.
+/// A webview that was suspended can discard a gesture without replaying it.
+#[derive(Clone, Serialize)]
+pub struct DisplayFrame<T> {
+    pub serial: u64,
+    pub sent_ms: i64,
+    #[serde(flatten)]
+    pub event: T,
+}
+
+pub fn display_frame<T>(event: T) -> DisplayFrame<T> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    DisplayFrame {
+        serial: NEXT.fetch_add(1, Ordering::Relaxed),
+        sent_ms: chrono::Utc::now().timestamp_millis(),
+        event,
+    }
+}
+
 /// Broadcast bus. Cloning gives another handle to the same channel.
 #[derive(Clone)]
 pub struct EventBus {
@@ -200,6 +231,23 @@ impl EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_frame_preserves_event_and_orders_late_lips() {
+        let first = display_frame(Event::AvatarGesture {
+            name: "wave".into(),
+            motion: None,
+        });
+        let last = display_frame(Event::VoiceQuiet);
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["name"], "wave");
+        assert_eq!(json["type"], "avatar_gesture");
+        assert!(last.serial > first.serial && last.sent_ms > 0);
+        let end = serde_json::to_value(&last).unwrap();
+        assert_eq!(end["type"], "voice_quiet");
+        assert_eq!(end["serial"], last.serial);
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), first.event);
+    }
 
     #[test]
     fn a_gesture_names_the_animation_it_plays() {
@@ -339,6 +387,7 @@ mod tests {
     fn bg_job_updated_serializes_with_the_job_object() {
         use crate::bgjobs::{JobState, JobView};
         let mut job = JobView {
+            mark: None,
             id: 3,
             kind: "video_compress".into(),
             title: "Сжать «отпуск.mp4»".into(),

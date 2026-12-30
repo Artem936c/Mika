@@ -518,7 +518,12 @@ pub fn enter_window_mode(window: &WebviewWindow, saved: Option<[i32; 4]>) -> tau
             window.set_position(PhysicalPosition::new(x, y))?;
         }
         None => {
-            window.set_size(tauri::LogicalSize::new(WINDOW_DEFAULT.0, WINDOW_DEFAULT.1))?;
+            use tauri::Manager;
+            let (width, height) = crate::widget_window::monitors(window.app_handle())
+                .first()
+                .map(|s| s.home_size())
+                .unwrap_or(WINDOW_DEFAULT);
+            window.set_size(tauri::LogicalSize::new(width, height))?;
             window.center()?;
         }
     }
@@ -722,12 +727,19 @@ pub fn move_island(app: &tauri::AppHandle, name: &str) -> tauri::Result<()> {
 }
 
 pub const TARGET_LABEL: &str = "target";
-/// Frame thickness around the element about to be clicked, physical pixels.
-const TARGET_PAD: i32 = 6;
+/// An older timer may not hide the current target in a sequence of actions.
+static TARGET_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Shows a frame around a screen rectangle for a moment: the user sees where
-/// the assistant is about to click.
-pub fn flash_target(app: &tauri::AppHandle, x: i32, y: i32, w: i32, h: i32) -> tauri::Result<()> {
+/// Briefly mark an imminent click, or point to a control without clicking.
+/// A teaching frame is kept only while its source is still visible.
+pub fn show_frame(
+    app: &tauri::AppHandle,
+    [x, y, w, h]: [i32; 4],
+    guide: Option<Box<dyn Fn() -> bool + Send>>,
+) -> tauri::Result<()> {
+    if guide.as_ref().is_some_and(|visible| !visible()) {
+        return Ok(());
+    }
     use tauri::Manager;
     let window = match app.get_webview_window(TARGET_LABEL) {
         Some(win) => win,
@@ -748,16 +760,35 @@ pub fn flash_target(app: &tauri::AppHandle, x: i32, y: i32, w: i32, h: i32) -> t
         .build()?,
     };
     window.set_ignore_cursor_events(true)?;
-    window.set_position(PhysicalPosition::new(x - TARGET_PAD, y - TARGET_PAD))?;
-    window.set_size(tauri::PhysicalSize::new(
-        (w + 2 * TARGET_PAD).max(1) as u32,
-        (h + 2 * TARGET_PAD).max(1) as u32,
-    ))?;
+    let revision = TARGET_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    window.set_position(PhysicalPosition::new(x, y))?;
+    window.set_size(tauri::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32))?;
+    if guide.as_ref().is_some_and(|visible| !visible()) {
+        return window.hide();
+    }
     show_without_activation(&window)?;
     let hide = window.clone();
+    let owner = app.clone();
+    let centre = guide
+        .as_ref()
+        .map(|_| (x.saturating_add(w / 2), y.saturating_add(h / 2)));
+    crate::body::target(app, "guide", revision, centre);
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        let _ = hide.hide();
+        if let Some(visible) = guide {
+            let until = Instant::now() + Duration::from_secs(6);
+            while TARGET_REVISION.load(std::sync::atomic::Ordering::Relaxed) == revision
+                && Instant::now() < until
+                && visible()
+            {
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+        if TARGET_REVISION.load(std::sync::atomic::Ordering::Relaxed) == revision {
+            let _ = hide.hide();
+            crate::body::target(&owner, "guide", revision, None);
+        }
     });
     Ok(())
 }

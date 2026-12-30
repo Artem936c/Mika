@@ -85,6 +85,10 @@ impl Pending {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.files.lock().is_empty()
+    }
+
     /// Room for how many more files.
     fn room(&self) -> usize {
         MAX_PER_MESSAGE.saturating_sub(self.files.lock().len())
@@ -244,22 +248,7 @@ pub async fn pick_attachments(
     let owner = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
     let ctx = ctx.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let known = format!(
-            "*.{}",
-            [
-                "png", "jpg", "jpeg", "webp", "gif", "bmp", "txt", "md", "csv", "json", "log",
-                "pdf", "docx", "xlsx",
-            ]
-            .join(";*.")
-        );
-        let paths = crate::file_dialog::pick_open_many(
-            owner,
-            &tr("chat.attach_dialog"),
-            &[
-                (&tr("chat.attach_filter_known"), &known),
-                (&tr("chat.attach_filter_all"), "*.*"),
-            ],
-        )?;
+        let paths = crate::file_dialog::pick_documents(owner, &tr("chat.attach_dialog"))?;
         Ok(attach_paths(&ctx, paths))
     })
     .await
@@ -462,7 +451,12 @@ impl Ctx {
 pub fn send_with_files(ctx: &Ctx, text: &str) -> Option<AttachView> {
     let taken = ctx.attachments.take();
     if taken.is_empty() {
-        ctx.session.submit(text);
+        if !crate::flow_starts::prompt(ctx, text, mika_core::flow_start::Origin::Chat)
+            && !ctx.papers.prompt(ctx, text)
+            && !crate::game_notes::prompt(ctx, text)
+        {
+            ctx.session.submit(text);
+        }
         return None;
     }
     let files: Vec<Attachment> = taken.iter().map(|w| w.attachment.clone()).collect();

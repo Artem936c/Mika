@@ -126,8 +126,109 @@ fn started_line(
     line
 }
 
+pub(crate) type WindowProbe =
+    Arc<dyn Fn(u64) -> Option<crate::work_order::WindowSource> + Send + Sync>;
+
+/// Captured before audio input, not after transcription. A phrase can
+/// answer only the question present when recording started.
+pub struct VoiceCapture {
+    session: Arc<Session>,
+    queued: crate::work_order::Queued,
+    question: Option<u64>,
+}
+
+impl VoiceCapture {
+    pub fn guide_at_start(&self) -> Option<u64> {
+        (self.question.is_none() && self.is_current()).then_some(self.queued.target_revision)
+    }
+    pub fn is_current(&self) -> bool {
+        !self.queued.parent.is_cancelled()
+            && !self.queued.control_stop.is_cancelled()
+            && self.session.confirms.pending().map(|p| p.id) == self.question
+    }
+    pub async fn cancelled(&self) {
+        tokio::select! {
+            _=self.queued.parent.cancelled()=>{},
+            _=self.queued.control_stop.cancelled()=>{},
+        };
+    }
+    pub fn replace_turn(self) -> Option<Self> {
+        if self.question.is_some() {
+            return None;
+        }
+        let next = CancellationToken::new();
+        let session = self.session;
+        let queued = {
+            let mut cancel = session.cancel.lock();
+            if session.confirms.pending().is_some() {
+                return None;
+            }
+            let queued = session.orders.replace_spoken(&self.queued, &next)?;
+            cancel.cancel();
+            *cancel = next;
+            queued
+        };
+        Some(Self {
+            session,
+            queued,
+            question: None,
+        })
+    }
+
+    pub fn submit(self, text: &str) -> Submitted {
+        let text = text.trim();
+        if text.is_empty() || !self.is_current() {
+            return Submitted::Empty;
+        }
+        let session = self.session.clone();
+        // An utterance may finish transcribing after the visible numbers
+        // were replaced, hidden or invalidated. In particular, never send
+        // a stale “do it” through the general planner as a new command.
+        if self.question.is_none()
+            && self.queued.target_revision != session.orders.targets.revision()
+        {
+            let setup = session
+                .quick
+                .lock()
+                .clone()
+                .map(|f| f())
+                .unwrap_or_default();
+            let names: Vec<_> = setup.names.iter().map(String::as_str).collect();
+            if crate::target_grid::parse(text, &names).is_some_and(|i| i.needs_frame()) {
+                return Submitted::Empty;
+            }
+        }
+        if self.question.is_none()
+            && self.queued.lesson_revision != session.orders.lesson.revision()
+        {
+            let setup = session
+                .quick
+                .lock()
+                .clone()
+                .map(|f| f())
+                .unwrap_or_default();
+            let names: Vec<_> = setup.names.iter().map(String::as_str).collect();
+            if crate::coaching::parse(text, &names, true) == Some(crate::coaching::Intent::TakeOver)
+            {
+                return Submitted::Empty;
+            }
+        }
+        if let Some(result) = session.handoff(text) {
+            return result;
+        }
+        session.submit_checked(
+            text,
+            session.quick(text),
+            Vec::new(),
+            Origin::Voice,
+            Some(self),
+        )
+    }
+}
+
 pub struct Session {
     pub agent: Arc<Agent>,
+    pub orders: crate::work_order::WorkOrders,
     pub confirms: Arc<Confirmations>,
     bus: EventBus,
     cancel: Mutex<CancellationToken>,
@@ -147,6 +248,8 @@ impl Session {
     pub fn new(agent: Arc<Agent>, confirms: Arc<Confirmations>, bus: EventBus) -> Arc<Self> {
         Arc::new(Self {
             agent,
+            orders: crate::work_order::WorkOrders::new(bus.clone())
+                .with_confirmations(confirms.clone()),
             confirms,
             bus,
             cancel: Mutex::new(CancellationToken::new()),
@@ -170,7 +273,24 @@ impl Session {
         let source = self.quick.lock().clone();
         let setup = source.map(|f| f()).unwrap_or_default();
         let names: Vec<&str> = setup.names.iter().map(String::as_str).collect();
-        let action = match_quick(text, crate::i18n::lang(), &names)?;
+        let lang = crate::i18n::lang();
+        let action = match_quick(text, lang, &names).or_else(|| {
+            if self.orders.lesson.view().is_some() {
+                if let Some(intent) = crate::coaching::parse(text, &names, true) {
+                    return Some(QuickAction::Coach(intent));
+                }
+            }
+            if self.orders.targets.current().is_some() {
+                if let Some(intent) = crate::target_grid::parse(text, &names) {
+                    return Some(QuickAction::Target(intent));
+                }
+            }
+            if !self.orders.can_continue_wrap() {
+                return None;
+            }
+            crate::word_wrap::parse(&crate::quick::trimmed(text, &names).join(" "), lang, true)
+                .map(QuickAction::NotepadWrap)
+        })?;
         (action == QuickAction::Sleep || setup.enabled).then_some(action)
     }
 
@@ -216,6 +336,26 @@ impl Session {
         began
     }
 
+    /// Fixed buttons in Mika's own card. They must not turn into a model
+    /// request if quick commands were disabled or a stale card is clicked.
+    pub fn coach_button(
+        self: &Arc<Self>,
+        intent: crate::coaching::Intent,
+        shown: &str,
+        revision: u64,
+    ) -> bool {
+        let token = self.orders.queue(&self.cancel.lock());
+        if token.lesson_revision != revision
+            || self.confirms.pending().is_some()
+            || !self.orders.active().is_empty()
+        {
+            return false;
+        }
+        self.addressed("mic_coach");
+        self.start_quick(QuickAction::Coach(intent), shown, Origin::Local, token)
+            == Submitted::Started
+    }
+
     /// Runs a quick command as a turn of its own: it waits for the turn
     /// before it, takes the origin when it starts, and its one tool call goes
     /// through the gate as a call of the model does (decision 0050).
@@ -224,19 +364,61 @@ impl Session {
         action: QuickAction,
         shown: &str,
         origin: Origin,
+        token: crate::work_order::Queued,
     ) -> Submitted {
         let lang = crate::i18n::lang();
-        let Some((tool, args)) = action.call(lang) else {
+        let revision = token.target_revision;
+        if origin == Origin::Telegram && matches!(action, QuickAction::Coach(_)) {
+            self.bus.publish(Event::AssistantText {
+                text: match lang {
+                    crate::i18n::Lang::Ru => {
+                        "Микрофон и тихий режим настраиваются на самом компьютере."
+                    }
+                    crate::i18n::Lang::En => {
+                        "Microphone and quiet mode are local to this computer."
+                    }
+                }
+                .into(),
+                spoken: None,
+            });
+            return Submitted::Hinted;
+        }
+        if origin == Origin::Telegram && matches!(action, QuickAction::Target(_)) {
+            self.bus.publish(Event::AssistantText {
+                text: match lang {
+                    crate::i18n::Lang::Ru => {
+                        "Показываю разметку и выбираю точки только по просьбе на этом компьютере."
+                    }
+                    crate::i18n::Lang::En => {
+                        "Ask me to show guides or select points on this computer."
+                    }
+                }
+                .into(),
+                spoken: None,
+            });
+            return Submitted::Hinted;
+        }
+        if origin == Origin::Telegram && matches!(action, QuickAction::NotepadWrap(_)) {
+            self.bus.publish(Event::AssistantText {
+                text: match lang {
+                    crate::i18n::Lang::Ru => "Попроси меня о переносе строк на этом компьютере.",
+                    crate::i18n::Lang::En => "Ask me about word wrap on this computer.",
+                }
+                .to_string(),
+                spoken: None,
+            });
+            return Submitted::Hinted;
+        }
+        let Some((tool, args)) = action.call_for(lang, shown) else {
             return Submitted::Empty;
         };
-        let token = self.cancel.lock().clone();
         let this = self.clone();
         let shown = shown.to_string();
         tokio::spawn(async move {
             let asked = Instant::now();
             let _own = this.turns.lock().await;
             // A stop that came while it waited drops it: nothing is shown or run.
-            if token.is_cancelled() {
+            if token.parent.is_cancelled() {
                 log::info!(
                     target: "turn",
                     "turn dropped: stopped while it waited quick={}",
@@ -259,13 +441,52 @@ impl Session {
                 name: tool.to_string(),
                 arguments: args,
             };
+            let run = if let QuickAction::Coach(intent) = action {
+                use crate::coaching::PreferenceSource;
+                let source = if origin == Origin::Voice {
+                    PreferenceSource::Voice
+                } else {
+                    PreferenceSource::Chat
+                };
+                this.orders.start_goal(
+                    crate::work_order::Goal::for_coach(
+                        &shown,
+                        intent,
+                        token.lesson_revision,
+                        source,
+                    ),
+                    &token,
+                )
+            } else if let QuickAction::Target(intent) = action {
+                this.orders.start_goal(
+                    crate::work_order::Goal::for_target(&shown, intent, revision),
+                    &token,
+                )
+            } else if let QuickAction::NotepadWrap(intent) = action {
+                this.orders
+                    .start_goal(crate::work_order::Goal::for_notepad(&shown, intent), &token)
+            } else if action == QuickAction::TelegramScroll
+                && matches!(origin, Origin::Local | Origin::Voice)
+            {
+                this.orders
+                    .start_goal(crate::work_order::Goal::local_telegram(&shown), &token)
+            } else {
+                this.orders.start_turn(&shown, &token)
+            };
+            let mut completed = false;
             let work = this.agent.handle_quick(
                 &shown,
                 call,
-                move |done| action.reply(lang, done.ok, &done.text, done.data.as_ref()),
-                token,
+                |done| {
+                    // An explanation of a refusal is still a reply. The task
+                    // card reports the action's outcome, not delivery of text.
+                    completed = done.ok && action.completed(done.data.as_ref());
+                    action.reply(lang, done.ok, &done.text, done.data.as_ref())
+                },
+                run.token(),
             );
-            let _ = crate::journal::in_turn(number, work).await;
+            let reply = crate::journal::in_turn(number, run.during(work)).await;
+            run.finish(completed && reply.is_some());
         });
         Submitted::Started
     }
@@ -392,7 +613,7 @@ impl Session {
             });
             return Submitted::Hinted;
         }
-        let token = self.cancel.lock().clone();
+        let token = self.orders.queue(&self.cancel.lock());
         tokio::spawn(self.clone().turn(
             Origin::Local,
             Source::Window,
@@ -402,6 +623,57 @@ impl Session {
             token,
         ));
         Submitted::Started
+    }
+
+    pub fn set_window_probe(&self, probe: WindowProbe) {
+        self.orders.set_probe(probe);
+    }
+
+    pub fn resume_order(&self, stamp: crate::work_order::Stamp) -> bool {
+        let Some(target) = self.orders.paused_target(stamp) else {
+            return false;
+        };
+        let probe = self.orders.probe();
+        // Query outside both locks. Esc can retire the task during the query.
+        let fresh = probe.and_then(|probe| probe(target.handle));
+        fresh.is_some_and(|source| self.orders.resume_source(stamp, source))
+    }
+
+    /// Only commands from this PC can give the mouse back after an interruption.
+    fn handoff(&self, text: &str) -> Option<Submitted> {
+        use crate::work_order::{Phase, Stamp};
+        let resume = match crate::confirm::clean(text).as_str() {
+            "подожди" | "пауза" | "мика подожди" | "pause" => false,
+            "продолжай" | "мика продолжай" | "продолжить" | "resume" => {
+                true
+            }
+            _ => return None,
+        };
+        let candidates: Vec<_> = self
+            .orders
+            .active()
+            .into_iter()
+            .filter(|v| v.windows > 0 && (v.phase == Phase::Paused) == resume)
+            .collect();
+        let [v] = candidates.as_slice() else {
+            return None;
+        };
+        let stamp = Stamp {
+            task_id: v.task_id,
+            epoch: v.epoch,
+        };
+        let ok = if resume {
+            self.resume_order(stamp)
+        } else {
+            self.orders.pause_order(stamp)
+        };
+        if !ok {
+            self.bus.publish(Event::AssistantText {
+                text: "Окно изменилось или недоступно. Управление остаётся на паузе.".into(),
+                spoken: None,
+            });
+        }
+        Some(Submitted::Answered)
     }
 
     pub fn origin(&self) -> Origin {
@@ -416,8 +688,9 @@ impl Session {
     /// Telegram must not approve an action whose card is on another screen.
     pub fn question_unseen(&self, origin: Origin) -> bool {
         origin == Origin::Telegram
-            && self.origin() != Origin::Telegram
-            && self.confirms.pending().is_some()
+            && self.confirms.pending().is_some_and(|p| {
+                self.origin() != Origin::Telegram || self.confirms.unseen_on_phone(p.id)
+            })
     }
 
     /// The open question `id` has just been shown where `origin` reads. The
@@ -428,7 +701,10 @@ impl Session {
         // The origin is locked first: a turn that starts right now either
         // sets its own origin after this, or the question is not its own.
         let mut current = self.origin.lock();
-        if self.confirms.pending().is_some_and(|p| p.id == id) {
+        if match origin {
+            Origin::Telegram => self.confirms.sent_to_phone(id),
+            _ => self.confirms.pending().is_some_and(|p| p.id == id),
+        } {
             *current = origin;
         }
     }
@@ -448,13 +724,13 @@ impl Session {
         shown: String,
         text: String,
         attachments: Vec<Attachment>,
-        token: CancellationToken,
+        token: crate::work_order::Queued,
     ) {
         let asked = Instant::now();
         let _own = self.turns.lock().await;
         // A stop or a switch of the conversation came while it waited: it
         // is dropped, and the origin of the turn before stays.
-        if token.is_cancelled() {
+        if token.parent.is_cancelled() {
             log::info!(
                 target: "turn",
                 "turn dropped: stopped while it waited source={}",
@@ -484,8 +760,12 @@ impl Session {
                     .count()
             );
         }
-        let work = self.agent.handle_with(&shown, &text, attachments, token);
-        let _ = crate::journal::in_turn(number, work).await;
+        let run = self.orders.start_turn(&shown, &token);
+        let work = self
+            .agent
+            .handle_with(&shown, &text, attachments, run.token());
+        let reply = crate::journal::in_turn(number, run.during(work)).await;
+        run.finish(reply.is_ok());
     }
 
     /// Starts a turn that answers no open question and stays at this computer.
@@ -504,7 +784,7 @@ impl Session {
             return;
         }
         // The token of now: a "stop" that comes before this turn drops it.
-        let token = self.cancel.lock().clone();
+        let token = self.orders.queue(&self.cancel.lock());
         tokio::spawn(
             self.clone()
                 .turn(Origin::Local, source, shown, text, Vec::new(), token),
@@ -524,14 +804,27 @@ impl Session {
         self.start_task(text, text, Source::Task);
     }
 
+    pub fn capture_voice(self: &Arc<Self>) -> VoiceCapture {
+        VoiceCapture {
+            session: self.clone(),
+            queued: self.orders.queue(&self.cancel.lock()),
+            question: self.confirms.pending().map(|p| p.id),
+        }
+    }
+
     /// Must run inside a tokio runtime: a reply starts as a task.
     pub fn submit_from(self: &Arc<Self>, text: &str, origin: Origin) -> Submitted {
         let text = text.trim();
         if text.is_empty() {
             return Submitted::Empty;
         }
+        if origin != Origin::Telegram {
+            if let Some(result) = self.handoff(text) {
+                return result;
+            }
+        }
         let quick = self.quick(text);
-        self.submit_checked(text, quick, Vec::new(), origin)
+        self.submit_checked(text, quick, Vec::new(), origin, None)
     }
 
     /// A message of the chat with attached files (decision 0053). The text
@@ -556,7 +849,34 @@ impl Session {
             });
             return Submitted::Hinted;
         }
-        self.submit_checked(text, None, attachments, Origin::Local)
+        self.submit_checked(text, None, attachments, Origin::Local, None)
+    }
+
+    fn local_hint(&self, text: &str) -> bool {
+        let source = self.quick.lock().clone();
+        let setup = source.map(|f| f()).unwrap_or_default();
+        if !setup.enabled {
+            return false;
+        }
+        if crate::dispatch_once::is_memo(text) {
+            self.bus.publish(Event::AssistantText {
+                text: crate::i18n::tr("core.quick.memoRepeat"),
+                spoken: None,
+            });
+            return true;
+        }
+        let names = setup.names.iter().map(String::as_str).collect::<Vec<_>>();
+        let tokens = crate::quick::trimmed(text, &names);
+        if !crate::target_grid::scroll::resembles_request(
+            &tokens.iter().map(String::as_str).collect::<Vec<_>>(),
+        ) {
+            return false;
+        }
+        self.bus.publish(Event::AssistantText {
+            text: crate::i18n::tr("core.quick.scrollRepeat"),
+            spoken: None,
+        });
+        true
     }
 
     fn submit_checked(
@@ -565,6 +885,7 @@ impl Session {
         quick: Option<QuickAction>,
         attachments: Vec<Attachment>,
         origin: Origin,
+        voice: Option<VoiceCapture>,
     ) -> Submitted {
         // «Усни» while she sleeps: she does not wake to fall asleep again.
         if !(quick == Some(QuickAction::Sleep) && self.pause.is_sleeping()) {
@@ -575,9 +896,17 @@ impl Session {
             Origin::Telegram => DecidedBy::Telegram,
             Origin::Voice => DecidedBy::Voice,
         };
-        if let Some(p) = self.confirms.pending() {
+        let pending = self.confirms.pending();
+        if voice.as_ref().is_some_and(|capture| {
+            !capture.is_current() || capture.question != pending.as_ref().map(|p| p.id)
+        }) {
+            return Submitted::Empty;
+        }
+        if let Some(p) = pending {
             // Only someone who was shown the question answers it.
-            if self.question_unseen(origin) {
+            if origin == Origin::Telegram
+                && (self.origin() != origin || self.confirms.unseen_on_phone(p.id))
+            {
                 log::info!(
                     "message is not an answer: question {} was never shown in Telegram",
                     p.id
@@ -627,6 +956,9 @@ impl Session {
             });
             return Submitted::Hinted;
         }
+        let token = voice
+            .map(|v| v.queued)
+            .unwrap_or_else(|| self.orders.queue(&self.cancel.lock()));
         // Quick commands come after the answers to a question and before
         // own commands and skills (decision 0050).
         match quick {
@@ -634,10 +966,10 @@ impl Session {
                 self.sleep(Some(text));
                 return Submitted::Asleep;
             }
-            Some(action) => return self.start_quick(action, text, origin),
+            Some(action) => return self.start_quick(action, text, origin, token),
+            None if attachments.is_empty() && self.local_hint(text) => return Submitted::Hinted,
             None => {}
         }
-        let token = self.cancel.lock().clone();
         let shown = text.to_string();
         let full = self.expanded(text);
         tokio::spawn(self.clone().turn(
@@ -672,10 +1004,18 @@ impl Session {
                 self.sleep(Some(text));
                 return Some(Submitted::Asleep);
             }
-            Some(action) => return Some(self.start_quick(action, text, origin)),
+            Some(action) => {
+                return Some(self.start_quick(
+                    action,
+                    text,
+                    origin,
+                    self.orders.queue(&self.cancel.lock()),
+                ))
+            }
+            None if self.local_hint(text) => return Some(Submitted::Hinted),
             None => {}
         }
-        let token = self.cancel.lock().clone();
+        let token = self.orders.queue(&self.cancel.lock());
         let shown = text.to_string();
         let full = self.expanded(text);
         // Through `turn`, like every other turn: it waits for the turn before
@@ -699,6 +1039,7 @@ impl Session {
     pub fn stop(&self) {
         let mut c = self.cancel.lock();
         c.cancel();
+        self.orders.stop_all();
         *c = CancellationToken::new();
         drop(c);
         log::debug!("stop: the running reply and the queued ones are dropped");
@@ -728,7 +1069,7 @@ impl Session {
             });
             return Submitted::Hinted;
         }
-        let token = self.cancel.lock().clone();
+        let token = self.orders.queue(&self.cancel.lock());
         let this = self.clone();
         tokio::spawn(async move {
             // One turn at a time, in the order they were asked for: a
@@ -742,6 +1083,11 @@ impl Session {
             let turn = this.clone();
             let answer = async move {
                 *turn.origin.lock() = Origin::Local;
+                // handle_direct publishes the user's message before polling us.
+                // Claim before queuing the work, announce only once it starts.
+                if let Some(context) = crate::work_order::current() {
+                    context.progress(crate::work_order::Phase::Doing);
+                }
                 answer.await
             };
             // What is shown is made by the app: the name of the program in
@@ -751,8 +1097,17 @@ impl Session {
                 "turn started: turn={number} source=direct chars={}",
                 shown.chars().count()
             );
-            let work = this.agent.handle_direct(&shown, answer, token);
-            let _ = crate::journal::in_turn(number, work).await;
+            if token.parent.is_cancelled() {
+                return;
+            }
+            let run = this.orders.start_turn(&shown, &token);
+            // Direct turns are bound to a screen capture, even before the model replies.
+            if !run.claim_control() {
+                return;
+            }
+            let work = this.agent.handle_direct(&shown, answer, run.token());
+            let reply = crate::journal::in_turn(number, run.during(work)).await;
+            run.finish(reply.is_some());
         });
         Submitted::Started
     }
@@ -870,6 +1225,190 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         panic!("not idle");
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_are_local_and_recheck_the_selected_process() {
+        use crate::work_order::{Goal, Phase, Scope, WindowId};
+        let (s, _, _) = session();
+        let w = WindowId {
+            handle: 5,
+            pid: 1,
+            started: 10,
+        };
+        let id = s
+            .orders
+            .begin(Goal::new("Пролистай чаты"), Scope::default());
+        let source = crate::work_order::WindowSource {
+            id: w,
+            title: "Чаты".into(),
+            process: "telegram.exe".into(),
+            display: [0, 0, 1920, 1080],
+        };
+        s.orders
+            .allow_source(s.orders.stamp(id).unwrap(), source.clone());
+        assert_eq!(s.submit("подожди"), Submitted::Answered);
+        let paused = s.orders.stamp(id).unwrap();
+        assert_eq!(s.orders.active()[0].phase, Phase::Paused);
+        let replaced = crate::work_order::WindowSource {
+            id: WindowId { started: 11, ..w },
+            ..source.clone()
+        };
+        s.set_window_probe(Arc::new(move |_| Some(replaced.clone())));
+        assert!(!s.resume_order(paused));
+        let switched = crate::work_order::WindowSource {
+            title: "Другая переписка".into(),
+            ..source.clone()
+        };
+        s.set_window_probe(Arc::new(move |_| Some(switched.clone())));
+        assert!(!s.resume_order(paused));
+        assert_eq!(s.orders.active()[0].phase, Phase::Paused);
+        s.set_window_probe(Arc::new(move |_| Some(source.clone())));
+        assert_eq!(
+            s.submit_from("продолжай", Origin::Voice),
+            Submitted::Answered
+        );
+        assert_eq!(s.orders.active()[0].phase, Phase::Checking);
+        assert!(!s.resume_order(paused));
+    }
+
+    #[tokio::test]
+    async fn target_grid_before_transcription_does_not_select_a_new_layout() {
+        use crate::target_grid::{Area, Guide};
+        let (s, _, _, _) = quick_session(true, Arc::new(NoModel));
+        let book = &s.orders.targets;
+        let show = || {
+            let r = book
+                .publish(
+                    book.revision(),
+                    Guide::grid(
+                        1,
+                        Area {
+                            x: 0,
+                            y: 0,
+                            w: 1920,
+                            h: 1080,
+                        },
+                        1.0,
+                        vec![],
+                    ),
+                    CancellationToken::new(),
+                )
+                .unwrap();
+            assert!(book.painted(r));
+        };
+        show();
+        let earlier = s.capture_voice();
+        show();
+        assert_eq!(earlier.submit("Мика, нажми пять"), Submitted::Empty);
+        let earlier = s.capture_voice();
+        assert!(book.dismiss(book.revision()));
+        assert_eq!(earlier.submit("сделай это"), Submitted::Empty);
+        assert!(s.orders.active().is_empty() && s.orders.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn voice_correction_cannot_cross_an_escape_even_if_a_new_generation_exists() {
+        let (s, _, _, _) = quick_session(true, Arc::new(NoModel));
+        let interrupted = s.capture_voice();
+        s.orders.stop_control();
+        assert!(interrupted.replace_turn().is_none());
+        let spoken = s.capture_voice();
+        let replacement = spoken.replace_turn().unwrap();
+        assert!(replacement.is_current());
+        s.orders.stop_control();
+        assert_eq!(replacement.submit("тише"), Submitted::Empty);
+        let old = s.capture_voice();
+        s.stop();
+        assert!(old.replace_turn().is_none());
+        assert!(s.orders.active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delayed_voice_cannot_start_work_or_answer_a_new_prompt() {
+        let (s, _, state) = session();
+        let before = s.capture_voice();
+        s.orders.stop_control();
+        assert!(!before.is_current());
+        assert_eq!(
+            before.submit("Покажи, где в Блокноте включить перенос строк"),
+            Submitted::Empty
+        );
+        assert!(s.orders.active().is_empty() && s.orders.history().is_empty());
+        let previous = s.capture_voice();
+        s.submit("который час");
+        wait_pending(&s).await;
+        assert_eq!(previous.submit("да"), Submitted::Empty);
+        assert!(s.confirms.pending().is_some());
+        let answer = s.capture_voice();
+        s.orders.stop_control();
+        assert_eq!(answer.submit("да"), Submitted::Empty);
+        assert!(s.confirms.pending().is_some());
+        assert_eq!(s.capture_voice().submit("да"), Submitted::Answered);
+        wait_idle(&state).await;
+        let before = s.capture_voice();
+        s.stop();
+        assert_eq!(before.submit("который час"), Submitted::Empty);
+    }
+
+    #[tokio::test]
+    async fn escape_unwinds_only_the_question_which_controls_the_desktop() {
+        let (s, _, state) = session();
+        let mut registry = ToolRegistry::new();
+        registry.register_desktop(Arc::new(TimeTool));
+        s.agent.set_registry(Arc::new(registry));
+        s.submit("проверка на тестовом инструменте");
+        wait_pending(&s).await;
+        assert_eq!(s.orders.stop_control(), 1);
+        wait_idle(&state).await;
+        assert!(s.confirms.pending().is_none());
+        assert_eq!(
+            s.orders.history().last().unwrap().phase,
+            crate::work_order::Phase::Stopped
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(TimeTool));
+        s.agent.set_registry(Arc::new(registry));
+        s.submit("продолжить диалог");
+        wait_pending(&s).await;
+        assert_eq!(s.orders.stop_control(), 0);
+        assert!(s.confirms.pending().is_some());
+        assert_eq!(s.submit("да"), Submitted::Answered);
+        wait_idle(&state).await;
+    }
+
+    #[tokio::test]
+    async fn order_tracks_the_real_turn_and_not_the_reply_to_a_question() {
+        let (s, bus, state) = session();
+        let mut events = bus.subscribe();
+        s.submit("который час");
+        wait_pending(&s).await;
+        assert_eq!(s.submit("да"), Submitted::Answered);
+        tokio::task::yield_now().await;
+        wait_idle(&state).await;
+        let updates: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| serde_json::to_value(event).unwrap())
+            .filter(|event| event["type"] == "order_updated")
+            .map(|event| event["order"].clone())
+            .collect();
+        let phases: Vec<_> = updates
+            .iter()
+            .map(|v| v["phase"].as_str().unwrap())
+            .collect();
+        assert!(phases.starts_with(&["thinking", "waiting"]), "{phases:?}");
+        assert!(phases.contains(&"doing"));
+        assert_eq!(phases.last(), Some(&"completed"));
+        assert!(updates
+            .iter()
+            .all(|u| u["task_id"] == updates[0]["task_id"]));
+        assert!(updates
+            .windows(2)
+            .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64()));
+        assert!(updates
+            .iter()
+            .any(|u| u["phase"] == "doing" && u["step_id"] == 1));
+        // A normal tool reply is not proof of a verified desktop effect.
+        assert!(!phases.contains(&"verified"));
     }
 
     #[tokio::test]
@@ -1115,6 +1654,7 @@ mod tests {
         // The rest of the Telegram turn still goes to the phone.
         assert_eq!(s.origin(), Origin::Telegram);
         assert_eq!(s.confirms.pending().unwrap().id, first);
+        s.question_shown(first, Origin::Telegram);
         s.confirms
             .answer(first, Answer::Once, DecidedBy::Telegram)
             .unwrap();
@@ -1431,13 +1971,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_of_a_telegram_turn_is_answered_from_telegram_at_once() {
+    async fn a_telegram_question_must_be_delivered_before_a_reply() {
         let (s, _bus, state) = session();
         assert_eq!(
             s.submit_from("check the time", Origin::Telegram),
             Submitted::Started
         );
         wait_pending(&s).await;
+        assert!(s.question_unseen(Origin::Telegram));
+        assert_eq!(s.submit_from("yes", Origin::Telegram), Submitted::Unseen);
+        s.question_shown(s.confirms.pending().unwrap().id, Origin::Telegram);
         assert!(!s.question_unseen(Origin::Telegram));
         assert_eq!(s.submit_from("yes", Origin::Telegram), Submitted::Answered);
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1603,6 +2146,12 @@ mod tests {
             Event::UserText {
                 text: "вопрос про окно".into()
             }
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::OrderUpdated { order }
+            if order.title == "вопрос про окно" && order.phase == crate::work_order::Phase::Doing))
         );
         wait_idle(&state).await;
         // The reply must not go to Telegram.
@@ -1770,6 +2319,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unclear_local_voice_memo_never_reaches_a_model_or_a_chat() {
+        let (s, bus, _, calls) = quick_session(true, Arc::new(NoModel));
+        let mut rx = bus.subscribe();
+        for text in [
+            "В Telegram без поиска найди Нину Орлову и отправь ей голосовое",
+            "В Телеграме без поиска запиши Нине Орловой голосовое Привет, я уже рядом",
+            "В Telegram без поиска найди Нину Орлову и отправь ей голосовое со словами Я рядом, но не отправляй",
+            "В Telegram без поиска найди Нину Орлову и отправь ей голосовое «В семь",
+            "В Telegram без поиска найди Нину Орлову и не отправляй ей голосовое со словами Я рядом",
+            "В Telegram без поиска найди Нину Орлову и отправь ей голосовое «Привет»?",
+        ]{
+            assert_eq!(s.capture_voice().submit(text),Submitted::Hinted,"{text}");
+            assert_eq!(s.submit_new_from(text,Origin::Local),Some(Submitted::Hinted));
+            assert!(s.orders.active().is_empty());
+        }
+        assert!(calls.lock().is_empty());
+        assert!(drain(&mut rx)
+            .iter()
+            .all(|e| !matches!(e, Event::ToolStarted { .. })));
+    }
+
+    #[tokio::test]
+    async fn uncertain_scroll_is_not_forwarded_to_a_model_or_a_tool() {
+        let (s, bus, _, calls) = quick_session(true, Arc::new(NoModel));
+        let mut rx = bus.subscribe();
+        let cases = [
+            "Мика, прокрути область два в эх",
+            "Прокрути здесь вверх на два штага.",
+            "Не прокрути список 2 вниз.",
+            "Не прокрути с 52 вниз.",
+            "В окне написано «Прокрути здесь вниз».",
+            "Прокрути список 2 вниз и нажми один.",
+            "Scroll area three back and click here",
+        ];
+        for text in cases {
+            assert_eq!(
+                s.submit_from(text, Origin::Voice),
+                Submitted::Hinted,
+                "{text}"
+            );
+            assert_eq!(
+                s.submit_new_from(text, Origin::Local),
+                Some(Submitted::Hinted)
+            );
+            assert!(s.confirms.pending().is_none());
+        }
+        let events = drain(&mut rx);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::AssistantText { .. }))
+                .count(),
+            cases.len() * 2
+        );
+        assert!(events
+            .iter()
+            .all(|e| !matches!(e, Event::ToolStarted { .. })));
+        assert!(calls.lock().is_empty());
+        assert!(s.orders.active().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_quick_command_goes_through_the_policy_and_never_asks_the_model() {
         let (s, bus, state, calls) = quick_session(true, Arc::new(NoModel));
         let mut rx = bus.subscribe();
@@ -1800,6 +2411,10 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].content, "Мика, тише!");
         assert_eq!(history[1].content, "Громкость 40 %.");
+        assert_eq!(
+            s.orders.history().last().unwrap().phase,
+            crate::work_order::Phase::Completed
+        );
     }
 
     #[tokio::test]
@@ -1812,6 +2427,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         wait_idle(&state).await;
         assert!(calls.lock().is_empty(), "a refused action never runs");
+        assert_eq!(
+            s.orders.history().last().unwrap().phase,
+            crate::work_order::Phase::Failed
+        );
         let events = drain(&mut rx);
         assert!(events.iter().any(|e| matches!(
             e,

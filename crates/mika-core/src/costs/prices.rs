@@ -66,7 +66,7 @@ impl UnitPrices {
 
     /// Prices the user typed in, per one unit. A field that is 0 is not set.
     pub fn from_manual(m: &ManualPrice) -> UnitPrices {
-        let set = |value: f64, per: f64| (value.is_finite() && value > 0.0).then(|| value / per);
+        let set = |value: f64, per: f64| (value.is_finite() && value > 0.0).then_some(value / per);
         UnitPrices {
             input: set(m.input_mtok, 1e6),
             output: set(m.output_mtok, 1e6),
