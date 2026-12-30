@@ -1,6 +1,7 @@
 //! Settings commands: the provider's models and voices to choose from.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use mika_core::config::{
     Config, LlmConfig, ProviderKind, ReasoningSetting, EMBEDDING_SECRET_KEY, IMAGE_SECRET_KEY,
     SPEECH_SECRET_KEY,
 };
-use mika_core::secrets::Secret;
+use mika_core::secrets::{Secret, SecretStore};
 use mika_providers::catalog::{self, ModelInfo, Purpose};
 use mika_providers::reasoning::{self, ReasoningInfo};
 use parking_lot::Mutex;
@@ -48,27 +49,31 @@ fn endpoint(
         Purpose::Embedding => cfg.embedding.base_url.clone(),
         Purpose::Speech | Purpose::Transcription => cfg.voice.speech_base_url.clone(),
     };
-    let own = base_url
-        .filter(|b| !b.trim().is_empty())
-        .or(Some(section).filter(|b| !b.trim().is_empty()));
-    let llm_like = matches!(purpose, Purpose::Chat | Purpose::Vision);
-    let base = match own {
-        Some(b) => b.trim().trim_end_matches('/').to_string(),
-        None if llm_like => kind.default_base_url().trim_end_matches('/').to_string(),
-        None => cfg.llm.effective_base_url(),
+    let saved = if section.trim().is_empty() {
+        cfg.llm.effective_base_url()
+    } else {
+        section.trim().trim_end_matches('/').to_owned()
     };
+    let base = base_url
+        .filter(|b| !b.trim().is_empty())
+        .map(|b| b.trim().trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| saved.clone());
+    let llm_like = matches!(purpose, Purpose::Chat | Purpose::Vision);
+    let anthropic = llm_like && kind == ProviderKind::Anthropic;
+    if base != saved {
+        return (base, None, anthropic);
+    }
     let own_key = match purpose {
         Purpose::Image => Some(IMAGE_SECRET_KEY),
         Purpose::Embedding => Some(EMBEDDING_SECRET_KEY),
         Purpose::Speech | Purpose::Transcription => Some(SPEECH_SECRET_KEY),
         Purpose::Chat | Purpose::Vision => None,
     };
-    let llm_key = kind.secret_key();
+    let llm_key = cfg.llm.active_key_name();
     let key = own_key
         .into_iter()
-        .chain(std::iter::once(llm_key.as_str()))
+        .chain(llm_key.as_deref())
         .find_map(|k| ctx.secrets.get(k).ok().flatten().filter(|s| !s.is_empty()));
-    let anthropic = llm_like && kind == ProviderKind::Anthropic;
     (base, key, anthropic)
 }
 
@@ -80,6 +85,12 @@ fn cache() -> &'static Cache {
     CACHE.get_or_init(Default::default)
 }
 
+fn remember_models(id: String, models: Vec<ModelInfo>) {
+    let mut entries = cache().lock();
+    entries.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
+    entries.insert(id, (Instant::now(), models));
+}
+
 type EffortCache = Mutex<HashMap<(String, String), (Instant, ReasoningInfo)>>;
 
 fn controls() -> &'static EffortCache {
@@ -87,17 +98,64 @@ fn controls() -> &'static EffortCache {
     CACHE.get_or_init(Default::default)
 }
 
-fn model_key(kind: ProviderKind, base: &str) -> String {
-    format!("{}:{base}", kind.as_str())
+/// Separate catalogue data for different accounts on one service. The tag
+/// lives only in this process, and no API key is retained in either cache.
+fn model_key(kind: ProviderKind, base: &str, key: Option<&str>) -> String {
+    static HASHER: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let account = HASHER.get_or_init(RandomState::new).hash_one(key);
+    format!("{}:{account}:{base}", kind.as_str())
+}
+
+pub(crate) fn form_key(
+    config: &LlmConfig,
+    secrets: &dyn SecretStore,
+    kind: ProviderKind,
+    base: &str,
+    api_key: Option<&str>,
+) -> Result<Option<Secret>, String> {
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return Ok(Some(Secret::new(key)));
+    }
+    if !config.uses_key_for(kind, base) {
+        return Ok(None);
+    }
+    secrets.get(&kind.secret_key()).map_err(|e| e.to_string())
 }
 
 fn normalized(kind: ProviderKind, base: &str) -> String {
-    let base = base.trim().trim_end_matches('/');
+    let base = base.trim();
     if base.is_empty() {
         kind.default_base_url().to_owned()
     } else {
-        base.to_owned()
+        base.trim_end_matches('/').to_owned()
     }
+}
+
+pub(crate) fn validate_service(base: &str) -> Result<(), String> {
+    if !reqwest::Url::parse(base).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) {
+        return Err(mika_core::i18n::tr("providers.invalid_url"));
+    }
+    Ok(())
+}
+
+/// The address may match a previous connection, even while a local model is
+/// active. The input stays empty and no credential is returned to the WebView.
+#[tauri::command]
+pub fn provider_has_key(
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    kind: ProviderKind,
+    base_url: String,
+) -> bool {
+    let config = ctx.config.lock().llm.clone();
+    let base = normalized(kind, &base_url);
+    matches!(form_key(&config, ctx.secrets.as_ref(), kind, &base, None), Ok(Some(key)) if !key.is_empty())
 }
 
 fn current_options(
@@ -105,8 +163,9 @@ fn current_options(
     kind: ProviderKind,
     base: &str,
     model: &str,
+    credential: Option<&str>,
 ) -> ReasoningInfo {
-    let key = model_key(kind, base);
+    let key = model_key(kind, base, credential);
     let item = controls()
         .lock()
         .get(&(key.clone(), model.to_string()))
@@ -143,14 +202,21 @@ pub(crate) fn selected_effort(
     base: &str,
     model: &str,
     effort: Option<String>,
+    credential: Option<&Secret>,
 ) -> Result<Option<ReasoningSetting>, String> {
     let Some(effort) = effort.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let info = current_options(config, kind, &normalized(kind, base), model.trim());
-    info.setting(model, &effort).map(Some).ok_or_else(|| {
-        "Выбранный уровень рассуждения недоступен. Обновите сведения о модели.".to_owned()
-    })
+    let info = current_options(
+        config,
+        kind,
+        &normalized(kind, base),
+        model.trim(),
+        credential.map(Secret::expose),
+    );
+    info.setting(model, &effort)
+        .map(Some)
+        .ok_or_else(|| mika_core::i18n::tr("reasoning.unavailable"))
 }
 
 /// No network on typing. A manual refresh reads metadata only. Never send
@@ -170,18 +236,33 @@ pub async fn model_reasoning(
     if model.is_empty() {
         return Ok(ReasoningInfo::default());
     }
-    if !refresh {
-        return Ok(current_options(&config, kind, &base, model));
+    if refresh {
+        validate_service(&base)?;
     }
-    let key = match api_key.filter(|k| !k.trim().is_empty()) {
-        Some(key) => Some(Secret::new(key.trim())),
-        None if kind == config.kind && config.effective_base_url() == base => ctx
-            .secrets
-            .get(&kind.secret_key())
-            .map_err(|e| e.to_string())?,
-        None => None,
-    };
-    let id = model_key(kind, &base);
+    if !refresh {
+        // A password field can contain an incomplete token. Only use it to
+        // partition the local cache, never register prefixes as API secrets.
+        if let Some(draft) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(current_options(&config, kind, &base, model, Some(draft)));
+        }
+    }
+    let key = form_key(
+        &config,
+        ctx.secrets.as_ref(),
+        kind,
+        &base,
+        api_key.as_deref(),
+    )?;
+    if !refresh {
+        return Ok(current_options(
+            &config,
+            kind,
+            &base,
+            model,
+            key.as_ref().map(Secret::expose),
+        ));
+    }
+    let id = model_key(kind, &base, key.as_ref().map(Secret::expose));
     let info = if kind == ProviderKind::Ollama {
         catalog::ollama_reasoning(&base, key.as_ref(), model).await?
     } else {
@@ -191,44 +272,53 @@ pub async fn model_reasoning(
             .iter()
             .find(|m| m.id == model)
             .map(|m| m.reasoning.clone());
-        cache().lock().insert(id.clone(), (Instant::now(), models));
-        info.ok_or_else(|| "Модель не найдена в каталоге провайдера.".to_owned())?
+        remember_models(id.clone(), models);
+        info.ok_or_else(|| mika_core::i18n::tr("reasoning.model_missing"))?
     };
-    controls()
-        .lock()
-        .insert((id, model.to_owned()), (Instant::now(), info.clone()));
+    if kind == ProviderKind::Ollama {
+        let mut controls = controls().lock();
+        controls.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
+        controls.insert((id, model.to_owned()), (Instant::now(), info.clone()));
+    }
     Ok(reasoning::resolve(kind, &base, model, Some(info)))
 }
 
 /// Models of the provider that suit `purpose` (`chat`, `vision`, `image`,
 /// `embedding`, `tts`, `stt`). `base_url` and `kind` come from the form being
-/// edited, so the list follows unsaved changes; the stored key is used.
+/// edited. The draft chat key, if any, is used only for this request.
 #[tauri::command]
 pub async fn list_models(
     ctx: tauri::State<'_, Arc<Ctx>>,
     purpose: String,
     base_url: Option<String>,
     kind: Option<String>,
+    api_key: Option<String>,
 ) -> Result<ModelList, String> {
     let purpose = Purpose::parse(&purpose).ok_or("неизвестное назначение модели")?;
     let cfg = ctx.config.lock().clone();
-    let kind = kind
-        .and_then(|k| serde_json::from_value::<ProviderKind>(serde_json::Value::String(k)).ok())
-        .unwrap_or(cfg.llm.kind);
+    let kind = if purpose == Purpose::Chat {
+        kind.map(|k| serde_json::from_value::<ProviderKind>(serde_json::Value::String(k)))
+            .transpose()
+            .map_err(|_| mika_core::i18n::tr("providers.invalid_kind"))?
+            .unwrap_or(cfg.llm.kind)
+    } else {
+        cfg.llm.kind
+    };
     let (base, key, anthropic) = if purpose == Purpose::Chat {
         let base = normalized(kind, base_url.as_deref().unwrap_or_default());
-        let key = if cfg.llm.kind == kind && cfg.llm.effective_base_url() == base {
-            ctx.secrets
-                .get(&kind.secret_key())
-                .map_err(|e| e.to_string())?
-        } else {
-            None
-        };
+        validate_service(&base)?;
+        let key = form_key(
+            &cfg.llm,
+            ctx.secrets.as_ref(),
+            kind,
+            &base,
+            api_key.as_deref(),
+        )?;
         (base, key, kind == ProviderKind::Anthropic)
     } else {
         endpoint(&cfg, &ctx, purpose, base_url, kind)
     };
-    let id = model_key(kind, &base);
+    let id = model_key(kind, &base, key.as_ref().map(Secret::expose));
     let cached = cache()
         .lock()
         .get(&id)
@@ -238,7 +328,7 @@ pub async fn list_models(
         Some(list) => list,
         None => {
             let list = catalog::fetch_models(&base, key.as_ref(), anthropic).await?;
-            cache().lock().insert(id, (Instant::now(), list.clone()));
+            remember_models(id, list.clone());
             list
         }
     };
@@ -296,10 +386,59 @@ mod tests {
     use mika_core::config::ReasoningApi;
 
     #[test]
+    fn malformed_service_cannot_turn_into_the_default_server() {
+        let kind = ProviderKind::Openai;
+        assert!(validate_service(&normalized(kind, " ")).is_ok());
+        for bad in [
+            "/",
+            "///",
+            "localhost:11",
+            "https://site.test?key=example",
+            "file:///C:/local",
+        ] {
+            assert!(validate_service(&normalized(kind, bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn model_list_and_effort_use_only_the_requested_account() {
+        let config = LlmConfig::default();
+        let keys = mika_core::secrets::MemorySecretStore::default();
+        let base = config.effective_base_url();
+        let kind = config.kind;
+        keys.set(&kind.secret_key(), &Secret::new("stored-example"))
+            .unwrap();
+        let saved = form_key(&config, &keys, kind, &base, None)
+            .unwrap()
+            .unwrap();
+        let draft = form_key(&config, &keys, kind, &base, Some(" draft-example "))
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft.expose(), "draft-example");
+        assert_eq!(saved.expose(), "stored-example");
+        let first = model_key(kind, &base, Some(saved.expose()));
+        let next = model_key(kind, &base, Some(draft.expose()));
+        assert_ne!(first, next);
+        assert_ne!(first, model_key(kind, &base, None));
+        assert!(!first.contains(saved.expose()));
+        assert!(!next.contains(draft.expose()));
+        assert!(
+            form_key(&config, &keys, kind, "https://other.test/v1", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            form_key(&config, &keys, ProviderKind::Anthropic, &base, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn level_is_verified_for_the_exact_service_and_model_before_saving() {
         let cfg = LlmConfig::default();
         let select = |kind, base, name, effort: &str| {
-            selected_effort(&cfg, kind, base, name, Some(effort.into()))
+            selected_effort(&cfg, kind, base, name, Some(effort.into()), None)
         };
         let luna = select(ProviderKind::Openai, "", "gpt-6-luna", "max")
             .unwrap()
@@ -310,11 +449,11 @@ mod tests {
         assert!(select(ProviderKind::Ollama, "", "gpt-6-luna", "high").is_err());
         let base = "https://test-catalog.invalid/v1";
         assert!(select(ProviderKind::Openai, base, "gpt-6-luna", "max").is_err());
-        let id = model_key(ProviderKind::Openai, base);
+        let id = model_key(ProviderKind::Openai, base, None);
         let models = catalog::parse_models(&serde_json::json!({"data":[{"id":"other","reasoning":{
             "supported_efforts":["medium","high"], "mandatory":true
         }}]}));
-        cache().lock().insert(id.clone(), (Instant::now(), models));
+        remember_models(id.clone(), models);
         assert!(select(ProviderKind::Openai, base, "other", "low").is_err());
         assert_eq!(
             select(ProviderKind::Openai, base, "other", "medium")

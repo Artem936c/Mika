@@ -71,9 +71,9 @@ impl Live {
 
     /// The key stored under `own`, or the LLM key when there is none.
     pub(crate) fn key(&self, own: &str) -> Option<Secret> {
-        let llm = self.config.lock().llm.kind.secret_key();
-        [own, llm.as_str()]
-            .iter()
+        let llm = self.config.lock().llm.active_key_name();
+        std::iter::once(own)
+            .chain(llm.as_deref())
             .find_map(|k| self.secrets.get(k).ok().flatten().filter(|s| !s.is_empty()))
     }
 

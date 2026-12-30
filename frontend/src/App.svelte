@@ -38,6 +38,7 @@
     type ScreenAsk,
   } from './lib/hotkeys';
   import { t } from './lib/i18n';
+  import { needsProvider, type ProviderSettings } from './lib/providerSetup';
   import { startModelState } from './lib/model/state.svelte';
   import { startLive } from './lib/model/live.svelte';
   import { startVoice } from './lib/model/voice.svelte';
@@ -339,8 +340,7 @@
 
   async function refreshSetup() {
     try {
-      const s = await invoke<{ kind: string; has_key: boolean }>('get_llm_settings');
-      needsSetup = !s.has_key && s.kind !== 'ollama';
+      needsSetup = needsProvider(await invoke<ProviderSettings>('get_llm_settings'));
     } catch {
       needsSetup = false;
     }

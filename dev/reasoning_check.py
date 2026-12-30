@@ -13,7 +13,7 @@ def check_reasoning(browser, url):
         effort = panel.locator("select[data-effort]")
         effort.wait_for()
         page.set_default_timeout(12000)
-        form = page.locator(".form").filter(has=panel)
+        form = page.locator(".form").filter(has=page.get_by_role("radio", name="Ollama", exact=True))
         model = form.locator(".mp > .row input").first
         address = form.locator("label input").first
         check = panel.locator("[data-check-reasoning]")
@@ -41,6 +41,10 @@ def check_reasoning(browser, url):
         check_label = "Проверить" if language == "ru" else "Check"
         form.get_by_role("button", name=check_label, exact=True).click()
         page.wait_for_function("() => window.testCalls.some(c=>c.cmd==='test_provider')")
+        assert page.evaluate("() => window.testCalls.find(c=>c.cmd==='test_provider').effort") == "high"
+        assert not page.evaluate("() => window.testCalls.some(c=>c.cmd==='save_llm_settings')")
+        form.get_by_role("button", name="Сохранить" if language == "ru" else "Save", exact=True).click()
+        page.wait_for_function("() => window.testCalls.some(c=>c.cmd==='save_llm_settings')")
         assert page.evaluate("() => window.testCalls.find(c=>c.cmd==='save_llm_settings').effort") == "high"
         panel.screenshot(path=OUTPUT / f"reasoning-{language}.png")
         page.screenshot(path=OUTPUT / f"reasoning-page-{language}.png")
@@ -61,12 +65,16 @@ def check_reasoning(browser, url):
         effort.wait_for(state="hidden")
         ollama_name = "Ollama"
         form.get_by_role("radio", name=ollama_name, exact=True).click()
+        assert address.input_value() == "" and "localhost:11434" in address.get_attribute("placeholder")
+        assert not model.input_value() and not effort.count()
         model.fill("local-model")
         check.click()
         effort.wait_for()
         assert effort.evaluate("s=>Array.from(s.options,o=>o.value)") == ["", "off", "on"]
         effort.select_option("on")
         form.get_by_role("radio", name="Anthropic", exact=True).click()
+        assert address.input_value() == "" and "anthropic.com" in address.get_attribute("placeholder")
+        assert not model.input_value() and not effort.count()
         model.fill("claude-test")
         check.click()
         page.wait_for_function("() => document.querySelector('option[value=high]') !== null")

@@ -105,12 +105,8 @@ pub fn run(args: &[String]) -> Option<Result<String, String>> {
     Some(match a.as_slice() {
         ["provider", kind, url, model] => (|| {
             let mut c = load()?;
-            c.llm.kind = parse_kind(kind)?;
-            c.llm.base_url = if *url == "-" {
-                String::new()
-            } else {
-                (*url).to_string()
-            };
+            c.llm
+                .select_endpoint(parse_kind(kind)?, if *url == "-" { "" } else { url }, false);
             c.llm.model = (*model).to_string();
             c.llm.reasoning = None;
             save(&c)?;
@@ -129,9 +125,23 @@ pub fn run(args: &[String]) -> Option<Result<String, String>> {
                 .read_line(&mut line)
                 .map_err(|e| e.to_string())?;
             let key = Secret::new(line.trim());
-            KeyringSecretStore::new()
-                .set(&kind.secret_key(), &key)
-                .map_err(|e| e.to_string())?;
+            let store = KeyringSecretStore::new();
+            if key.is_empty() {
+                store
+                    .delete(&kind.secret_key())
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let mut c = load()?;
+                if kind != c.llm.kind {
+                    return Err(format!(
+                        "Сначала укажи адрес и модель командой mika-cli provider {} <адрес> <модель>",
+                        kind.as_str()
+                    ));
+                }
+                let base = c.llm.base_url.clone();
+                c.llm.select_endpoint(kind, &base, true);
+                c.save_provider(&config_path(), &store, Some(&key))?;
+            }
             Ok(if key.is_empty() {
                 format!("ключ {} удалён", kind.as_str())
             } else {
@@ -179,10 +189,7 @@ pub fn run(args: &[String]) -> Option<Result<String, String>> {
         })(),
         ["status"] => (|| {
             let c = load()?;
-            let has_key = matches!(
-                KeyringSecretStore::new().get(&c.llm.kind.secret_key()),
-                Ok(Some(_))
-            );
+            let has_key = matches!(c.llm.active_key(&KeyringSecretStore::new()), Ok(Some(_)));
             Ok(format!(
                 "config: {}\nпровайдер: {} {} {}\nключ: {}\nинтернет-инструменты: {}",
                 config_path().display(),

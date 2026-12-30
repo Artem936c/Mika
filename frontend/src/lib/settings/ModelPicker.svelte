@@ -11,6 +11,7 @@
     purpose,
     baseUrl = '',
     kind = undefined,
+    apiKey = '',
     placeholder = '',
     onpick,
   }: {
@@ -20,6 +21,7 @@
     baseUrl?: string;
     /** The LLM kind in the form being edited (only for the chat model). */
     kind?: string;
+    apiKey?: string;
     placeholder?: string;
     onpick?: () => void;
   } = $props();
@@ -30,6 +32,7 @@
   let list = $state<ModelList | null>(null);
   let query = $state('');
   let focus = $state<ModelInfo | null>(null);
+  let request = 0;
 
   const found = $derived(list ? byPrice(searchModels(list.models, query)) : []);
   // Long lists render the cheapest part; the search narrows the rest.
@@ -56,25 +59,51 @@
     return `${money(p.value)}${list.currency ? ' ' + list.currency : ''} ${label('models.per', p.per)}`;
   }
 
+  function close() {
+    request++;
+    open = false;
+    loading = false;
+    list = null;
+    focus = null;
+    query = '';
+    error = '';
+  }
+
+  $effect(() => {
+    void kind;
+    void baseUrl;
+    void apiKey;
+    void purpose;
+    close();
+    return () => { request++; };
+  });
+
   async function toggle() {
-    open = !open;
-    if (!open) return;
+    if (open) return close();
+    const revision = ++request;
+    open = true;
     error = '';
     loading = true;
     try {
-      list = await invoke<ModelList>('list_models', { purpose, baseUrl: baseUrl || null, kind: kind ?? null });
+      const result = await invoke<ModelList>('list_models', {
+        purpose, baseUrl: baseUrl || null, kind: kind ?? null,
+        apiKey: purpose === 'chat' ? apiKey.trim() || null : null,
+      });
+      if (revision !== request) return;
+      list = result;
       focus = list.models.find((m) => m.id === value) ?? null;
     } catch (e) {
+      if (revision !== request) return;
       error = String(e);
       list = null;
     } finally {
-      loading = false;
+      if (revision === request) loading = false;
     }
   }
 
   function pick(m: ModelInfo) {
     value = m.id;
-    open = false;
+    close();
     onpick?.();
   }
 </script>
@@ -82,7 +111,7 @@
 <div class="mp">
   <div class="row">
     <input class="fld" bind:value {placeholder} spellcheck="false" />
-    <button class="bt" class:on={open} onclick={toggle} title={t(open ? 'models.hide' : 'models.browse')}>
+    <button class="bt" aria-expanded={open} class:on={open} onclick={toggle} title={t(open ? 'models.hide' : 'models.browse')}>
       <Icon name="search" size={14} />{t(open ? 'models.hide' : 'models.browse')}
     </button>
   </div>
@@ -178,6 +207,7 @@
     color: var(--dim);
   }
   .bad {
+    overflow-wrap: anywhere;
     margin: 4px 2px;
     font-size: 12.5px;
     color: var(--bad);

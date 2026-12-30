@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+use mika_core::config::{LlmConfig, ProviderKind};
+use mika_core::i18n::tr;
+use mika_core::secrets::{MemorySecretStore, Secret, SecretStore};
 use mika_core::{AssistantState, EventBus, StateHandle};
 use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
@@ -297,7 +300,7 @@ pub struct LlmSettingsView {
 #[tauri::command]
 pub fn get_llm_settings(ctx: CtxState<'_>) -> LlmSettingsView {
     let llm = ctx.config.lock().llm.clone();
-    let has_key = matches!(ctx.secrets.get(&llm.kind.secret_key()), Ok(Some(_)));
+    let has_key = matches!(llm.active_key(ctx.secrets.as_ref()), Ok(Some(key)) if !key.is_empty());
     LlmSettingsView {
         reasoning_effort: llm.active_reasoning().map(|s| s.effort.clone()),
         kind: llm.kind,
@@ -308,7 +311,60 @@ pub fn get_llm_settings(ctx: CtxState<'_>) -> LlmSettingsView {
     }
 }
 
-/// `api_key`: `None` keeps the stored key, an empty string deletes it.
+/// Construct the same configuration for a test and a save, without touching
+/// the running chat, consent state, credential manager or settings file.
+fn provider_draft(
+    saved: &LlmConfig,
+    secrets: &dyn SecretStore,
+    kind: ProviderKind,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    effort: Option<String>,
+) -> Result<(LlmConfig, Option<Secret>), String> {
+    if model.trim().is_empty() {
+        return Err(tr("providers.model_required"));
+    }
+    let mut draft = saved.clone();
+    let api_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    draft.select_endpoint(kind, base_url, api_key.is_some());
+    draft.model = model.trim().to_owned();
+    let base = draft.effective_base_url();
+    crate::catalog::validate_service(&base)?;
+    let key = crate::catalog::form_key(saved, secrets, kind, &base, api_key)?;
+    draft.reasoning =
+        crate::catalog::selected_effort(saved, kind, &base, &draft.model, effort, key.as_ref())?;
+    Ok((draft, key))
+}
+
+static PROVIDER_SAVE: Mutex<()> = Mutex::new(());
+
+/// Deletion affects the saved connection only, even if the user has edited
+/// another field since opening this page.
+#[tauri::command]
+pub fn forget_llm_key(
+    ctx: CtxState<'_>,
+    kind: ProviderKind,
+    base_url: String,
+) -> Result<(), String> {
+    let _guard = PROVIDER_SAVE.lock();
+    let saved = ctx.config.lock().llm.clone();
+    let mut expected = saved.clone();
+    expected.select_endpoint(kind, &base_url, false);
+    if kind != saved.kind
+        || expected.effective_base_url() != saved.effective_base_url()
+        || saved.active_key_name().is_none()
+    {
+        return Err(tr("providers.changed"));
+    }
+    ctx.secrets
+        .delete(&kind.secret_key())
+        .map_err(|e| e.to_string())?;
+    ctx.reload_provider();
+    Ok(())
+}
+
+/// Saving is an explicit UI action. An omitted key keeps the existing slot.
 #[tauri::command]
 pub fn save_llm_settings(
     ctx: CtxState<'_>,
@@ -317,40 +373,43 @@ pub fn save_llm_settings(
     model: String,
     api_key: Option<String>,
     reasoning_effort: Option<String>,
-) -> Result<(), String> {
-    let reasoning = crate::catalog::selected_effort(
-        &ctx.config.lock().llm,
+) -> Result<bool, String> {
+    let _guard = PROVIDER_SAVE.lock();
+    let saved = ctx.config.lock().llm.clone();
+    let supplied = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let (mut draft, credential) = provider_draft(
+        &saved,
+        ctx.secrets.as_ref(),
         kind,
         &base_url,
         &model,
+        supplied,
         reasoning_effort,
     )?;
-    if let Some(key) = api_key {
-        ctx.secrets
-            .set(
-                &kind.secret_key(),
-                &mika_core::secrets::Secret::new(key.trim()),
-            )
-            .map_err(|e| e.to_string())?;
-    }
-    let changed = {
-        let cfg = ctx.config.lock();
-        cfg.llm.kind != kind
-            || cfg.llm.base_url.trim_end_matches('/') != base_url.trim().trim_end_matches('/')
-    };
-    if changed {
+    if saved.kind != kind || saved.effective_base_url() != draft.effective_base_url() {
         ctx.disclosure().forget_trust()?;
     }
-    {
-        let mut cfg = ctx.config.lock();
-        cfg.llm.kind = kind;
-        cfg.llm.base_url = base_url.trim().to_string();
-        cfg.llm.model = model.trim().to_string();
-        cfg.llm.reasoning = reasoning;
-    }
-    ctx.save_config()?;
+    // Publish the new settings to the running app only after a successful
+    // write. Keep unrelated edits made while the form was open.
+    let (next, result) = {
+        let mut current = ctx.config.lock();
+        draft.vision_model.clone_from(&current.llm.vision_model);
+        let mut next = current.clone();
+        next.llm = draft;
+        let result = next.save_provider(
+            &mika_core::paths::config_path(),
+            ctx.secrets.as_ref(),
+            credential.as_ref().filter(|_| supplied.is_some()),
+        );
+        if result.is_ok() {
+            current.llm.clone_from(&next.llm);
+        }
+        (next, result)
+    };
+    crate::app::note_save(&next, &result);
+    result?;
     ctx.reload_provider();
-    Ok(())
+    Ok(credential.is_some_and(|key| !key.is_empty()))
 }
 
 #[tauri::command]
@@ -421,13 +480,37 @@ pub fn set_cloud_access(
     Ok(ctx.disclosure().status())
 }
 
-/// Milliseconds to the first chunk of a tiny request.
+/// Probe a temporary configuration. The saved provider is never reloaded.
 #[tauri::command]
-pub async fn test_provider(ctx: tauri::State<'_, Arc<crate::app::Ctx>>) -> Result<u64, String> {
-    let cfg = ctx.config.lock().llm.clone();
-    let provider =
-        mika_providers::build_provider_with(&cfg, ctx.secrets.as_ref(), ctx.disclosure().clone())
+pub async fn test_provider(
+    ctx: tauri::State<'_, Arc<crate::app::Ctx>>,
+    kind: ProviderKind,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    reasoning_effort: Option<String>,
+) -> Result<u64, String> {
+    let (cfg, key) = provider_draft(
+        &ctx.config.lock().llm,
+        ctx.secrets.as_ref(),
+        kind,
+        &base_url,
+        &model,
+        api_key.as_deref(),
+        reasoning_effort,
+    )?;
+    let temporary = MemorySecretStore::default();
+    if let Some(key) = key {
+        temporary
+            .set(&kind.secret_key(), &key)
             .map_err(|e| e.to_string())?;
+    }
+    let provider = mika_providers::build_provider_with(
+        &cfg,
+        &temporary,
+        ctx.disclosure().for_connection_check(),
+    )
+    .map_err(|e| e.to_string())?;
     mika_providers::probe(provider.as_ref())
         .await
         .map(|d| d.as_millis() as u64)
@@ -716,6 +799,56 @@ pub fn wipe_all_data(app: AppHandle, ctx: CtxState<'_>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_probe_keeps_the_working_configuration_and_key() {
+        let saved = LlmConfig::default();
+        let original = saved.clone();
+        let keys = MemorySecretStore::default();
+        let slot = saved.kind.secret_key();
+        let previous = Secret::new("synthetic-existing");
+        keys.set(&slot, &previous).unwrap();
+        let probe = |address, model, key, level: Option<&str>| {
+            provider_draft(
+                &saved,
+                &keys,
+                ProviderKind::Openai,
+                address,
+                model,
+                key,
+                level.map(str::to_string),
+            )
+        };
+        let (draft, key) = probe("", " gpt-6-luna ", Some(" replacement "), Some("high")).unwrap();
+        assert_eq!(draft.model, "gpt-6-luna");
+        assert_eq!(draft.active_reasoning().unwrap().effort, "high");
+        assert_eq!(key.unwrap().expose(), "replacement");
+        assert!(probe("http://localhost:8080/v1", "local", None, None)
+            .unwrap()
+            .1
+            .is_none());
+        assert_eq!(
+            probe("https://api.openai.com/v1/", "model", None, None)
+                .unwrap()
+                .1,
+            Some(previous.clone())
+        );
+        assert!(probe("", "gpt-4o-mini", None, Some("high")).is_err());
+        assert!(probe(" ", "  ", None, None).is_err());
+        for address in [
+            "no-host",
+            "file:///D:/",
+            "https://user:pw@example.test",
+            "https://example.test/?key=bad",
+        ] {
+            assert!(probe(address, "model", None, None).is_err());
+        }
+        assert_eq!(keys.get(&slot).unwrap(), Some(previous));
+        assert_eq!(saved, original);
+        assert!(!serde_json::to_string(&draft)
+            .unwrap()
+            .contains("replacement"));
+    }
 
     #[test]
     fn name_is_trimmed_and_limited() {

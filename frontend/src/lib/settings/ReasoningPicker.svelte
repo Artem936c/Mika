@@ -43,7 +43,7 @@
     error = '';
     try {
       const result = await invoke<Support>('model_reasoning', {
-        kind, baseUrl, model, refresh, apiKey: refresh && apiKey.trim() ? apiKey : null,
+        kind, baseUrl, model, refresh, apiKey: apiKey.trim() || null,
       });
       if (id !== request || !result) return;
       support = result;
@@ -65,6 +65,7 @@
     if (!model.trim() || !kind) return;
     // Track edits even when the chosen model name stays the same.
     void baseUrl;
+    void apiKey;
     const show = kind === 'ollama' && lastPick !== revision;
     lastPick = revision;
     support = null;

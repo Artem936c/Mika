@@ -38,8 +38,8 @@ pub fn build_provider_with(
     secrets: &dyn SecretStore,
     access: Disclosure,
 ) -> Result<Arc<dyn LlmProvider>, LlmError> {
-    let key = secrets
-        .get(&cfg.kind.secret_key())
+    let key = cfg
+        .active_key(secrets)
         .map_err(|e| LlmError::NotConfigured(e.to_string()))?;
     let url = cfg.effective_base_url();
     if cfg.model.trim().is_empty() {

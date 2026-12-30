@@ -345,7 +345,11 @@ impl Live {
         let speaks = c.voice.tts == TtsEngine::Provider && !c.voice.tts_model.trim().is_empty();
         let speech_in_use = speaks || !c.voice.stt_model.trim().is_empty();
         let key = if llm {
-            self.key(&c.llm.kind.secret_key())
+            c.llm
+                .active_key(self.secrets())
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
         } else if same(&c.image.base_url) && !c.image.model.trim().is_empty() {
             self.key(IMAGE_SECRET_KEY)
         } else if same(&c.embedding.base_url) && !c.embedding.model.trim().is_empty() {

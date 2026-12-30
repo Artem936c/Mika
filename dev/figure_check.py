@@ -12,6 +12,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONT = ROOT / "frontend"
+APP_VERSION = json.loads((ROOT / "crates/mika-gui/tauri.conf.json").read_text(encoding="utf8"))["version"]
 OUTPUT = Path(os.environ.get("MIKA_FIGURE_OUTPUT", ROOT / "target/figure-checks"))
 OUTPUT.mkdir(exist_ok=True, parents=True)
 

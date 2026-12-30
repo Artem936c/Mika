@@ -530,7 +530,7 @@ impl Ctx {
         // language was guessed from Windows in this run, and the picker is on that screen.
         if !fresh
             && !config.assistant.onboarded
-            && matches!(secrets.get(&config.llm.kind.secret_key()), Ok(Some(k)) if !k.is_empty())
+            && matches!(config.llm.active_key(secrets.as_ref()), Ok(Some(k)) if !k.is_empty())
         {
             config.assistant.onboarded = true;
             if let Err(e) = config.save(&config_path()) {

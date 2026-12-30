@@ -1194,14 +1194,30 @@ pub fn save_media_providers(
     image_model: String,
     image_key: Option<String>,
 ) -> Result<(), String> {
-    store_secret(&ctx, IMAGE_SECRET_KEY, image_key)?;
-    {
-        let mut c = ctx.config.lock();
-        c.llm.vision_model = vision_model.trim().to_string();
-        c.image.base_url = image_base_url.trim().to_string();
-        c.image.model = image_model.trim().to_string();
-    }
-    ctx.save_config()
+    let key = image_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Secret::new);
+    let (next, result) = {
+        let mut current = ctx.config.lock();
+        let mut next = current.clone();
+        next.llm.vision_model = vision_model.trim().to_string();
+        next.image.base_url = image_base_url.trim().to_string();
+        next.image.model = image_model.trim().to_string();
+        let result = next.save_image_provider(
+            &mika_core::paths::config_path(),
+            ctx.secrets.as_ref(),
+            key.as_ref(),
+        );
+        if result.is_ok() {
+            current.llm.vision_model.clone_from(&next.llm.vision_model);
+            current.image.clone_from(&next.image);
+        }
+        (next, result)
+    };
+    crate::app::note_save(&next, &result);
+    result
 }
 
 /// True for a picture the assistant itself saved: only those are shown in the chat.

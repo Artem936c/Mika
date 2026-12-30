@@ -84,6 +84,8 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ## Installation
 
+This branch tests [1.0.0-rc.7](docs/releases/1.0.0-rc.7.md). Check uses the form values without saving them. Choose Save or Save and continue to apply the new connection. Automatic updates are disabled for the test build.
+
 **[Mika 1.0.0-rc.6](docs/releases/1.0.0-rc.6.md)** for Windows x64 improves first-run setup and settings on small windows. It installs as Mika Dev with a profile shared by release candidates. Automatic updates are disabled. [Published builds](https://github.com/Artem936c/Mika/releases). Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
 
 **Quit Mika** with the × button at the top right, Alt+F4 or Quit in the tray menu. Pinning the island keeps the app running.

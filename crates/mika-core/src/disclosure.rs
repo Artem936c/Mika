@@ -490,6 +490,7 @@ pub struct ChatRoutes {
 
 #[derive(Clone, Default)]
 pub struct Disclosure {
+    manual_check: bool,
     state: Arc<Mutex<State>>,
     asking: Arc<tokio::sync::Mutex<()>>,
     confirms: Option<Arc<Confirmations>>,
@@ -504,6 +505,26 @@ impl Disclosure {
             confirms: Some(confirms),
             ..Self::default()
         }
+    }
+
+    /// Scope a fresh client to the fixed settings check. The app never uses
+    /// this handle for a conversation or for a model-supplied action.
+    pub fn for_connection_check(&self) -> Self {
+        Self {
+            manual_check: true,
+            ..self.clone()
+        }
+    }
+
+    fn automatic_for(&self, needs: &[Need]) -> bool {
+        self.confirms.as_ref().is_some_and(|c| {
+            c.automatic()
+                || (self.manual_check
+                    && c.mode() == crate::confirm::ConfirmationMode::Minimum
+                    && needs == [Need::text(Source::Test)]
+                    && current().is_none()
+                    && JOB.try_with(|_| ()).is_err())
+        })
     }
 
     pub fn with_chat_routes(
@@ -651,7 +672,7 @@ impl Disclosure {
         // Recheck here so a delayed request cannot use the new generation.
         if !self.same_conversation(&state)
             || state.blocked
-            || (automatic && !self.confirms.as_ref().is_some_and(|c| c.automatic()))
+            || (automatic && !self.automatic_for(&needs))
             || needs.is_empty()
             || provider.trim().is_empty()
         {
@@ -707,7 +728,7 @@ impl Disclosure {
             return Err(BLOCKED.into());
         }
         let confirms = self.confirms.as_ref().ok_or(BLOCKED)?;
-        if confirms.automatic() {
+        if self.automatic_for(&needs) {
             return self.ticket(provider, needs, true);
         }
         let (generation, revoked) = {
@@ -1359,6 +1380,48 @@ mod tests {
                 .trusted
                 .is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_check_in_minimum_mode_cannot_grant_chat_or_change_cloud_access() {
+        use crate::confirm::ConfirmationMode;
+        let (access, prompts) = fixture();
+        prompts.set_mode(ConfirmationMode::Minimum);
+        let manual = access.for_connection_check();
+        let test = vec![Need::text(Source::Test)];
+        let text = vec![Need::text(Source::Conversation)];
+        let image = vec![Need::image(Source::Screen)];
+        assert!(access.ticket("service", test.clone(), true).is_err());
+        let ticket = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manual.authorize("service", test.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ticket.check().unwrap();
+        assert!(prompts.pending().is_none());
+        assert!(access.status().trusted.is_none());
+        assert!(access.authorized("service", test.clone()).is_err());
+        assert!(manual.ticket("service", text, true).is_err());
+        assert!(manual.ticket("service", image, true).is_err());
+        let mixed = vec![
+            Need::text(Source::Test),
+            Need::text(Source::Document("test.txt".into())),
+        ];
+        assert!(manual.ticket("service", mixed, true).is_err());
+        assert!(
+            in_job(None, async { manual.ticket("service", test.clone(), true) })
+                .await
+                .is_err()
+        );
+        access.revoke().unwrap();
+        assert!(ticket.check().is_err());
+        assert!(manual.authorize("service", test.clone()).await.is_err());
+        access.ask_again().unwrap();
+        prompts.set_mode(ConfirmationMode::StepByStep);
+        assert!(manual.ticket("service", test, true).is_err());
+        approved(&manual, &prompts, "service", Need::text(Source::Test)).await;
     }
 
     #[tokio::test]

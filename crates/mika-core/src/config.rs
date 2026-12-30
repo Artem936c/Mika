@@ -1,5 +1,6 @@
 //! Settings stored in `config.toml`. Secrets never go here.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -1230,6 +1231,10 @@ pub struct LlmConfig {
     /// Absent in older profiles and when the model chooses its own effort.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningSetting>,
+    /// Fingerprints of the service addresses associated with credential slots.
+    /// A blank entry means there is no known address for an inactive legacy slot.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_endpoints: BTreeMap<String, String>,
 }
 
 impl Default for LlmConfig {
@@ -1240,11 +1245,58 @@ impl Default for LlmConfig {
             model: "gpt-4o-mini".into(),
             vision_model: String::new(),
             reasoning: None,
+            key_endpoints: BTreeMap::new(),
         }
     }
 }
 
 impl LlmConfig {
+    fn endpoint_id(endpoint: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(endpoint.as_bytes()))
+    }
+
+    /// Old profiles did not keep bindings. Only their active address is known.
+    pub fn uses_key_for(&self, kind: ProviderKind, endpoint: &str) -> bool {
+        let endpoint = endpoint.trim().trim_end_matches('/');
+        !endpoint.is_empty()
+            && match self.key_endpoints.get(kind.as_str()) {
+                Some(saved) => *saved == Self::endpoint_id(endpoint),
+                None => self.kind == kind && self.effective_base_url() == endpoint,
+            }
+    }
+
+    pub fn active_key_name(&self) -> Option<String> {
+        self.uses_key_for(self.kind, &self.effective_base_url())
+            .then(|| self.kind.secret_key())
+    }
+
+    pub fn active_key(
+        &self,
+        store: &dyn crate::secrets::SecretStore,
+    ) -> Result<Option<crate::secrets::Secret>, crate::secrets::SecretError> {
+        match self.active_key_name() {
+            Some(name) => store.get(&name),
+            None => Ok(None),
+        }
+    }
+
+    /// Keep a known credential available when returning from another service.
+    /// Changing just the model, whitespace or a trailing slash keeps the binding.
+    pub fn select_endpoint(&mut self, kind: ProviderKind, base_url: &str, new_key: bool) {
+        let previous = self.effective_base_url();
+        self.key_endpoints
+            .entry(self.kind.as_str().into())
+            .or_insert_with(|| Self::endpoint_id(&previous));
+        self.kind = kind;
+        self.base_url = base_url.trim().to_owned();
+        let endpoint = self.effective_base_url();
+        let bound = self.key_endpoints.entry(kind.as_str().into()).or_default();
+        if new_key {
+            *bound = Self::endpoint_id(&endpoint);
+        }
+    }
+
     pub fn active_reasoning(&self) -> Option<&ReasoningSetting> {
         self.reasoning.as_ref().filter(|r| {
             r.model == self.model.trim()
@@ -1364,6 +1416,52 @@ impl Config {
         }
     }
 
+    /// Commit a provider change without leaving a different credential behind
+    /// if the settings file could not be replaced. No key means keep the slot.
+    pub fn save_provider(
+        &self,
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+        replacement: Option<&crate::secrets::Secret>,
+    ) -> Result<(), String> {
+        let slot = self.llm.active_key_name();
+        self.save_with_key(path, store, slot.as_deref(), replacement)
+    }
+
+    pub fn save_image_provider(
+        &self,
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+        replacement: Option<&crate::secrets::Secret>,
+    ) -> Result<(), String> {
+        self.save_with_key(path, store, Some(IMAGE_SECRET_KEY), replacement)
+    }
+
+    fn save_with_key(
+        &self,
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+        slot: Option<&str>,
+        replacement: Option<&crate::secrets::Secret>,
+    ) -> Result<(), String> {
+        let save = || self.save(path).map_err(|e| e.to_string());
+        let Some(key) = replacement else {
+            return save();
+        };
+        let slot = slot.ok_or_else(|| crate::i18n::tr("providers.changed"))?;
+        let old = store.get(slot).map_err(|e| e.to_string())?;
+        store.set(slot, key).map_err(|e| e.to_string())?;
+        if let Err(error) = save() {
+            let restored = match old {
+                Some(previous) => store.set(slot, &previous),
+                None => store.delete(slot),
+            };
+            restored.map_err(|_| crate::i18n::tr("providers.rollback_failed"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Writes to `config.toml.tmp` and renames, so a crash mid-write keeps the old file.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -1434,6 +1532,85 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_key_follows_its_endpoint_and_survives_a_keyless_switch() {
+        use ProviderKind::*;
+        let mut c: LlmConfig = toml::from_str("base_url = 'https://one.test/v1/'").unwrap();
+        assert!(c.uses_key_for(Openai, "https://one.test/v1"));
+        assert!(!c.uses_key_for(Anthropic, "https://one.test/v1"));
+        c.select_endpoint(Openai, "  https://one.test/v1  ", false);
+        assert_eq!(c.active_key_name(), Some(Openai.secret_key()));
+        c.select_endpoint(Openai, "http://localhost:1314/v1", false);
+        assert_eq!(c.active_key_name(), None);
+        c.select_endpoint(Ollama, "", false);
+        assert_eq!(c.active_key_name(), None);
+        let mut restored: LlmConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        restored.select_endpoint(Openai, "https://one.test/v1", false);
+        assert_eq!(restored.active_key_name(), Some(Openai.secret_key()));
+        restored.select_endpoint(Openai, "https://one.test/v2", true);
+        assert_eq!(restored.active_key_name(), Some(Openai.secret_key()));
+        assert!(!restored.uses_key_for(Openai, "https://one.test/v1"));
+    }
+
+    #[test]
+    fn failed_provider_save_restores_the_previous_key_or_an_empty_slot() {
+        use crate::secrets::{MemorySecretStore, Secret, SecretStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let stored = MemorySecretStore::default();
+        let mut config = Config::default();
+        let previous = config.clone();
+        previous.save(&path).unwrap();
+        let kind = config.llm.kind;
+        let slot = kind.secret_key();
+        config
+            .llm
+            .select_endpoint(kind, "https://new.example/v1", true);
+        let replacement = Secret::new("sample-replacement");
+        // The temporary path is occupied by a directory on purpose.
+        let blocked = path.with_file_name("config.toml.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(config
+            .save_provider(&path, &stored, Some(&replacement))
+            .is_err());
+        assert!(stored.get(&slot).unwrap().is_none());
+        stored.set(&slot, &Secret::new("sample-working")).unwrap();
+        assert!(config
+            .save_provider(&path, &stored, Some(&replacement))
+            .is_err());
+        assert_eq!(
+            stored.get(&slot).unwrap().unwrap().expose(),
+            "sample-working"
+        );
+        assert_eq!(Config::load(&path).unwrap().llm, previous.llm);
+        assert!(config
+            .save_image_provider(&path, &stored, Some(&replacement))
+            .is_err());
+        assert!(stored.get(IMAGE_SECRET_KEY).unwrap().is_none());
+        std::fs::remove_dir(blocked).unwrap();
+        config
+            .save_provider(&path, &stored, Some(&replacement))
+            .unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.llm, config.llm);
+        assert_eq!(saved.llm.active_key(&stored).unwrap(), Some(replacement));
+        assert!(!std::fs::read_to_string(path).unwrap().contains("sample-"));
+    }
+
+    #[test]
+    fn empty_and_explicit_default_provider_addresses_are_the_same_service() {
+        let mut c = LlmConfig::default();
+        c.select_endpoint(ProviderKind::Openai, "https://api.openai.com/v1/", false);
+        assert_eq!(c.active_key_name(), Some(ProviderKind::Openai.secret_key()));
+        c.select_endpoint(ProviderKind::Anthropic, "", true);
+        assert_eq!(
+            c.active_key_name(),
+            Some(ProviderKind::Anthropic.secret_key())
+        );
+        c.select_endpoint(ProviderKind::Openai, "", false);
+        assert_eq!(c.active_key_name(), Some(ProviderKind::Openai.secret_key()));
+    }
 
     #[test]
     fn reasoning_is_optional_in_old_profiles_and_bound_to_the_chat_model() {

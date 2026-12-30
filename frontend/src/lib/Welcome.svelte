@@ -2,6 +2,7 @@
   import QuitButton from './QuitButton.svelte';
   // First run: the provider, then what she may use. Everything that listens,
   // looks or goes online stays off until the user turns it on here or later.
+  import { tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import Avatar from './Avatar.svelte';
   import LanguagePicker from './LanguagePicker.svelte';
@@ -19,6 +20,39 @@
   type Step = 'provider' | 'privacy' | 'restore';
   let step = $state<Step>('provider');
   let panel: HTMLElement;
+  let providerForm = $state<{ save: () => Promise<boolean> }>();
+  let providerBox = $state<HTMLDetailsElement>();
+  let providerDirty = $state(false);
+  let providerBusy = $state(false);
+  let proceeding = $state(false);
+
+  async function continueSetup() {
+    if (proceeding || providerBusy) return;
+    proceeding = true;
+    try {
+      if (providerDirty) {
+        if (!providerBox) return;
+        providerBox.open = true;
+        if (!(await providerForm?.save())) {
+          await tick();
+          // Keep the error and retry together whenever they fit below the
+          // sticky title. If another section is open, show the error first.
+          const failure = panel?.querySelector<HTMLElement>('.form .status.bad');
+          const nav = panel?.querySelector<HTMLElement>('.nav');
+          if (failure && nav) {
+            const span = nav.getBoundingClientRect().bottom - failure.getBoundingClientRect().top;
+            if (span <= panel.clientHeight - 88) panel.scrollTop = panel.scrollHeight;
+            else failure.scrollIntoView({ block: 'center', behavior: 'instant' });
+          }
+          return;
+        }
+      }
+      show('privacy');
+    } finally {
+      proceeding = false;
+    }
+  }
+
   function show(next: Step) {
     step = next;
     panel.scrollTo(0, 0);
@@ -119,10 +153,10 @@
         <button class="bt pri" onclick={startLocal}>{t('welcome.local')}</button>
         <span>{t('welcome.local_hint', { name })}</span>
       </div>
-      <details>
+      <details bind:this={providerBox}>
         <summary>{t('welcome.connect')}</summary>
         <p class="lead">{t('welcome.provider_lead')}</p>
-        <Providers />
+        <Providers onboarding bind:this={providerForm} bind:dirty={providerDirty} bind:busy={providerBusy} />
       </details>
     {:else}
       <header class="page-title" use:dragRegion><h3>{t('welcome.step_privacy')}</h3></header>
@@ -147,7 +181,9 @@
         {#if step === 'provider'}<button class="link" onclick={() => show('restore')}>{t('backup.welcome_link')}</button>{/if}
         <span class="grow"></span>
         {#if step === 'provider'}
-          <button class="bt pri" onclick={() => show('privacy')}>{t('welcome.next')}</button>
+          <button class="bt pri" disabled={providerBusy || proceeding} onclick={continueSetup}>
+            {t(providerDirty ? 'welcome.save_next' : 'welcome.next')}
+          </button>
         {:else}
           <button class="bt pri" onclick={finish}>{t('welcome.done')}</button>
         {/if}
@@ -290,6 +326,7 @@
   .nav {
     padding-top: 20px;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
   }
