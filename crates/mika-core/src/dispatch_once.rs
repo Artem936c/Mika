@@ -3,7 +3,7 @@
 mod dictated;
 use crate::storage::Db;
 use crate::work_order::WindowId;
-pub(crate) use dictated::is_memo;
+pub(crate) use dictated::{is_memo, needs_voice_details};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::params;
 use sha2::{Digest, Sha256};

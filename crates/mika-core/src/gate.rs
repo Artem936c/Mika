@@ -10,12 +10,38 @@ use crate::tools::Assessment;
 #[cfg(test)]
 use crate::tools::RiskLevel;
 
-use crate::work_order::{WindowId, WindowSource};
+use crate::work_order::{Stamp, WindowId, WindowSource};
 
-tokio::task_local! {pub(crate) static CALL_WINDOW: WindowSource;}
+#[derive(Clone)]
+pub(crate) struct CallWindow {
+    source: WindowSource,
+    input: Option<(Stamp, tokio_util::sync::CancellationToken)>,
+}
+
+tokio::task_local! {pub(crate) static CALL_WINDOW: CallWindow;}
 
 pub(crate) fn permits_window(id: WindowId) -> bool {
-    CALL_WINDOW.try_with(|w| w.id == id).unwrap_or(true)
+    CALL_WINDOW
+        .try_with(|pin| pin.source.id == id)
+        .unwrap_or(true)
+}
+
+pub(crate) fn permits_source(source: &WindowSource) -> bool {
+    CALL_WINDOW
+        .try_with(|pin| &pin.source == source)
+        .unwrap_or(true)
+}
+
+pub(crate) fn permits_input(stamp: Stamp, source: &WindowSource) -> bool {
+    CALL_WINDOW
+        .try_with(|pin| {
+            &pin.source == source
+                && pin
+                    .input
+                    .as_ref()
+                    .is_some_and(|(s, token)| *s == stamp && !token.is_cancelled())
+        })
+        .unwrap_or(false)
 }
 
 /// Proof that a gate approved one tool call. Not `Clone`, not `Default`.
@@ -25,6 +51,7 @@ pub struct Approval {
     how: &'static str,
     document: Option<std::path::PathBuf>,
     window: Option<WindowSource>,
+    input: Option<Stamp>,
 }
 
 impl Approval {
@@ -34,13 +61,25 @@ impl Approval {
             how,
             document: None,
             window: None,
+            input: None,
         }
     }
 
     /// Restrict this call to the assessed window even when the same task
     /// has permission to work in other windows.
     pub(crate) fn for_window(mut self, source: Option<&WindowSource>) -> Self {
+        if self.window.as_ref() != source {
+            self.input = None;
+        }
         self.window = source.cloned();
+        self
+    }
+
+    /// A local send card permits input for this exact call and revision.
+    /// The task's general focus permission remains unchanged.
+    pub(crate) fn with_input(mut self, stamp: Stamp, source: &WindowSource) -> Self {
+        self.window = Some(source.clone());
+        self.input = Some(stamp);
         self
     }
 
@@ -49,7 +88,17 @@ impl Approval {
         run: impl FnOnce(Self) -> F,
     ) -> F::Output {
         match self.window.take() {
-            Some(source) => CALL_WINDOW.scope(source, run(self)).await,
+            Some(source) => {
+                let input = self
+                    .input
+                    .take()
+                    .map(|stamp| (stamp, tokio_util::sync::CancellationToken::new()));
+                // A blocking worker can outlive this future, including on cancellation.
+                let _guard = input.as_ref().map(|(_, t)| t.clone().drop_guard());
+                CALL_WINDOW
+                    .scope(CallWindow { source, input }, run(self))
+                    .await
+            }
             None => run(self).await,
         }
     }

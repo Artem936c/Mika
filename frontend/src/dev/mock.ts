@@ -1,4 +1,5 @@
 import {codeFixture} from './code';
+import { t as uiText } from '../lib/i18n';
 import {simultaneous} from './parallel';
 import type {Language} from '../lib/code/evidence';
 import {flowStartFixture} from './flowStarts';
@@ -1393,8 +1394,12 @@ export async function install(scenario: string) {
   }));
   let cloudBlocked = false;
   let grant = params.has('grant');
+  let simplified = !params.has('askEach');
+  const routes = { chat: 'openai · https://model.test', speech: 'Синтез речи · https://voice.test' };
+  let trusted = simplified && params.has('trusted');
   const cloudStatus = () => ({
-    blocked: cloudBlocked, declined: 0,
+    blocked: cloudBlocked, declined: 0, simplified,
+    trusted: trusted ? routes : null,
     grants: grant ? [{ provider: 'openai · https://model.test', source: 'документ «Отчёт»', kind: 'text' }] : [],
   });
   const askForTransfer = () => {
@@ -1746,7 +1751,7 @@ export async function install(scenario: string) {
           };
         case 'get_update_info':
           return {
-            current: '1.0.0-rc.3',
+            current: '1.0.0-rc.4',
             manifest_url: params.has('own_update') ? 'https://example.com/mika-update.json' : '',
             default_url: '',
             automatic_checks_allowed: false,
@@ -1839,15 +1844,22 @@ export async function install(scenario: string) {
           inboxSources = inboxSources.filter(s => s.task_id !== a.taskId || s.serial !== a.serial);
           return;
         case 'cloud_status': return cloudStatus();
+        case 'set_confirmation_mode':
+          simplified = a.simplified === true;
+          grant = false;
+          trusted = false;
+          return cloudStatus();
         case 'set_cloud_access':
           cloudBlocked = !a.ask;
           grant = false;
+          trusted = false;
           return cloudStatus();
         case 'finish_onboarding':
           onboarded=true;
           return;
         case 'answer_confirm':
-          if (scenario==='home') {
+          if (['home', 'trustaccess', 'sendaccess'].includes(scenario)) {
+            if (scenario === 'trustaccess') trusted = a.answer === 'always';
             void send({type:'confirm_resolved',id:a.id});
             setState('idle');
           }
@@ -1872,7 +1884,7 @@ export async function install(scenario: string) {
           ];
         case 'get_general_settings':
           return {
-            version: '1.0.0-rc.3',
+            version: '1.0.0-rc.4',
             autostart: false,
             shortcut: 'Ctrl+Alt+M',
             selection_shortcut: 'Ctrl+Alt+X',
@@ -2336,7 +2348,7 @@ export async function install(scenario: string) {
         case 'test_microphone':
           return 'какая сегодня погода';
         case 'problem_report':
-          return 'Mika 1.0.0-rc.3\nProvider: openai · https://routerai.ru/api/v1 · mistralai/mistral-nemo\n\n--- log ---\n[INFO] Mika starting';
+          return 'Mika 1.0.0-rc.4\nProvider: openai · https://routerai.ru/api/v1 · mistralai/mistral-nemo\n\n--- log ---\n[INFO] Mika starting';
         case 'load_picture':
           return 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="#51308f"/><circle cx="160" cy="100" r="60" fill="#ff7eb6"/></svg>');
         case 'hotkeys_get':
@@ -3193,6 +3205,30 @@ export async function install(scenario: string) {
         };
         setState('awaiting_confirm');
         send({ type: 'confirm_requested', id: 1, tool: 'inbox_read', assessment, allow_always: false, timeout_s: 60 });
+        break;
+      }
+      case 'trustaccess':
+      case 'sendaccess': {
+        if (params.has('inchat')) {
+          click('.iw');
+          await wait(700);
+        }
+        const trust = scenario === 'trustaccess';
+        const assessment = trust ? {
+          permission: 'cloud', level: 'medium', scope: '*',
+          summary: uiText('confirm.chatTitle'),
+          target: [routes.chat, uiText('confirm.chatText') + uiText('confirm.chatTime') +
+            uiText('confirm.chatSettings') + uiText('confirm.chatVolume') + uiText('confirm.chatStatus'),
+            routes.speech, uiText('confirm.chatSpeech')].join('\n'),
+          reason: uiText('confirm.trustLimits'),
+        } : {
+          level: 'high', scope: 'telegram', summary: 'Отправить текст в Telegram для «Анна Орлова»?',
+          target: 'Telegram.exe · Telegram\n«Встречаемся в 18 часов?»',
+          reason: uiText('confirm.sendAccess'),
+        };
+        setState('awaiting_confirm');
+        send({ type: 'confirm_requested', id: 1, tool: trust ? 'chat_trust' : 'messenger_send',
+          assessment, allow_always: trust, timeout_s: 60 });
         break;
       }
       case 'cloudaccess':

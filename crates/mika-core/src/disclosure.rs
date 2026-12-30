@@ -1,4 +1,6 @@
-//! Explicit, in-memory disclosure decisions. These only authorize a data
+//! Explicit disclosure decisions. Only the user's named chat services and
+//! the short list of ordinary text sources can be remembered across chats.
+//! All other decisions are in memory. These only authorize a data
 //! transfer. They never confer window access or a right to perform an action.
 
 use parking_lot::Mutex;
@@ -9,6 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::confirm::{Answer, Confirmations, DecidedBy, CONFIRM_TIMEOUT};
 use crate::tools::{Assessment, Permission, RiskLevel};
 use crate::work_order::{current, OrderContext, WindowSource};
+
+mod trust;
 
 /// One microphone turn within a conversation. Only the current turn may
 /// reopen the mic after a reply. A stale timeout cannot revoke newer grants.
@@ -96,14 +100,25 @@ pub enum Source {
     Document(String),
     MediaFile(std::path::PathBuf),
     Verified(crate::document_scope::DocumentProof),
-    Attachment { key: String, name: String },
+    Attachment {
+        key: String,
+        name: String,
+    },
     Code(String),
     Log(String),
     Tool(String),
+    /// Only fixed acknowledgments produced by the agent, never raw tool output.
+    ActionStatus,
     Window(WindowSource),
     Screen,
-    Snapshot { id: u64, name: String },
-    Selection { id: u64, process: String },
+    Snapshot {
+        id: u64,
+        name: String,
+    },
+    Selection {
+        id: u64,
+        process: String,
+    },
     Microphone,
     Recording,
     Speech,
@@ -143,6 +158,7 @@ impl Source {
             Self::Code(name) => format!("исходный код · {}", line(name)),
             Self::Log(name) => format!("журнал · {}", line(name)),
             Self::Tool(name) => format!("результат действия · {}", line(name)),
+            Self::ActionStatus => "статус действий без содержимого окон".into(),
             Self::Window(source) => {
                 format!("окно «{}» · {}", line(&source.title), line(&source.process))
             }
@@ -284,6 +300,17 @@ fn file_source(path: &str) -> Source {
 
 pub(crate) fn tool_sources(name: &str, args: &serde_json::Value) -> Vec<Source> {
     let mut out = Vec::new();
+    if name == "list_windows" {
+        let tabs = args.get("tabs").is_some_and(|v| v == true || v == "true");
+        out.push(Source::Tool(
+            if tabs {
+                "list_windows.tabs"
+            } else {
+                "list_windows"
+            }
+            .into(),
+        ));
+    }
     if name.starts_with("ui_")
         || name.starts_with("screen")
         || name.starts_with("telegram_")
@@ -354,6 +381,8 @@ pub struct GrantView {
 #[derive(Clone, Debug, Serialize)]
 pub struct CloudView {
     pub blocked: bool,
+    pub simplified: bool,
+    pub trusted: Option<ChatRoutes>,
     pub grants: Vec<GrantView>,
     pub declined: usize,
 }
@@ -362,6 +391,7 @@ pub struct CloudView {
 struct State {
     conversation: u64,
     blocked: bool,
+    trusted: Option<ChatRoutes>,
     grants: Vec<CloudGrant>,
     denied: Vec<(String, Need)>,
     revoked: CancellationToken,
@@ -441,11 +471,21 @@ impl Ticket {
     }
 }
 
+/// Exact destinations derived from local settings at the time of the prompt.
+/// The names must match the ones used by the outbound transport.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ChatRoutes {
+    pub chat: String,
+    pub speech: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct Disclosure {
     state: Arc<Mutex<State>>,
     asking: Arc<tokio::sync::Mutex<()>>,
     confirms: Option<Arc<Confirmations>>,
+    routes: Option<Arc<dyn Fn() -> Option<ChatRoutes> + Send + Sync>>,
+    store: Option<Arc<crate::storage::Db>>,
 }
 
 impl Disclosure {
@@ -455,6 +495,44 @@ impl Disclosure {
             confirms: Some(confirms),
             ..Self::default()
         }
+    }
+
+    pub fn with_chat_routes(
+        mut self,
+        routes: impl Fn() -> Option<ChatRoutes> + Send + Sync + 'static,
+    ) -> Self {
+        self.routes = Some(Arc::new(routes));
+        self
+    }
+
+    /// Build a single, explicit offer. The resulting grants are still
+    /// individual, exact (destination, category, source) pairs.
+    fn chat_offer(&self, provider: &str, need: &Need) -> Vec<(String, Need)> {
+        if *need != Need::text(Source::Conversation)
+            || !self.confirms.as_ref().is_some_and(|c| c.simplified())
+        {
+            return Vec::new();
+        }
+        let Some(routes) = self.routes.as_ref().and_then(|resolve| resolve()) else {
+            return Vec::new();
+        };
+        if routes.chat != provider || line(provider) != provider {
+            return Vec::new();
+        }
+        let state = self.state.lock();
+        routes
+            .extras()
+            .into_iter()
+            .filter(|key| {
+                !key.0.trim().is_empty()
+                    && line(&key.0) == key.0
+                    && !state.denied.contains(key)
+                    && !state
+                        .grants
+                        .iter()
+                        .any(|g| g.provider == key.0 && g.need == key.1)
+            })
+            .collect()
     }
 
     fn same_conversation(&self, state: &State) -> bool {
@@ -476,11 +554,27 @@ impl Disclosure {
 
     pub fn status(&self) -> CloudView {
         let s = self.state.lock();
+        let remembered = s
+            .trusted
+            .as_ref()
+            .map(|routes| {
+                let mut sources = routes.extras();
+                sources.push((routes.chat.clone(), Need::text(Source::Conversation)));
+                sources
+            })
+            .unwrap_or_default();
         CloudView {
             blocked: s.blocked,
+            simplified: self.confirms.as_ref().is_some_and(|c| c.simplified()),
+            trusted: s.trusted.clone(),
             grants: s
                 .grants
                 .iter()
+                .filter(|g| {
+                    !remembered
+                        .iter()
+                        .any(|(p, n)| p == &g.provider && n == &g.need)
+                })
                 .map(|g| GrantView {
                     provider: g.provider.clone(),
                     kind: g.need.kind,
@@ -491,7 +585,7 @@ impl Disclosure {
         }
     }
 
-    fn reset(&self, blocked: Option<bool>) {
+    fn reset(&self, blocked: Option<bool>, forget: bool) -> Result<(), String> {
         let mut s = self.state.lock();
         s.revoked.cancel();
         s.revoked = CancellationToken::new();
@@ -501,16 +595,24 @@ impl Disclosure {
         if let Some(value) = blocked {
             s.blocked = value;
         }
+        if forget {
+            s.trusted = None;
+            self.clear_saved()?;
+        }
+        Ok(())
     }
     pub fn end_conversation(&self) {
-        self.reset(None);
+        let _ = self.reset(None, false);
     }
-    pub fn revoke(&self) {
-        self.reset(Some(true));
+    pub fn forget_trust(&self) -> Result<(), String> {
+        self.reset(None, true)
+    }
+    pub fn revoke(&self) -> Result<(), String> {
+        self.reset(Some(true), true)
     }
     /// Re-enable requests. This does not grant permission.
-    pub fn ask_again(&self) {
-        self.reset(Some(false));
+    pub fn ask_again(&self) -> Result<(), String> {
+        self.reset(Some(false), true)
     }
 
     pub fn authorized(&self, provider: &str, needs: Vec<Need>) -> Result<Ticket, String> {
@@ -569,6 +671,7 @@ impl Disclosure {
             _ = revision.cancelled() => return Err(STALE.into()),
             permit = self.asking.lock() => permit,
         };
+        self.restore_chat(provider, &needs, generation);
         for need in &needs {
             if self.authorized(provider, vec![need.clone()]).is_ok() {
                 continue;
@@ -583,17 +686,45 @@ impl Disclosure {
                     return Err(BLOCKED.into());
                 }
             }
-            let question = Assessment::new(RiskLevel::Medium,
-                "Разрешить передачу модели?",
-                format!("{}\n{} · {}", line(provider), need.kind.label(), need.source.label()),
-                "Только этот источник и тип данных. Разрешение на управление компьютером запрашивается отдельно."
-            ).temporary(Permission::Cloud);
+            let mut extras = self.chat_offer(provider, need);
+            let offer = self.rememberable(provider, &extras);
+            let question = if extras.is_empty() {
+                Assessment::new(RiskLevel::Medium,
+                    "Разрешить передачу модели?",
+                    format!("{}\n{} · {}", line(provider), need.kind.label(), need.source.label()),
+                    "Только этот источник и тип данных. Разрешение на управление компьютером запрашивается отдельно."
+                )
+            } else {
+                use crate::i18n::tr;
+                let mut target = format!("{}\n{}", line(provider), tr("confirm.chatText"));
+                for (dest, extra) in &extras {
+                    match &extra.source {
+                        Source::Tool(name) if name == "get_time" => target.push_str(&tr("confirm.chatTime")),
+                        Source::Tool(name) if name == "settings_get" => target.push_str(&tr("confirm.chatSettings")),
+                        Source::Tool(name) if name == "volume" => target.push_str(&tr("confirm.chatVolume")),
+                        Source::ActionStatus => target.push_str(&tr("confirm.chatStatus")),
+                        Source::Speech => target.push_str(&format!("\n{dest}\n{}", tr("confirm.chatSpeech"))),
+                        _ => return Err(BLOCKED.into()),
+                    }
+                }
+                let reason = if offer.is_some() { "confirm.trustLimits" } else { "confirm.chatLimits" };
+                Assessment::new(RiskLevel::Medium,tr("confirm.chatTitle"),target,tr(reason))
+            }.temporary(Permission::Cloud);
             let (answer, by) = tokio::select! {
                 biased;
                 _ = revoked.cancelled() => return Err(STALE.into()),
                 _ = revision.cancelled() => return Err(STALE.into()),
-                result = confirms.ask("cloud_disclosure", &question, CONFIRM_TIMEOUT) => result,
+                result = async {
+                    if offer.is_some() {
+                        confirms.ask_chat(&question).await
+                    } else {
+                        confirms.ask("cloud_disclosure", &question, CONFIRM_TIMEOUT).await
+                    }
+                } => result,
             };
+            let routes = offer
+                .as_ref()
+                .and_then(|_| self.routes.as_ref().and_then(|get| get()));
             let mut state = self.state.lock();
             if state.conversation != generation
                 || revoked.is_cancelled()
@@ -602,18 +733,32 @@ impl Disclosure {
             {
                 return Err(STALE.into());
             }
-            if answer != Answer::Once
+            if let Some(saved) = &offer {
+                if !confirms.simplified() || routes.as_ref() != Some(saved) {
+                    return Err(STALE.into());
+                }
+            }
+            if answer == Answer::Always && by == DecidedBy::Button {
+                let saved = offer.ok_or(BLOCKED)?;
+                self.save_trust(&saved)?;
+                state.trusted = Some(saved);
+            } else if answer != Answer::Once
                 || !matches!(by, DecidedBy::Button | DecidedBy::Voice | DecidedBy::Chat)
             {
                 state.denied.push(key);
                 return Err(BLOCKED.into());
             }
-            state.grants.push(CloudGrant {
-                conversation: generation,
-                provider: provider.into(),
-                need: need.clone(),
-                revoked: revoked.clone(),
-            });
+            if !confirms.simplified() {
+                extras.clear();
+            }
+            for (provider, need) in std::iter::once(key).chain(extras) {
+                state.grants.push(CloudGrant {
+                    conversation: generation,
+                    provider,
+                    need,
+                    revoked: revoked.clone(),
+                });
+            }
         }
         let ticket = self.authorized(provider, needs)?;
         if revoked.is_cancelled() {
@@ -634,6 +779,12 @@ mod tests {
 
     #[test]
     fn ignored_paths_cannot_disguise_a_clipboard_or_another_tool_as_a_file() {
+        for tabs in [serde_json::json!(true), serde_json::json!("true")] {
+            assert_ne!(
+                tool_sources("list_windows", &serde_json::json!({"tabs":tabs})),
+                tool_sources("list_windows", &serde_json::json!({}))
+            );
+        }
         for t in ["clipboard", "skill_run", "get_time", "custom_external"] {
             let from = tool_sources(
                 t,
@@ -747,7 +898,7 @@ mod tests {
             while prompts.pending().is_none() {
                 tokio::task::yield_now().await;
             }
-            access.revoke();
+            access.revoke().unwrap();
         };
         let (result, ()) = tokio::join!(
             access.authorize("other", vec![Need::text(Source::Test)]),
@@ -823,7 +974,7 @@ mod tests {
                         ctx.during(approved(&access, &prompts, "example", Need::text(content)))
                             .await;
                     }
-                    "revoke" => access.revoke(),
+                    "revoke" => access.revoke().unwrap(),
                     "end" => access.end_conversation(),
                     op if op.starts_with("submit:") => {
                         let snapshot = if op == "submit:reply" {
@@ -936,6 +1087,251 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_chat_requires_a_local_click_and_is_still_exact_after_restart() {
+        let db = Arc::new(crate::storage::Db::open_in_memory().unwrap());
+        let open = |chat: &'static str, speech: &'static str| {
+            let (access, prompts) = fixture();
+            prompts.set_simplified(true);
+            let access = access
+                .with_trust_store(db.clone())
+                .with_chat_routes(move || {
+                    Some(ChatRoutes {
+                        chat: chat.into(),
+                        speech: Some(speech.into()),
+                    })
+                });
+            (access, prompts)
+        };
+        let (access, prompts) = open("one", "voice");
+        let chat = Need::text(Source::Conversation);
+        for answer in [Answer::Once, Answer::Always] {
+            let yes = async {
+                while prompts.pending().is_none() {
+                    tokio::task::yield_now().await;
+                }
+                let p = prompts.pending().unwrap();
+                assert_eq!(p.tool, "chat_trust");
+                assert!(p.allow_always && p.assessment.local_only());
+                for by in [
+                    DecidedBy::Chat,
+                    DecidedBy::Voice,
+                    DecidedBy::Telegram,
+                    DecidedBy::Rule,
+                ] {
+                    assert!(prompts.answer(p.id, Answer::Always, by).is_err());
+                }
+                prompts.answer(p.id, answer, DecidedBy::Button).unwrap();
+            };
+            let (ticket, ()) = tokio::join!(access.authorize("one", vec![chat.clone()]), yes);
+            let ticket = ticket.unwrap();
+            access.end_conversation();
+            assert!(ticket.check().is_err());
+            assert_eq!(access.status().trusted.is_some(), answer == Answer::Always);
+        }
+        let (fresh, p) = open("one", "voice");
+        assert!(without_prompt(fresh.authorize("one", vec![chat.clone()]))
+            .await
+            .is_err());
+        let ticket = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fresh.authorize("one", vec![chat.clone()]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(p.pending().is_none());
+        assert!(fresh
+            .authorized("voice", vec![Need::text(Source::Speech)])
+            .is_ok());
+        assert!(fresh
+            .authorized("one", vec![Need::text(Source::Tool("settings_get".into()))])
+            .is_ok());
+        for need in [
+            Need::image(Source::Conversation),
+            Need::audio(Source::Microphone),
+            Need::text(Source::Tool("list_windows".into())),
+            Need::text(Source::Memory),
+            Need::text(Source::Document("sample.txt".into())),
+            Need::text(Source::Tool("messenger_send".into())),
+        ] {
+            assert!(fresh.authorized("one", vec![need]).is_err());
+        }
+        let (other, _) = open("two", "voice");
+        other.restore_chat("two", std::slice::from_ref(&chat), 0);
+        assert!(other.status().grants.is_empty());
+        let (changed, _) = open("one", "different");
+        changed.restore_chat("one", std::slice::from_ref(&chat), 0);
+        for dest in ["voice", "different"] {
+            assert!(changed
+                .authorized(dest, vec![Need::text(Source::Speech)])
+                .is_err());
+        }
+        let (strict, c) = open("one", "voice");
+        c.set_simplified(false);
+        approved(&strict, &c, "one", chat.clone()).await;
+        assert_eq!(strict.status().grants.len(), 1);
+        fresh.revoke().unwrap();
+        assert!(ticket.check().is_err());
+        assert!(fresh.status().blocked && fresh.status().trusted.is_none());
+        let (reopened, _) = open("one", "voice");
+        assert!(reopened.status().trusted.is_none());
+    }
+
+    #[tokio::test]
+    async fn changing_destinations_or_revoking_an_open_offer_cannot_save_trust() {
+        let db = Arc::new(crate::storage::Db::open_in_memory().unwrap());
+        let (access, prompts) = fixture();
+        prompts.set_simplified(true);
+        let destination = Arc::new(Mutex::new("voice-one"));
+        let voice = destination.clone();
+        let access = access
+            .with_trust_store(db.clone())
+            .with_chat_routes(move || {
+                Some(ChatRoutes {
+                    chat: "one".into(),
+                    speech: Some(voice.lock().to_string()),
+                })
+            });
+        for revoke in [false, true] {
+            let change = async {
+                while prompts.pending().is_none() {
+                    tokio::task::yield_now().await;
+                }
+                let p = prompts.pending().unwrap();
+                assert!(p.allow_always);
+                if revoke {
+                    access.forget_trust().unwrap();
+                } else {
+                    *destination.lock() = "voice-two";
+                    prompts
+                        .answer(p.id, Answer::Always, DecidedBy::Button)
+                        .unwrap();
+                }
+            };
+            let (ticket, ()) = tokio::join!(
+                access.authorize("one", vec![Need::text(Source::Conversation)]),
+                change
+            );
+            assert!(ticket.is_err());
+            assert!(prompts.pending().is_none());
+            assert!(access.status().grants.is_empty());
+            assert!(access.status().trusted.is_none());
+            assert!(fixture()
+                .0
+                .with_trust_store(db.clone())
+                .status()
+                .trusted
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn simple_chat_names_all_destinations_and_grants_only_those_text_sources() {
+        let (access, prompts) = fixture();
+        prompts.set_simplified(true);
+        let access = access.with_chat_routes(|| {
+            Some(ChatRoutes {
+                chat: "chat.example".into(),
+                speech: Some("voice.example".into()),
+            })
+        });
+        let question = async {
+            while prompts.pending().is_none() {
+                tokio::task::yield_now().await;
+            }
+            let p = prompts.pending().unwrap();
+            assert!(p.assessment.target.contains("chat.example"));
+            assert!(p.assessment.target.contains("voice.example"));
+            assert!(!p.allow_always);
+            prompts
+                .answer(p.id, Answer::Once, DecidedBy::Button)
+                .unwrap();
+        };
+        let chat = Need::text(Source::Conversation);
+        let (ticket, _) = tokio::join!(
+            access.authorize("chat.example", vec![chat.clone()]),
+            question
+        );
+        let ticket = ticket.unwrap();
+        assert!(access
+            .authorized("chat.example", vec![Need::text(Source::ActionStatus)])
+            .is_ok());
+        for name in ["get_time", "settings_get"] {
+            access
+                .authorized("chat.example", vec![Need::text(Source::Tool(name.into()))])
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        let speech = Need::text(Source::Speech);
+        access
+            .authorized("voice.example", vec![speech.clone()])
+            .unwrap()
+            .check()
+            .unwrap();
+        for other in [
+            Need::image(Source::Conversation),
+            Need::text(Source::Tool("list_windows".into())),
+            Need::text(Source::Tool("clipboard".into())),
+            Need::text(Source::Tool("messenger_send".into())),
+            Need::text(Source::Document("personal.txt".into())),
+            Need::audio(Source::Microphone),
+            speech,
+        ] {
+            assert!(access.authorized("chat.example", vec![other]).is_err());
+        }
+        assert!(access
+            .authorized("voice.example", vec![chat.clone()])
+            .is_err());
+        assert!(access
+            .authorized("new.example", vec![chat.clone()])
+            .is_err());
+        access.end_conversation();
+        assert!(ticket.check().is_err());
+        assert!(access.status().grants.is_empty());
+        prompts.set_simplified(false);
+        approved(&access, &prompts, "chat.example", chat).await;
+        assert_eq!(access.status().grants.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn simple_chat_never_launders_a_rejected_speech_request() {
+        let (access, prompts) = fixture();
+        prompts.set_simplified(true);
+        let access = access.with_chat_routes(|| {
+            Some(ChatRoutes {
+                chat: "one".into(),
+                speech: Some("two".into()),
+            })
+        });
+        let speech = Need::text(Source::Speech);
+        let no = async {
+            while prompts.pending().is_none() {
+                tokio::task::yield_now().await;
+            }
+            prompts
+                .answer(
+                    prompts.pending().unwrap().id,
+                    Answer::Deny,
+                    DecidedBy::Button,
+                )
+                .unwrap();
+        };
+        let (denied, _) = tokio::join!(access.authorize("two", vec![speech.clone()]), no);
+        assert!(denied.is_err());
+        approved(&access, &prompts, "one", Need::text(Source::Conversation)).await;
+        assert!(access.authorized("two", vec![speech.clone()]).is_err());
+        assert!(access.authorize("two", vec![speech]).await.is_err());
+        assert_eq!(access.status().declined, 1);
+        access.revoke().unwrap();
+        assert!(access.status().blocked);
+        assert!(access
+            .authorize("one", vec![Need::text(Source::Conversation)])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn document_receipt_is_checked_before_retry_and_after_model_output() {
         use crate::{
             document_scope::{DocumentPick, DocumentProof, DocumentScope},
@@ -1040,7 +1436,7 @@ mod tests {
         assert!(access
             .authorized("Другой провайдер", vec![text.clone()])
             .is_err());
-        access.revoke();
+        access.revoke().unwrap();
         assert!(send(&queued).is_err() && send(&first).is_err());
         assert!(access.authorize(provider, vec![text]).await.is_err());
         assert_eq!(received.load(Ordering::SeqCst), 1);
@@ -1115,7 +1511,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let id = prompts.pending().unwrap().id;
-            access.revoke();
+            access.revoke().unwrap();
             id
         };
         let (result, id) = tokio::join!(ask, interrupt);

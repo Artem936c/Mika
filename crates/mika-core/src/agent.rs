@@ -646,6 +646,42 @@ struct Done {
 }
 
 impl Done {
+    /// The full diagnostic stays on the local card. Do not send a window,
+    /// a recipient, a file name or an arbitrary error as an acknowledgment.
+    fn public_status(&self, tool: &str) -> Option<&'static str> {
+        if !matches!(
+            tool,
+            "messenger_send"
+                | "media_control"
+                | "avatar_gesture"
+                | "task_plan"
+                | "task_step"
+                | "volume"
+                | "settings_get"
+                | "get_time"
+        ) {
+            return None;
+        }
+        Some(if self.denied {
+            "Действие отклонено. Не повторяй запрос."
+        } else if tool == "messenger_send" {
+            if self.ok {
+                "Нажата отправка в проверенном чате. Доставка не подтверждена. Не повторяй отправку."
+            } else {
+                "Отправка не подтверждена. Подробности показаны локально. Не повторяй отправку."
+            }
+        } else if !self.ok {
+            "Действие не выполнено. Подробности показаны локально."
+        } else if matches!(
+            tool,
+            "media_control" | "avatar_gesture" | "task_plan" | "task_step"
+        ) {
+            "Действие выполнено."
+        } else {
+            return None;
+        })
+    }
+
     fn failed(text: String) -> Self {
         Self {
             ok: false,
@@ -653,6 +689,27 @@ impl Done {
             text,
             data: None,
             replay: None,
+        }
+    }
+}
+
+#[test]
+fn routine_status_cannot_contain_a_window_caption_or_messenger_error() {
+    let mut result = Done::failed("sample-private-data".into());
+    for (ok, denied) in [(true, false), (false, false), (false, true)] {
+        result.ok = ok;
+        result.denied = denied;
+        let status = result.public_status("messenger_send").unwrap();
+        assert!(!status.contains("sample-private-data"));
+        assert!(status.contains("Не повторяй"));
+        for name in [
+            "ui_read",
+            "clipboard",
+            "read_file",
+            "list_windows",
+            "now_playing",
+        ] {
+            assert!(result.public_status(name).is_none());
         }
     }
 }
@@ -1375,9 +1432,9 @@ impl Agent {
             answer.continuation = continuation;
             msgs.push(answer);
             for call in calls {
-                let (result, proofs) = if revision.is_cancelled() {
+                let ((result, status), proofs) = if revision.is_cancelled() {
                     (
-                        "Пропущено после вмешательства владельца.".to_owned(),
+                        ("Пропущено после вмешательства владельца.".to_owned(), false),
                         Vec::new(),
                     )
                 } else {
@@ -1391,7 +1448,9 @@ impl Agent {
                 // Window selection can happen inside execute. Bind the result
                 // to the actual window, including process start identity.
                 let mut output = ChatMessage::tool_result(call.id, result);
-                output.needs = if proofs.is_empty() {
+                output.needs = if status && proofs.is_empty() {
+                    vec![Need::text(Source::ActionStatus)]
+                } else if proofs.is_empty() {
                     tool_sources(&call.name, &call.arguments)
                         .into_iter()
                         .map(Need::text)
@@ -1739,15 +1798,26 @@ impl Agent {
     /// With voice marks on (`marked`), marks that leaked into its text for
     /// people are cut first. A call that gives the steps of a skill has
     /// them run next, each one through the gate (decision 0047).
-    async fn execute(&self, call: &ToolCall, cancel: &CancellationToken, marked: bool) -> String {
+    async fn execute(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        marked: bool,
+    ) -> (String, bool) {
         let done = self.run_call(call, cancel, marked, false).await;
-        match done.replay {
+        if crate::work_order::current().is_some_and(|ctx| ctx.orders.simplified()) {
+            if let Some(status) = done.public_status(&call.name) {
+                return (status.into(), true);
+            }
+        }
+        let result = match done.replay {
             Some(replay) if done.ok => {
                 let report = self.replay(call, replay, cancel).await;
                 truncate(&format!("{}\n{report}", done.text), MAX_TOOL_RESULT)
             }
             _ => done.text,
-        }
+        };
+        (result, false)
     }
 
     /// Runs the steps of a skill one by one, each as a call of its own:

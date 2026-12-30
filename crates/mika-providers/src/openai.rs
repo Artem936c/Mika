@@ -664,7 +664,7 @@ mod transfer_tests {
         let (response, mut io) =
             tokio::join!(provider.stream(request(ChatMessage::user("slow"))), delayed);
         let mut chunks = response.unwrap();
-        access.revoke();
+        access.revoke().unwrap();
         use futures::StreamExt;
         let _ = io
             .write_all(

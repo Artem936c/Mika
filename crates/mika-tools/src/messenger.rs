@@ -295,8 +295,9 @@ impl MessengerSendTool {
         // Validate raw values before trimming or looking for attachments.
         for name in ["contact", "text"] {
             if args.get(name).and_then(Value::as_str).is_some_and(|s| {
-                s.chars()
-                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                s.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
             }) {
                 return Err(ToolError::BadArguments(
                     "Имя и текст должны быть однострочными и без управляющих символов.".into(),
@@ -361,7 +362,7 @@ impl Tool for MessengerSendTool {
                 "нечего отправлять: нужен text или file".into(),
             ));
         }
-        let quoted = format!("«{}»", text.chars().take(300).collect::<String>());
+        let quoted = format!("«{text}»");
         let target = match &file {
             Some(f) => {
                 let name = f
@@ -376,13 +377,38 @@ impl Tool for MessengerSendTool {
             }
             None => quoted,
         };
-        Ok(Assessment::new(
+        let mut assessment = Assessment::new(
             RiskLevel::High,
             format!("Написать в Telegram: {contact}"),
             target,
             "сообщение уйдёт человеку от твоего имени, отозвать его можно только вручную",
         )
-        .with_scope("telegram"))
+        .with_scope("telegram");
+        if let Some(ctx) = current() {
+            let goal = ctx.goal().ok_or(ToolError::Cancelled)?;
+            if goal.voice_note().is_some() {
+                return Err(failed(
+                    "Запрошено голосовое. Текстовое сообщение не отправлю.",
+                ));
+            }
+            if ctx.orders.simplified() {
+                if goal.background_only {
+                    return Err(failed("Для отправки в Telegram нужно активное окно."));
+                }
+                let w = crate::telegram_desktop::unique(&self.0)?
+                    .ok_or_else(|| failed("Открой Telegram для проверки получателя."))?;
+                assessment.summary = if file.is_some() {
+                    format!("Отправить файл в Telegram для «{contact}»?")
+                } else {
+                    format!("Отправить текст в Telegram для «{contact}»?")
+                };
+                if let Some(path) = &file {
+                    assessment.target = format!("{}\n{}", path.display(), assessment.target);
+                }
+                return self.0.ui.bind(&w, assessment, false);
+            }
+        }
+        Ok(assessment)
     }
 
     async fn run(

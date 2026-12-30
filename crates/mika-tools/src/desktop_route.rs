@@ -92,6 +92,10 @@ pub(crate) async fn focus(
         let result = ctx.orders.request_focus(ctx.stamp, target, reason).await;
         ctx.progress(Phase::Doing);
         result.map_err(|_| failed("Доступ к мыши и фокусу не предоставлен."))?;
+        ctx.orders
+            .settle_input(ctx.stamp)
+            .await
+            .map_err(|_| ToolError::Cancelled)?;
         verified(&**windows, id)?;
         Some(
             ctx.orders

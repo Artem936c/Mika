@@ -37,6 +37,27 @@ pub(crate) fn is_remote(url: &str) -> bool {
     !matches!(destination(url, ""), Ok(None))
 }
 
+pub(crate) fn chat_routes(
+    config: &mika_core::config::Config,
+) -> Option<mika_core::disclosure::ChatRoutes> {
+    use mika_core::config::TtsEngine;
+    let base = config.llm.effective_base_url();
+    let chat = destination(&base, config.llm.kind.as_str()).ok()??;
+    let voice = &config.voice;
+    let speech = if voice.speak_replies
+        && voice.tts == TtsEngine::Provider
+        && !voice.tts_model.trim().is_empty()
+    {
+        let own = voice.speech_base_url.trim().trim_end_matches('/');
+        destination(if own.is_empty() { &base } else { own }, "Синтез речи")
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    Some(mika_core::disclosure::ChatRoutes { chat, speech })
+}
+
 impl Transfer {
     pub(crate) async fn authorize(
         access: &Disclosure,
@@ -105,6 +126,35 @@ pub(crate) fn model_needs(req: &LlmRequest) -> Vec<Need> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_configured_remote_speech_is_offered_with_the_chat() {
+        use mika_core::config::{Config, TtsEngine};
+        let mut c = Config::default();
+        c.llm.base_url = "https://chat.example/v1".into();
+        c.voice.tts = TtsEngine::Provider;
+        c.voice.speak_replies = true;
+        c.voice.tts_model = "voice-model".into();
+        c.voice.speech_base_url = "https://other.example/api/token/private".into();
+        let r = chat_routes(&c).unwrap();
+        assert_eq!(r.chat, "openai · https://chat.example");
+        assert_eq!(
+            r.speech.as_deref(),
+            Some("Синтез речи · https://other.example")
+        );
+        c.voice.speech_base_url.clear();
+        assert_eq!(
+            chat_routes(&c).unwrap().speech.unwrap(),
+            "Синтез речи · https://chat.example"
+        );
+        c.voice.speak_replies = false;
+        assert!(chat_routes(&c).unwrap().speech.is_none());
+        c.voice.speak_replies = true;
+        c.voice.speech_base_url = "http://localhost:8000/v1".into();
+        assert!(chat_routes(&c).unwrap().speech.is_none());
+        c.llm.base_url = "http://127.0.0.1:11434/v1".into();
+        assert!(chat_routes(&c).is_none());
+    }
     #[test]
     fn local_means_literal_loopback_and_remote_labels_do_not_disclose_secrets() {
         for url in [

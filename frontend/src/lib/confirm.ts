@@ -80,7 +80,9 @@ export function reducePending(p: Pending | null, event: unknown, now: number): P
       id: e.id,
       tool: e.tool,
       assessment: e.assessment,
-      allowAlways: e.allow_always === true && !e.assessment.permission && e.assessment.level !== 'high',
+      allowAlways: e.allow_always === true && e.assessment.level !== 'high'
+        && (!e.assessment.permission || (e.tool === 'chat_trust'
+          && e.assessment.permission === 'cloud' && e.assessment.level === 'medium')),
       deadline: now + timeout * 1000,
     };
   }

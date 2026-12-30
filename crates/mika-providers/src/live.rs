@@ -49,7 +49,9 @@ impl Live {
     }
 
     pub fn with_disclosure(mut self, disclosure: Disclosure) -> Self {
-        self.disclosure = disclosure;
+        let config = self.config.clone();
+        self.disclosure =
+            disclosure.with_chat_routes(move || crate::consent::chat_routes(&config.lock()));
         self
     }
 
@@ -473,7 +475,7 @@ mod tests {
             .resolve("remote.example.test", addr)
             .build()
             .unwrap();
-        model.disclosure().revoke();
+        model.disclosure().revoke().unwrap();
         let errors = [
             model.generate("picture").await.unwrap_err(),
             model.embed(&["private".into()]).await.unwrap_err(),

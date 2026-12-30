@@ -488,9 +488,17 @@ impl Tool for TelegramScrollTool {
 
     fn assess(&self, args: &Value) -> Result<Assessment, ToolError> {
         let name = target(args)?;
-        let voice = current()
+        let intent = current()
             .and_then(|ctx| ctx.goal())
-            .and_then(|goal| goal.voice_note().map(|i| i.explicit_send()));
+            .and_then(|goal| goal.voice_note().cloned());
+        let voice = intent.as_ref().map(|i| i.explicit_send());
+        let send = voice == Some(true);
+        let level = if send {
+            RiskLevel::High
+        } else {
+            RiskLevel::Medium
+        };
+        let phrase = intent.as_ref().map(|i| format!("«{}»", i.phrase()));
         let summary = match voice {
             Some(true) => format!("Однократно отправить голосовое в чат «{name}» после проверки"),
             Some(false) => format!("Подготовить голосовое для чата «{name}»"),
@@ -506,9 +514,9 @@ impl Tool for TelegramScrollTool {
                 .telegram_target()
                 .ok_or_else(|| failed("Telegram не открыт и не найден в меню «Пуск»."))?;
             return Ok(Assessment::new(
-                RiskLevel::Medium,
+                level,
                 summary,
-                path,
+                phrase.map_or_else(|| path.clone(), |text| format!("{path}\n{text}")),
                 "Запущу Telegram один раз. Для открывшегося окна отдельно попрошу доступ.",
             )
             .temporary(Permission::Window));
@@ -516,13 +524,17 @@ impl Tool for TelegramScrollTool {
         self.env.ui.bind(
             &window,
             Assessment::new(
-                RiskLevel::Medium,
+                level,
                 summary,
-                format!("{} · {}", window.title, window.process),
+                match phrase {
+                    Some(text) if send && current().is_some_and(|c| c.orders.simplified()) => text,
+                    Some(text) => format!("{} · {}\n{text}", window.title, window.process),
+                    None => format!("{} · {}", window.title, window.process),
+                },
                 reason,
             )
             .with_scope("telegram"),
-            true,
+            !send,
         )
     }
 

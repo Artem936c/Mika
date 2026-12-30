@@ -333,6 +333,14 @@ pub fn save_llm_settings(
             )
             .map_err(|e| e.to_string())?;
     }
+    let changed = {
+        let cfg = ctx.config.lock();
+        cfg.llm.kind != kind
+            || cfg.llm.base_url.trim_end_matches('/') != base_url.trim().trim_end_matches('/')
+    };
+    if changed {
+        ctx.disclosure().forget_trust()?;
+    }
     {
         let mut cfg = ctx.config.lock();
         cfg.llm.kind = kind;
@@ -365,16 +373,40 @@ pub fn cloud_status(ctx: CtxState<'_>) -> mika_core::disclosure::CloudView {
     ctx.disclosure().status()
 }
 
+/// Local preference only. Changing modes cancels prior chat grants without
+/// re-enabling cloud transfers that were explicitly blocked.
+#[tauri::command]
+pub fn set_confirmation_mode(
+    ctx: CtxState<'_>,
+    simplified: bool,
+) -> Result<mika_core::disclosure::CloudView, String> {
+    let previous = ctx.session.confirms.simplified();
+    if previous != simplified {
+        ctx.disclosure().forget_trust()?;
+        ctx.config.lock().privacy.confirm_each_step = !simplified;
+        if let Err(error) = ctx.save_config() {
+            ctx.config.lock().privacy.confirm_each_step = !previous;
+            return Err(error);
+        }
+        ctx.session.confirms.set_simplified(simplified);
+        ctx.disclosure().end_conversation();
+    }
+    Ok(ctx.disclosure().status())
+}
+
 /// Only the local UI can revoke consent or re-enable the question. This
 /// command has no way of granting access.
 #[tauri::command]
-pub fn set_cloud_access(ctx: CtxState<'_>, ask: bool) -> mika_core::disclosure::CloudView {
+pub fn set_cloud_access(
+    ctx: CtxState<'_>,
+    ask: bool,
+) -> Result<mika_core::disclosure::CloudView, String> {
     if ask {
-        ctx.disclosure().ask_again();
+        ctx.disclosure().ask_again()?;
     } else {
-        ctx.disclosure().revoke();
+        ctx.disclosure().revoke()?;
     }
-    ctx.disclosure().status()
+    Ok(ctx.disclosure().status())
 }
 
 /// Milliseconds to the first chunk of a tiny request.

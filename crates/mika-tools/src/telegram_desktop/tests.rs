@@ -80,6 +80,53 @@ fn populate(f: &crate::testing::Fakes) {
 }
 
 #[tokio::test]
+async fn simple_telegram_preview_is_bound_to_one_window_and_the_full_payload() {
+    use mika_core::{
+        confirm::Confirmations,
+        state::StateHandle,
+        tools::RiskLevel,
+        work_order::{Goal, OrderContext, Scope, WorkOrders},
+    };
+    let (env, f) = crate::testing::env();
+    populate(&f);
+    let mut reg = mika_core::tools::ToolRegistry::new();
+    crate::register_all(&mut reg, &env, &[]);
+    let tool = reg.get("messenger_send").unwrap();
+    let bus = env.shared.bus.clone();
+    let confirms = Confirmations::new(bus.clone(), StateHandle::new(bus.clone()));
+    confirms.set_simplified(true);
+    let orders = WorkOrders::new(bus).with_confirmations(confirms.clone());
+    let id = orders.begin(Goal::new("Отправь сообщение"), Scope::default());
+    let ctx = OrderContext {
+        stamp: orders.stamp(id).unwrap(),
+        orders,
+    };
+    let text = format!("{} конец текста", "Пример ".repeat(50));
+    let args = json!({"contact":"Алексей Новиков","text":text});
+    ctx.during(async {
+        let a = tool.assess(&args).unwrap();
+        assert_eq!(a.level, RiskLevel::High);
+        assert!(a.target.contains(&text));
+        assert!(a.summary.contains("Алексей Новиков"));
+        assert!(a.local_only() && !a.reuse_window);
+        assert_eq!(a.window.unwrap().id.handle, 7);
+        assert!(ctx.sources().is_empty());
+        let other = WindowInfo {
+            id: 8,
+            ..f.windows.lock()[0].clone()
+        };
+        f.windows.lock().push(other);
+        assert!(tool.assess(&args).is_err());
+        f.windows.lock().clear();
+        assert!(tool.assess(&args).is_err());
+        confirms.set_simplified(false);
+        assert!(tool.assess(&args).unwrap().window.is_none());
+    })
+    .await;
+    assert!(f.clicks.lock().is_empty() && f.typed.lock().is_empty() && f.chords.lock().is_empty());
+}
+
+#[tokio::test]
 async fn telegram_scroll_reads_visible_titles_and_verifies_the_chat_without_foreground() {
     use mika_core::gate::Approval;
     use mika_core::work_order::{Goal, OrderContext, Scope, WorkOrders};
@@ -655,6 +702,11 @@ async fn run_with_orders(
         let a = tool.assess(&args)?;
         if owner && command.contains("отправь") {
             assert!(!a.reason.contains("Ничего не отправлю."));
+            assert_eq!(a.level, mika_core::tools::RiskLevel::High);
+            assert!(!a.reuse_window);
+            assert!(a
+                .target
+                .contains(ctx.goal().unwrap().voice_note().unwrap().phrase()));
         }
         assert!(ctx.orders.allow_source(ctx.stamp, a.window.unwrap()));
         tool.run(args, Approval::for_tests(), cancel).await

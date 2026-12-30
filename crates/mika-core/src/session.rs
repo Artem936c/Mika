@@ -855,17 +855,22 @@ impl Session {
     fn local_hint(&self, text: &str) -> bool {
         let source = self.quick.lock().clone();
         let setup = source.map(|f| f()).unwrap_or_default();
-        if !setup.enabled {
-            return false;
-        }
-        if crate::dispatch_once::is_memo(text) {
+        let names = setup.names.iter().map(String::as_str).collect::<Vec<_>>();
+        if crate::dispatch_once::needs_voice_details(text, &names) {
+            self.bus.publish(Event::UserText { text: text.into() });
             self.bus.publish(Event::AssistantText {
-                text: crate::i18n::tr("core.quick.memoRepeat"),
+                text: crate::i18n::tr(if setup.enabled {
+                    "core.quick.memoRepeat"
+                } else {
+                    "core.quick.memoDisabled"
+                }),
                 spoken: None,
             });
             return true;
         }
-        let names = setup.names.iter().map(String::as_str).collect::<Vec<_>>();
+        if !setup.enabled {
+            return false;
+        }
         let tokens = crate::quick::trimmed(text, &names);
         if !crate::target_grid::scroll::resembles_request(
             &tokens.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -2316,6 +2321,43 @@ mod tests {
             names: vec!["Мика".into()],
         }));
         (s, bus, state, calls)
+    }
+
+    #[tokio::test]
+    async fn voice_delivery_without_a_verified_chat_never_becomes_a_text_send() {
+        for enabled in [true, false] {
+            let (s, bus, _, calls) = quick_session(enabled, Arc::new(NoModel));
+            let mut rx = bus.subscribe();
+            for request in [
+                "Отправь Ивану голосовое сообщение от своего лица",
+                "Отправь Ивану голосовое сообщение с твоим голосом с содержанием \"Привет, я на связи!\"",
+                "Мика, пошли голосовуху Даше",
+                "Разрешаю. Голосовое нужно",
+                "Голосовое нужно",
+            ] {
+                assert_eq!(s.submit(request), Submitted::Hinted, "{request}");
+                assert_eq!(s.capture_voice().submit(request), Submitted::Hinted);
+                assert!(s.orders.active().is_empty());
+                assert!(s.confirms.pending().is_none());
+            }
+            assert!(calls.lock().is_empty());
+            assert!(!drain(&mut rx)
+                .iter()
+                .any(|e| matches!(e, Event::ToolStarted { .. })));
+            for ordinary in [
+                "Как отправить голосовое сообщение?",
+                "Как отправить голосовое в Telegram?",
+                "Можно ли отправить голосовое в Telegram?",
+                "Расскажи, как записать голосовое в Телеграме",
+                "Запиши заметку о том, как отправить голосовое сообщение в Telegram",
+                "Отправь Ивану текст «Как записать голосовое в Telegram?»",
+                "Запиши заметку о том, как отправить голосовое сообщение",
+                "Отправь Ивану текст «Как записать голосовое?»",
+                "Какое голосовое сообщение мне пришло?",
+            ] {
+                assert!(!s.local_hint(ordinary), "{ordinary}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -45,6 +45,30 @@ impl Drop for InputLease {
 }
 
 impl WorkOrders {
+    pub async fn settle_input(&self, stamp: Stamp) -> Result<(), Admission> {
+        let Some(c) = &self.confirmations else {
+            return Ok(());
+        };
+        let delay = c.input_delay();
+        if delay.is_zero() {
+            return Ok(());
+        }
+        let revision = self
+            .state
+            .lock()
+            .entries
+            .iter()
+            .find(|e| e.accepts(stamp))
+            .ok_or(Admission::Stale)?
+            .revision
+            .clone();
+        tokio::select! {
+            biased;
+            _ = revision.cancelled() => Err(Admission::Stale),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+
     pub fn admit(&self, id: TaskId, epoch: u64, action: ActionKind) -> Admission {
         let state = self.state.lock();
         let Some(e) = state.entries.iter().find(|e| e.view.task_id == id) else {
@@ -68,7 +92,9 @@ impl WorkOrders {
         if matches!(action, ActionKind::Search(_)) && e.goal.no_search {
             return Admission::Method;
         }
-        if matches!(action, ActionKind::Shared(_)) && (!e.scope.focus || e.shared != Some(target)) {
+        if matches!(action, ActionKind::Shared(_))
+            && (!e.scope.permits_focus(e.stamp(), target) || e.shared != Some(target))
+        {
             return Admission::Focus;
         }
         Admission::Allowed
@@ -110,7 +136,7 @@ impl WorkOrders {
             return Err(Admission::Scope);
         }
         if take_focus {
-            if !e.scope.focus {
+            if !e.scope.permits_focus(stamp, target) {
                 return Err(Admission::Focus);
             }
             e.shared = Some(target);
@@ -133,6 +159,9 @@ impl WorkOrders {
     ) -> Result<(), Admission> {
         use crate::confirm::{Answer, DecidedBy, CONFIRM_TIMEOUT};
         use crate::tools::{Assessment, Permission, RiskLevel};
+        if !crate::gate::permits_source(&source) {
+            return Err(Admission::Stale);
+        }
         let revision = {
             let state = self.state.lock();
             let e = state
@@ -198,7 +227,10 @@ impl WorkOrders {
                 .find(|s| s.id == target)
                 .cloned()
                 .ok_or(Admission::Scope)?;
-            if e.scope.focus {
+            if !crate::gate::permits_source(&source) {
+                return Err(Admission::Scope);
+            }
+            if e.scope.permits_focus(stamp, target) {
                 return Ok(());
             }
             if e.scope.focus_asked {

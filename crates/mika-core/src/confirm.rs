@@ -1,6 +1,7 @@
 //! Open confirmation requests. One at a time: tools run one after another.
 
 use ring::rand::{SecureRandom, SystemRandom};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +79,8 @@ pub struct Confirmations {
     bus: EventBus,
     state: StateHandle,
     pending: Mutex<Option<Pending>>,
+    simplified: AtomicBool,
+    last_input_approval: Mutex<Option<std::time::Instant>>,
 }
 
 /// Closes the request if the asking future is dropped (the reply was stopped).
@@ -114,7 +117,28 @@ impl Confirmations {
             bus,
             state,
             pending: Mutex::new(None),
+            simplified: AtomicBool::new(false),
+            last_input_approval: Mutex::new(None),
         })
+    }
+
+    /// Only the local settings surface changes the mode. A tool argument,
+    /// prompt answer, or restored chat cannot grant permissions.
+    pub fn set_simplified(&self, enabled: bool) {
+        self.simplified.store(enabled, Ordering::Release);
+    }
+
+    pub fn simplified(&self) -> bool {
+        self.simplified.load(Ordering::Acquire)
+    }
+
+    /// Let the user finish the confirming click before borrowing the
+    /// foreground. Once borrowed, all physical input still pauses immediately.
+    pub(crate) fn input_delay(&self) -> Duration {
+        self.last_input_approval
+            .lock()
+            .map(|at| Duration::from_millis(380).saturating_sub(at.elapsed()))
+            .unwrap_or_default()
     }
 
     /// Opens a request and waits for an answer or the timeout.
@@ -124,6 +148,27 @@ impl Confirmations {
         assessment: &Assessment,
         timeout: Duration,
     ) -> (Answer, DecidedBy) {
+        self.ask_inner(tool, assessment, timeout, false).await
+    }
+
+    /// Only the local, named chat offer may create a cross-chat decision.
+    /// A tool named "chat_trust" going through ask() cannot opt into this.
+    pub(crate) async fn ask_chat(&self, assessment: &Assessment) -> (Answer, DecidedBy) {
+        self.ask_inner("chat_trust", assessment, CONFIRM_TIMEOUT, true)
+            .await
+    }
+
+    async fn ask_inner(
+        &self,
+        tool: &str,
+        assessment: &Assessment,
+        timeout: Duration,
+        trust: bool,
+    ) -> (Answer, DecidedBy) {
+        let trust = trust
+            && self.simplified()
+            && assessment.permission == Some(crate::tools::Permission::Cloud)
+            && assessment.level == crate::tools::RiskLevel::Medium;
         // Buttons can outlive the process. Keep ids exactly representable in JS.
         let mut random = [0u8; 8];
         if SystemRandom::new().fill(&mut random).is_err() {
@@ -135,7 +180,7 @@ impl Confirmations {
             id,
             tool: tool.into(),
             assessment: assessment.clone(),
-            allow_always: forever_block_for(assessment).is_none(),
+            allow_always: trust || forever_block_for(assessment).is_none(),
         };
         let restore = {
             let mut pending = self.pending.lock();
@@ -149,7 +194,7 @@ impl Confirmations {
                 tx,
                 sent_to_phone: false,
             });
-            if tool == "cloud_disclosure" {
+            if matches!(tool, "cloud_disclosure" | "chat_trust") {
                 self.state.get()
             } else {
                 AssistantState::Thinking
@@ -230,12 +275,25 @@ impl Confirmations {
         if by == DecidedBy::Telegram && (p.view.assessment.local_only() || !p.sent_to_phone) {
             return Err(ConfirmError::NotPending);
         }
-        if answer == Answer::Always {
+        let local_trust = p.view.tool == "chat_trust"
+            && p.view.allow_always
+            && p.view.assessment.permission == Some(crate::tools::Permission::Cloud)
+            && self.simplified()
+            && by == DecidedBy::Button;
+        if answer == Answer::Always && !local_trust {
             if let Some(why) = forever_block_for(&p.view.assessment) {
                 return Err(ConfirmError::ForeverNotAllowed(why));
             }
         }
         let p = slot.take().expect("checked above");
+        if by == DecidedBy::Button
+            && answer == Answer::Once
+            && (p.view.assessment.permission == Some(crate::tools::Permission::Focus)
+                || (p.view.assessment.window.is_some()
+                    && matches!(p.view.tool.as_str(), "messenger_send" | "telegram_scroll")))
+        {
+            *self.last_input_approval.lock() = Some(std::time::Instant::now());
+        }
         p.tx.send((answer, by))
             .map_err(|_| ConfirmError::NotPending)
     }

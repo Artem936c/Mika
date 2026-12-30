@@ -63,7 +63,7 @@ The interface is in Russian and English: pick the language on the first-run scre
     <td><img src="docs/images/chat.jpg" alt="Chat with a weather card"></td>
   </tr>
   <tr>
-    <td align="center">Every action goes through a confirmation with a risk level</td>
+    <td align="center">Mika asks before sending to people or performing high-risk actions</td>
     <td align="center">Replies with cards</td>
   </tr>
 </table>
@@ -84,7 +84,9 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ## Installation
 
-**[Mika 1.0.0-rc.3](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.3)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
+**[Mika 1.0.0-rc.4](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.4)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
+
+Settings → Permissions defaults to **Fewer prompts**. Review the services on the first card and select **Trust services** to remember them across chats or **This chat only** for temporary access. Select **Step by step** to go back to separate requests.
 
 Both packages include [TinyASR](dev/tinyasr/README.md). In Settings → Voice, enable the microphone and select TinyASR for offline speech recognition in Russian, English or Ukrainian. Recognition requires no API key.
 

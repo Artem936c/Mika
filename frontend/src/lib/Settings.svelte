@@ -93,7 +93,7 @@
         {:else if page === 'providers'}
           <Providers />
         {:else if page === 'permissions'}
-          <Permissions {name} />
+          <Permissions />
         {:else if page === 'tools'}
           <Tools />
         {:else if page === 'project'}

@@ -1141,6 +1141,8 @@ impl TelegramConfig {
 pub struct PrivacyConfig {
     pub microphone_enabled: bool,
     pub screen_enabled: bool,
+    /// Detailed prompts are available for users who want per-step decisions.
+    pub confirm_each_step: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

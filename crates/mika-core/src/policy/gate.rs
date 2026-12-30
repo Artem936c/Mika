@@ -88,8 +88,13 @@ impl PolicyGate {
     }
 
     fn log(&self, tool: &str, a: &Assessment, decision: &str, by: DecidedBy) {
+        let target = if matches!(tool, "messenger_send" | "telegram_scroll") {
+            "Telegram"
+        } else {
+            &a.target
+        };
         self.audit
-            .record(tool, &a.target, a.level, decision, by.as_str());
+            .record(tool, target, a.level, decision, by.as_str());
     }
 }
 
@@ -101,7 +106,9 @@ impl Gate for PolicyGate {
             log::error!("cannot read rules, the action is asked about: tool={tool} error={e}");
             None
         };
-        let mut rule = self.rules.find(tool, &a.scope).unwrap_or_else(read_failed);
+        let lookup = self.rules.find(tool, &a.scope);
+        let no_rule = matches!(lookup, Ok(None));
+        let mut rule = lookup.unwrap_or_else(read_failed);
         // The rule of the call's class answers when the call has none of its own.
         let mut class = "none";
         if let (None, Some(c)) = (rule, a.rule_class) {
@@ -126,6 +133,28 @@ impl Gate for PolicyGate {
             _ => {}
         }
 
+        // These built-ins only read simple settings, update this chat's
+        // plan or operate reversible local controls.
+        // Low risk on its own is insufficient (clipboard, files, tabs, etc.).
+        let routine = match tool {
+            "get_time" | "settings_get" | "task_plan" | "task_step" | "media_control"
+            | "avatar_gesture" => a.scope == "*",
+            "volume" => matches!(
+                a.scope.as_str(),
+                "get" | "set" | "up" | "down" | "mute" | "unmute"
+            ),
+            _ => false,
+        };
+        if no_rule
+            && self.confirms.simplified()
+            && routine
+            && a.level == RiskLevel::Low
+            && !a.local_only()
+            && a.rule_class.is_none()
+        {
+            self.log(tool, a, "allow", DecidedBy::Policy);
+            return GateDecision::Approved(Approval::given("routine"));
+        }
         let folder = if let Some(path) = &a.document_folder {
             let Some(ctx) = crate::work_order::current().filter(|ctx| ctx.claim_control()) else {
                 return GateDecision::Denied("нет активного поручения".into());
@@ -139,18 +168,41 @@ impl Gate for PolicyGate {
             None
         };
         let mut question = a.clone();
+        let combine_send = self.confirms.simplified()
+            && matches!(tool, "messenger_send" | "telegram_scroll")
+            && a.scope == "telegram"
+            && a.level == RiskLevel::High
+            && a.window.is_some()
+            && a.ephemeral;
+        let mut approval = Approval::given("asked_yes").for_folder(a.document_folder.as_ref());
         let grant = if let Some(source) = &a.window {
             let Some(ctx) = crate::work_order::current().filter(|c| c.claim_control()) else {
                 return GateDecision::Denied("нет активного поручения".into());
             };
-            if ctx.orders.source(ctx.stamp, source.id.handle).as_ref() == Some(source) {
+            if combine_send {
+                if !ctx.orders.may_offer_focus(ctx.stamp)
+                    || !matches!(
+                        source.process.to_ascii_lowercase().as_str(),
+                        "telegram.exe" | "ayugram.exe" | "kotatogram.exe"
+                    )
+                {
+                    return GateDecision::Denied(
+                        "Для этой отправки нет доступа к окну Telegram.".into(),
+                    );
+                }
+                question.target = format!("{} · {}\n{}", source.process, source.title, a.target);
+                question.reason = crate::i18n::tr("confirm.sendAccess");
+                Some((ctx, source))
+            } else if ctx.orders.source(ctx.stamp, source.id.handle).as_ref() == Some(source) {
                 if a.reuse_window && a.level != RiskLevel::High {
                     self.log(tool, a, "allow_task", DecidedBy::Rule);
                     return GateDecision::Approved(Approval::given("task"));
                 }
                 None
             } else {
-                question.permission = Some(crate::tools::Permission::Window);
+                if a.level != RiskLevel::High {
+                    question.permission = Some(crate::tools::Permission::Window);
+                }
                 question.reason = format!(
                     "До конца поручения. Для мыши и фокуса спрошу отдельно. {}",
                     question.reason
@@ -170,6 +222,22 @@ impl Gate for PolicyGate {
                 }
             }
             if let Some((ctx, source)) = grant {
+                if combine_send {
+                    if !self.confirms.simplified()
+                        || !matches!(by, DecidedBy::Button | DecidedBy::Voice | DecidedBy::Chat)
+                        || !ctx.orders.may_offer_focus(ctx.stamp)
+                        || ctx
+                            .orders
+                            .probe()
+                            .is_some_and(|p| p(source.id.handle).as_ref() != Some(source))
+                    {
+                        self.log(tool, a, "deny", by);
+                        return GateDecision::Denied(
+                            "Окно Telegram или разрешения изменились.".into(),
+                        );
+                    }
+                    approval = approval.with_input(ctx.stamp, source);
+                }
                 if !ctx.orders.allow_source(ctx.stamp, source.clone()) {
                     self.log(tool, a, "deny", by);
                     return GateDecision::Denied("поручение изменилось".into());
@@ -185,9 +253,7 @@ impl Gate for PolicyGate {
         match answer {
             Answer::Once => {
                 self.log(tool, a, "allow_once", by);
-                GateDecision::Approved(
-                    Approval::given("asked_yes").for_folder(a.document_folder.as_ref()),
-                )
+                GateDecision::Approved(approval)
             }
             Answer::Always if a.ephemeral => {
                 self.log(tool, a, "deny", by);
@@ -266,6 +332,63 @@ mod tests {
         Assessment::new(level, "Сделать", scope, "причина").with_scope(scope)
     }
 
+    #[tokio::test]
+    async fn simple_mode_allows_only_reviewed_reads_and_keeps_explicit_denials() {
+        let f = fixture(Duration::from_millis(4));
+        f.confirms.set_simplified(true);
+        for name in [
+            "get_time",
+            "settings_get",
+            "task_plan",
+            "task_step",
+            "media_control",
+            "avatar_gesture",
+            "volume",
+        ] {
+            let read = a(RiskLevel::Low, if name == "volume" { "get" } else { "*" });
+            let decision = f.gate.check(name, &serde_json::json!({}), &read).await;
+            assert!(matches!(decision, GateDecision::Approved(a) if a.how() == "routine"));
+            f.rules
+                .add(name, "*", RuleDecision::Deny, RiskLevel::Low)
+                .unwrap();
+            let denied = f.gate.check(name, &Value::Null, &read).await;
+            assert!(matches!(denied, GateDecision::Denied(_)));
+        }
+        let f = fixture(Duration::from_millis(4));
+        f.confirms.set_simplified(true);
+        for (tool, question) in [
+            ("messenger_send", a(RiskLevel::High, "telegram")),
+            ("settings_get", a(RiskLevel::Medium, "*")),
+            ("get_time", a(RiskLevel::High, "*")),
+            ("settings_set", a(RiskLevel::Low, "*")),
+            ("list_windows", a(RiskLevel::Low, "tabs")),
+            ("read_file", a(RiskLevel::Low, "private")),
+            ("clipboard", a(RiskLevel::Low, "*")),
+            ("volume", a(RiskLevel::Low, "unknown")),
+            ("now_playing", a(RiskLevel::Low, "*")),
+            ("mcp_demo_settings_get", a(RiskLevel::Low, "*")),
+            (
+                "get_time",
+                a(RiskLevel::Low, "*").temporary(crate::tools::Permission::Window),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    f.gate.check(tool, &Value::Null, &question).await,
+                    GateDecision::Denied(_)
+                ),
+                "{tool}"
+            );
+        }
+        f.confirms.set_simplified(false);
+        assert!(matches!(
+            f.gate
+                .check("get_time", &Value::Null, &a(RiskLevel::Low, "*"))
+                .await,
+            GateDecision::Denied(_)
+        ));
+    }
+
     /// Runs a check and answers the question with `answer` once it appears.
     async fn check_answering(
         f: &Fixture,
@@ -339,6 +462,115 @@ mod tests {
             }
             assert!(orders.widget_views().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn telegram_combined_approval_is_local_and_cannot_be_reused_for_other_input() {
+        use crate::work_order::{Goal, OrderContext, Scope, WindowId, WindowSource, WorkOrders};
+        let f = fixture(Duration::from_secs(1));
+        f.confirms.set_simplified(true);
+        let orders = WorkOrders::new(f.bus.clone()).with_confirmations(f.confirms.clone());
+        let task = orders.begin(Goal::new("Отправь сообщение"), Scope::default());
+        let stamp = orders.stamp(task).unwrap();
+        let ctx = OrderContext {
+            orders: orders.clone(),
+            stamp,
+        };
+        let source = WindowSource {
+            id: WindowId {
+                handle: 3,
+                pid: 4,
+                started: 5,
+            },
+            title: "Test account".into(),
+            process: "telegram.exe".into(),
+            display: [0, 0, 1920, 1080],
+        };
+        let other = WindowSource {
+            id: WindowId {
+                handle: 4,
+                ..source.id
+            },
+            ..source.clone()
+        };
+        assert!(orders.allow_source(stamp, other.clone()));
+        let action = a(RiskLevel::High, "telegram").for_window(source.clone(), false);
+        for answer in [Answer::Deny, Answer::Once, Answer::Deny] {
+            let prompt = async {
+                while f.confirms.pending().is_none() {
+                    tokio::task::yield_now().await;
+                }
+                let p = f.confirms.pending().unwrap();
+                assert!(p.assessment.target.contains(&source.title));
+                assert!(p.assessment.local_only() && !p.allow_always);
+                assert_eq!(p.assessment.level, RiskLevel::High);
+                assert!(p.assessment.permission.is_none());
+                assert!(!f.confirms.sent_to_phone(p.id));
+                f.confirms.answer(p.id, answer, DecidedBy::Button).unwrap();
+            };
+            let run = ctx.during(f.gate.check("messenger_send", &Value::Null, &action));
+            let (decision, ()) = tokio::join!(run, prompt);
+            if answer == Answer::Deny {
+                assert!(matches!(decision, GateDecision::Denied(_)));
+                assert!(orders.share(stamp, source.id).is_err());
+                continue;
+            }
+            let GateDecision::Approved(proof) = decision else {
+                panic!("explicit consent required")
+            };
+            assert!(orders.share(stamp, source.id).is_err());
+            let late_worker = ctx
+                .during(proof.for_window(Some(&source)).during(|_| async {
+                    assert!(orders.share(stamp, other.id).is_err());
+                    orders
+                        .request_focus(stamp, source.id, "test")
+                        .await
+                        .unwrap();
+                    let _lease = orders.share(stamp, source.id).unwrap();
+                    assert_eq!(orders.input_target(stamp), Ok(Some(source.id)));
+                    assert!(f.confirms.pending().is_none());
+                    crate::work_order::captured(|| orders.share(stamp, source.id).is_ok())
+                }))
+                .await;
+            assert!(!late_worker());
+            assert!(orders.share(stamp, source.id).is_err());
+            assert!(orders.share(stamp, other.id).is_err());
+            assert!(!orders.can_access(stamp, source.id, true));
+        }
+        // The same handle with a changed title is no longer this selection.
+        let replaced = WindowSource {
+            title: "Other account".into(),
+            ..source.clone()
+        };
+        orders.set_probe(Arc::new(move |_| Some(replaced.clone())));
+        let change = async {
+            while f.confirms.pending().is_none() {
+                tokio::task::yield_now().await;
+            }
+            f.confirms
+                .answer(
+                    f.confirms.pending().unwrap().id,
+                    Answer::Once,
+                    DecidedBy::Button,
+                )
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            ctx.during(f.gate.check("messenger_send", &Value::Null, &action)),
+            change
+        );
+        assert!(matches!(result, GateDecision::Denied(_)));
+        assert!(orders.share(stamp, source.id).is_err());
+        assert!(orders.update(stamp, |e| {
+            e.scope.focus_asked = true;
+            true
+        }));
+        assert!(matches!(
+            ctx.during(f.gate.check("messenger_send", &Value::Null, &action))
+                .await,
+            GateDecision::Denied(_)
+        ));
+        assert!(f.confirms.pending().is_none());
     }
 
     #[tokio::test]

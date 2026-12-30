@@ -363,6 +363,7 @@ fn main() {
             bridge::save_llm_settings,
             bridge::test_provider,
             bridge::cloud_status,
+            bridge::set_confirmation_mode,
             bridge::set_cloud_access,
             bridge::get_ui_settings,
             bridge::set_speak_replies,

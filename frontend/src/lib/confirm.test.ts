@@ -21,6 +21,16 @@ describe('reducePending', () => {
       expect(p?.allowAlways).toBe(false);
     }
   });
+  it('only the explicit medium-risk chat offer can remember a cloud choice', () => {
+    const ask = { ...req, tool: 'chat_trust', assessment: { ...assessment, permission: 'cloud' } };
+    expect(reducePending(null, ask, 0)?.allowAlways).toBe(true);
+    for (const variant of [
+      { ...ask, allow_always: false },
+      { ...ask, tool: 'cloud_disclosure' },
+      { ...ask, assessment: { ...ask.assessment, level: 'high' } },
+      { ...ask, assessment: { ...ask.assessment, permission: 'focus' } },
+    ]) expect(reducePending(null, variant, 0)?.allowAlways).toBe(false);
+  });
   it('high risk never allows always even if the event says so', () => {
     const p = reducePending(null, { ...req, assessment: { ...assessment, level: 'high' } }, 0);
     expect(p?.allowAlways).toBe(false);

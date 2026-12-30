@@ -508,6 +508,7 @@ impl Ctx {
         let rules = RuleStore::new(db.clone());
         let audit = AuditLog::new(db.clone());
         let confirms = Confirmations::new(bus.clone(), state.clone());
+        confirms.set_simplified(!config.privacy.confirm_each_step);
         let gate: Arc<dyn Gate> = Arc::new(PolicyGate::new(
             rules.clone(),
             audit.clone(),
@@ -558,7 +559,10 @@ impl Ctx {
             mika_core::paths::speech_cache_dir(),
         ));
         let live = Live::new(config.clone(), secrets.clone())
-            .with_disclosure(mika_core::disclosure::Disclosure::new(confirms.clone()))
+            .with_disclosure(
+                mika_core::disclosure::Disclosure::new(confirms.clone())
+                    .with_trust_store(db.clone()),
+            )
             .with_speech_cache(speech_cache.clone());
         let speech = live.clone();
         let voice_state = state.clone();

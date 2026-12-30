@@ -232,6 +232,15 @@ pub struct Scope {
 }
 
 impl Scope {
+    pub(crate) fn permits_focus(&self, stamp: Stamp, target: WindowId) -> bool {
+        self.focus
+            || (!self.focus_asked
+                && self
+                    .sources
+                    .iter()
+                    .any(|source| source.id == target && crate::gate::permits_input(stamp, source)))
+    }
+
     pub(crate) fn lab(escaped: Arc<AtomicBool>) -> Self {
         Self {
             lab_escape: Some(escaped),
@@ -355,6 +364,16 @@ impl WorkOrders {
     pub fn with_confirmations(mut self, confirmations: Arc<crate::confirm::Confirmations>) -> Self {
         self.confirmations = Some(confirmations);
         self
+    }
+
+    pub fn simplified(&self) -> bool {
+        self.confirmations.as_ref().is_some_and(|c| c.simplified())
+    }
+
+    pub(crate) fn may_offer_focus(&self, stamp: Stamp) -> bool {
+        self.state.lock().entries.iter().any(|e| {
+            e.accepts(stamp) && !e.goal.background_only && (e.scope.focus || !e.scope.focus_asked)
+        })
     }
 
     pub fn begin(&self, goal: Goal, scope: Scope) -> TaskId {
@@ -693,12 +712,7 @@ impl WorkOrders {
         scope
             .sources
             .iter()
-            .find(|s| {
-                s.id.handle == handle
-                    && crate::gate::CALL_WINDOW
-                        .try_with(|w| w == *s)
-                        .unwrap_or(true)
-            })
+            .find(|s| s.id.handle == handle && crate::gate::permits_source(s))
             .cloned()
     }
 

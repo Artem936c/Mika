@@ -134,3 +134,57 @@ pub(crate) fn is_memo(text: &str) -> bool {
     }
     voice && action && app
 }
+
+/// A request can omit the messenger and surname. Ask locally for the missing
+/// details rather than letting a text-only tool act on a voice request.
+/// This recognizer can only produce a hint. It cannot create a send intent.
+pub(crate) fn needs_voice_details(text: &str, names: &[&str]) -> bool {
+    let prefix = text.split(['«', '"', '“', '„']).next().unwrap_or_default();
+    let words = crate::quick::trimmed(prefix, names);
+    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    let voice = |s: &&str| {
+        matches!(
+            *s,
+            "голосовое" | "голосовым" | "голосовуху" | "аудиосообщение"
+        )
+    };
+    if matches!(
+        *first,
+        "как"
+            | "зачем"
+            | "почему"
+            | "объясни"
+            | "расскажи"
+            | "научи"
+            | "покажи"
+            | "можно"
+            | "что"
+    ) || matches!(*first, "запиши" | "отправь")
+        && rest
+            .iter()
+            .take(4)
+            .any(|w| matches!(*w, "заметку" | "цитату" | "текст" | "файл"))
+    {
+        return false;
+    }
+    if is_memo(prefix) {
+        return true;
+    }
+    match *first {
+        "отправь" | "пошли" | "пришли" | "отошли" | "запиши" => rest
+            .iter()
+            .take(8)
+            .take_while(|s| !matches!(**s, "заметку" | "текст" | "файл" | "цитату" | "как"))
+            .any(voice),
+        "разрешаю" | "подтверждаю" | "да" => {
+            rest.len() <= 5 && rest.iter().any(voice)
+        }
+        "голосовое" | "голосовуху" => {
+            matches!(rest, ["нужно"] | ["отправь"] | ["запиши"])
+        }
+        _ => false,
+    }
+}

@@ -1677,6 +1677,16 @@ pub fn save_speech_settings(
     api_key: Option<String>,
 ) -> Result<bool, String> {
     store_secret(&ctx, SPEECH_SECRET_KEY, api_key)?;
+    if ctx
+        .config
+        .lock()
+        .voice
+        .speech_base_url
+        .trim_end_matches('/')
+        != base_url.trim().trim_end_matches('/')
+    {
+        ctx.disclosure().forget_trust()?;
+    }
     let marks_model = {
         let mut c = ctx.config.lock();
         c.voice.tts = tts;

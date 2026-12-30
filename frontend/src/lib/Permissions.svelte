@@ -6,7 +6,6 @@
   import { isMessageKey, t } from './i18n';
   import { ruleLabel } from './rules';
 
-  let { name }: { name: string } = $props();
 
   interface Rule {
     id: number;
@@ -63,6 +62,8 @@
 
   interface CloudView {
     blocked: boolean;
+    simplified: boolean;
+    trusted: { chat: string; speech: string | null } | null;
     declined: number;
     grants: { provider: string; source: string; kind: 'text' | 'image' | 'audio' }[];
   }
@@ -80,19 +81,22 @@
     }
   }
 
-  async function setCloud(ask: boolean) {
+  async function changeAccess(command: 'set_cloud_access' | 'set_confirmation_mode', args: Record<string, boolean>) {
     if (changing) return;
     changing = true;
     error = '';
     ++revision;
     try {
-      cloud = await invoke<CloudView>('set_cloud_access', { ask });
+      cloud = await invoke<CloudView>(command, args);
     } catch (e) {
       error = String(e);
     } finally {
       changing = false;
     }
   }
+
+  const setCloud = (ask: boolean) => changeAccess('set_cloud_access', { ask });
+  const setMode = (simplified: boolean) => changeAccess('set_confirmation_mode', { simplified });
 
   let rules = $state<Rule[]>([]);
   let audit = $state<AuditEntry[]>([]);
@@ -137,12 +141,37 @@
 </script>
 
 {#if cloud}
+  <section class="prompt-mode" data-prompt-mode>
+    <header>
+      <strong>{t('permissions.frequency')}</strong>
+      <div class="seg" role="group" aria-label={t('permissions.frequency')}>
+        <button class:on={cloud.simplified} aria-pressed={cloud.simplified} disabled={changing}
+          onclick={() => !cloud?.simplified && setMode(true)}>{t('permissions.fewer')}</button>
+        <button class:on={!cloud.simplified} aria-pressed={!cloud.simplified} disabled={changing}
+          onclick={() => cloud?.simplified && setMode(false)}>{t('permissions.each')}</button>
+      </div>
+    </header>
+    <p>{t(cloud.simplified ? 'permissions.fewer_hint' : 'permissions.each_hint')}</p>
+    <div class="mode-limit">{t('permissions.protected')}</div>
+  </section>
   <section class="cloud-access">
     <header>
       <Icon name="shield" />
       <strong>{t('permissions.cloud')}</strong>
     </header>
-    <p>{t(cloud.blocked ? 'permissions.blocked_hint' : 'permissions.limit')}</p>
+    {#if cloud.trusted}
+      <div class="grant" data-trusted>
+        <div>
+          <strong>{t('permissions.trusted')}</strong>
+          <p>{t('permissions.trustedHint')}</p>
+          <bdi>{cloud.trusted.chat}</bdi>
+          {#if cloud.trusted.speech}<small>{cloud.trusted.speech}</small>{/if}
+        </div>
+      </div>
+    {/if}
+    {#if !cloud.trusted || cloud.grants.length > 0}
+      <p>{t(cloud.blocked ? 'permissions.blocked_hint' : 'permissions.limit')}</p>
+    {/if}
     {#each cloud.grants as grant}
       <div class="grant">
         <span>{t(`permissions.${grant.kind}`)}</span>
@@ -153,7 +182,7 @@
       </div>
     {/each}
     <div class="choices">
-      {#if cloud.grants.length === 0}
+      {#if cloud.grants.length === 0 && !cloud.trusted}
         <span>{t(cloud.blocked ? 'permissions.blocked' : 'permissions.empty')}</span>
       {/if}
       {#if cloud.declined > 0}
@@ -161,12 +190,12 @@
       {/if}
       {#if !cloud.blocked}
         <button class="bt" disabled={changing} onclick={() => setCloud(false)}>
-          {t(cloud.grants.length ? 'permissions.revoke' : 'permissions.block')}
+          {t(cloud.grants.length || cloud.trusted ? 'permissions.revoke' : 'permissions.block')}
         </button>
       {/if}
-      {#if cloud.blocked || cloud.declined > 0}
+      {#if cloud.blocked || cloud.declined > 0 || cloud.trusted}
         <button class="bt" disabled={changing} onclick={() => setCloud(true)}>
-          {t(cloud.blocked ? 'permissions.reset' : 'permissions.reset_all')}
+          {t(cloud.blocked ? 'permissions.reset' : cloud.trusted ? 'permissions.forget' : 'permissions.reset_all')}
         </button>
       {/if}
     </div>
@@ -196,7 +225,7 @@
 
 <div class="lbl">{t('permissions.rules')}</div>
 {#if rules.length === 0}
-  <p class="empty">{t('permissions.none', { name })}</p>
+  <p class="empty">{t('permissions.none')}</p>
 {:else}
   {#each rules as r (r.id)}
     <div class="perm">
@@ -241,7 +270,7 @@
 <style>
   .inbox-access .grant { flex-wrap: wrap; }
   .inbox-access .grant div { flex: 1 1 115px; }
-  .cloud-access, .inbox-access {
+  .cloud-access, .inbox-access, .prompt-mode {
     padding: 16px;
     margin-bottom: 16px;
     border: 1px solid rgba(var(--v-rgb), 0.24);
@@ -251,6 +280,10 @@
     font-size: 13px;
     text-align: left;
   }
+  .prompt-mode header { flex-wrap: wrap; justify-content: space-between; }
+  .prompt-mode p { margin: 12px 0 6px; line-height: 1.5; }
+  .prompt-mode .seg { margin: 0; flex-wrap: wrap; }
+  .mode-limit { color: var(--ink2); line-height: 1.5; }
   header, .choices, .grant {
     display: flex;
     align-items: center;

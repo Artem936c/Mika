@@ -25,7 +25,9 @@
   const left = $derived(secondsLeft(pending, now));
   const level = $derived(pending.assessment.level);
   const scope = $derived(pending.assessment.permission);
-  const allow = $derived(scope === 'cloud' ? 'confirm.conversation' : scope ? 'confirm.task' : 'confirm.once');
+  const trust = $derived(scope === 'cloud' && pending.tool === 'chat_trust' && pending.allowAlways);
+  const sending = $derived(level === 'high' && ['messenger_send', 'telegram_scroll'].includes(pending.tool));
+  const allow = $derived(sending ? 'confirm.sendOnce' : scope === 'cloud' ? 'confirm.conversation' : scope ? 'confirm.task' : 'confirm.once');
   // A target written in lines is shown whole, as far as the card has room: on the
   // island `confirmShape` makes that room, in the chat the card is as tall as it needs.
   const listed = $derived(pending.assessment.target.includes('\n'));
@@ -34,10 +36,10 @@
   const whole = $derived(showsWhole(pending.tool));
 </script>
 
-<div class="cf lvl-{level}" class:compact class:temporary={!!scope}>
+<div class="cf lvl-{level}" class:compact class:temporary={!!scope || sending} class:trust>
   <div class="hd">
     <Icon name={scope === 'window' ? 'mon' : scope || level === 'high' ? 'shield' : 'term'} />
-    <span>{t(scope ? `confirm.${scope}_title` : confirmHead(level))}</span>
+    <span>{t(scope && !sending ? `confirm.${scope}_title` : confirmHead(level))}</span>
     <span class="timer" title={t('confirm.timer_title')}>{t('chat.seconds', { value: left })}</span>
   </div>
   {#if untranslated(pending, lang())}<p class="untr">{t('confirm.untranslated')}</p>{/if}
@@ -45,15 +47,20 @@
   <pre class:whole style:max-height={listed && !whole ? `${confirmTargetHeight(CONFIRM_LINES)}px` : undefined}>{pending.assessment.target}</pre>
   <p class="why">{pending.assessment.reason}</p>
   <div class="acts">
-    <button class="bt pri" onclick={() => onanswer('once')}><Icon name="check" />{t(allow)}</button>
-    {#if !scope}
-    <button class="bt" disabled={!pending.allowAlways} title={t(alwaysTitle(pending))} onclick={() => onanswer('always')}>
-      {t(alwaysLabel(pending))}
-    </button>
+    {#if trust}
+      <button class="bt pri" onclick={() => onanswer('always')}><Icon name="shield" />{t('confirm.trust')}</button>
+      <button class="bt" onclick={() => onanswer('once')}>{t('confirm.chatOnly')}</button>
+    {:else}
+      <button class="bt pri" onclick={() => onanswer('once')}><Icon name="check" />{t(allow)}</button>
+      {#if !scope && pending.allowAlways}
+        <button class="bt" title={t(alwaysTitle(pending))} onclick={() => onanswer('always')}>
+          {t(alwaysLabel(pending))}
+        </button>
+      {/if}
     {/if}
     <button class="bt no" onclick={() => onanswer('deny')}>{t('confirm.deny')}</button>
   </div>
-  {#if !compact && !scope}
+  {#if !compact && !scope && !sending}
     <p class="hint">{t(pending.allowAlways ? 'confirm.hint' : 'confirm.hint_no_always')}</p>
   {/if}
 </div>
@@ -160,6 +167,10 @@
     overflow-wrap: anywhere;
     font-size: 16px;
   }
+  .temporary pre {
+    word-break: normal;
+    overflow-wrap: anywhere;
+  }
   .temporary .why {
     display: block;
     overflow: auto;
@@ -170,6 +181,7 @@
   }
   .temporary .acts { margin-top: auto; }
   .temporary .acts .bt { font-size: 13px; }
+  .trust .acts .bt { padding-inline: 10px; }
   .compact .why {
     margin: 8px 0 11px;
   }
