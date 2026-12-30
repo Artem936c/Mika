@@ -3460,7 +3460,7 @@
   "voice.mic": "Microphone",
   "voice.mic_sub": "Press the microphone button in the input field or {shortcut}. Recording ends after a pause. Choose how to recognize speech below.",
   "voice.mic_missing": "Windows does not see a microphone: connect one or pick a recording device in the sound settings.",
-  "voice.stt_model": "Provider model for speech recognition in Auto mode",
+  "voice.stt_model": "Provider model for recognition (Auto)",
   "voice.stt_language": "Speech language",
   "voice.provider": "Speech provider",
   "voice.base_url": "Address (empty — as for replies)",

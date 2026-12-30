@@ -54,6 +54,28 @@ def check_layout(browser, url):
             const s=getComputedStyle(e)
             return e.scrollHeight <= e.clientHeight || s.colorScheme.includes('dark') || s.scrollbarColor!=='auto'
         }"""), "light scrollbar in dark navigation")
+        page.locator("[data-nav=chat]").click()
+        page.locator(".msgs .empty").wait_for()
+        for width, height in ((620, 460), (1160, 751), (1600, 950)):
+            page.set_viewport_size({"width": width, "height": height})
+            if width > 620:
+                page.locator(".stagecol .girlbox canvas[data-ready=yes]").wait_for()
+                check(page.locator(".stagecol").evaluate("""stage => {
+                    const avatar=stage.querySelector('.girlbox').getBoundingClientRect()
+                    const halo=stage.querySelector('.halo').getBoundingClientRect()
+                    const y=(halo.top+halo.bottom)/2
+                    return y>avatar.top && y<avatar.bottom &&
+                        Math.abs(avatar.left+avatar.right-halo.left-halo.right)<2
+                }"""), f"glow detached from the avatar at {width}×{height}")
+            page.wait_for_timeout(220)
+            check(page.locator(".msgs .empty").evaluate("""hint => {
+                const r=hint.getBoundingClientRect(), list=hint.closest('.msgs')
+                const box=list.getBoundingClientRect()
+                return Math.abs((box.top+box.bottom-r.top-r.bottom)/2)<3 &&
+                    list.scrollHeight<=list.clientHeight+1
+            }"""), f"empty chat hint off center at {width}×{height}")
+            page.screenshot(path=OUTPUT / f"chat-{width}-{lang}.png", animations="disabled")
+        page.set_viewport_size({"width": 620, "height": 460})
         page.locator("[data-nav=persona]").click()
         page.locator(".pers .scale").first.wait_for()
         page.wait_for_timeout(420)
@@ -108,6 +130,13 @@ def check_layout(browser, url):
             if title == "voice":
                 panel.locator("input[type=range]").first.scroll_into_view_if_needed()
             page.screenshot(path=OUTPUT / f"{title}-{lang}.png", animations="disabled")
+            if title == "voice":
+                panel.evaluate("p => p.scrollTop=p.scrollHeight")
+                caption = panel.locator(".lab:has(.mp) .lbl").last
+                visible(caption, "recognition model label hidden behind settings title")
+                title_bottom = page.locator(".app .page-title").evaluate("e => e.getBoundingClientRect().bottom")
+                check(caption.bounding_box()["y"] >= title_bottom - 1, "recognition model label partly obscured")
+                page.screenshot(path=OUTPUT / f"recognition-{lang}.png", animations="disabled")
         page.close()
     assert not problems, "\n" + "\n".join(problems)
     print("Desktop setup, model choice, compact settings, navigation and consent visibility passed in RU and EN.")

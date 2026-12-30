@@ -286,8 +286,10 @@
 <div class="chat" class:wide style:--avatar-column="{AVATAR_COLUMN}px">
   {#if wide}
     <div class="stagecol">
-      <div class="halo"></div>
-      <div class="girlbox"><Avatar view="full" {emotion} talking={talkingNow(status === 'speaking')} {onpoke} /></div>
+      <div class="girlbox">
+        <div class="halo"></div>
+        <Avatar view="full" {emotion} talking={talkingNow(status === 'speaking')} {onpoke} />
+      </div>
       <div class="plate">
         <b>{name}</b>
         <span><i class="live" class:busy={busy && !paused} class:paused></i>{activity.toLowerCase()}</span>
@@ -716,8 +718,11 @@
     gap: 8px;
     padding: 14px 0 12px;
   }
+  .flow:has(> .empty) {
+    margin-bottom: auto;
+  }
   .empty {
-    margin: 0 auto 150px;
+    margin: 0 auto;
     color: var(--dim);
     text-align: center;
   }

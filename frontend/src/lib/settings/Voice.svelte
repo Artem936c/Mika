@@ -653,8 +653,8 @@
     margin-top: 18px;
   }
   .sect {
-    margin-top: 26px;
-    padding-top: 18px;
+    margin-top: 18px;
+    padding-top: 14px;
     border-top: 1px solid var(--line);
   }
   label,
