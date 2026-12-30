@@ -15,6 +15,7 @@ export interface ModelInfo {
   outputs: string[];
   prices: Price[];
   tools: boolean;
+  reasoning?: { supported: boolean | null; levels: string[] };
 }
 
 export interface ModelList {

@@ -84,7 +84,7 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ## Installation
 
-**[Mika 1.0.0-rc.2](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.2)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
+**[Mika 1.0.0-rc.3](https://github.com/Artem936c/Mika/releases/tag/v1.0.0-rc.3)** is available for testing on Windows x64. It installs as Mika Dev with a separate profile and automatic updates disabled. Close the stable app first to free its hotkeys. To switch back, exit Mika Dev from the tray and start Mika 0.6.3.
 
 1. Download the installer from [Releases](https://github.com/Artem936c/Mika/releases) and run it. No administrator rights are needed.
    - The installer is not signed, so SmartScreen may warn you. Click "More info" → "Run anyway".

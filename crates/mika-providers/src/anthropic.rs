@@ -1,6 +1,7 @@
 //! Anthropic Messages API with streaming.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use mika_core::llm::{LlmChunk, LlmError, LlmProvider, LlmRequest, LlmStream, Role, ToolCall};
@@ -22,9 +23,15 @@ pub struct AnthropicProvider {
     key: Option<Secret>,
     http: reqwest::Client,
     disclosure: Disclosure,
+    effort: Option<String>,
+    replay_owner: Arc<()>,
 }
 
 impl AnthropicProvider {
+    pub fn with_effort(mut self, effort: Option<&str>) -> Self {
+        self.effort = effort.map(str::to_owned);
+        self
+    }
     pub fn with_disclosure(mut self, disclosure: Disclosure) -> Self {
         self.disclosure = disclosure;
         self
@@ -36,6 +43,8 @@ impl AnthropicProvider {
             key: api_key.filter(|k| !k.is_empty()),
             http: model_client(),
             disclosure: Disclosure::default(),
+            effort: None,
+            replay_owner: Arc::new(()),
         }
     }
 }
@@ -43,6 +52,10 @@ impl AnthropicProvider {
 /// Anthropic wants alternating user/assistant turns, the system prompt apart,
 /// and tool results as `tool_result` blocks inside a user turn.
 pub fn request_body(model: &str, req: &LlmRequest) -> Value {
+    messages_body(model, req, None)
+}
+
+fn messages_body(model: &str, req: &LlmRequest, owner: Option<&Arc<()>>) -> Value {
     let system: Vec<&str> = req
         .messages
         .iter()
@@ -73,6 +86,13 @@ pub fn request_body(model: &str, req: &LlmRequest) -> Value {
             ),
             Role::Assistant => {
                 let mut b = Vec::new();
+                if let Some(blocks) = owner.and_then(|owner| {
+                    m.continuation
+                        .as_ref()
+                        .and_then(|state| state.for_owner(owner))
+                }) {
+                    b.extend_from_slice(blocks);
+                }
                 if !m.content.is_empty() {
                     b.push(json!({ "type": "text", "text": m.content }));
                 }
@@ -136,11 +156,19 @@ impl LlmProvider for AnthropicProvider {
         )
         .await
         .map_err(LlmError::NotConfigured)?;
+        let mut body = messages_body(&self.model, &req, Some(&self.replay_owner));
+        if let Some(effort) = &self.effort {
+            match effort.as_str() {
+                "on" => body["thinking"] = json!({"type":"adaptive"}),
+                "off" => body["thinking"] = json!({"type":"disabled"}),
+                _ => body["output_config"] = json!({"effort":effort}),
+            }
+        }
         let mut http = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
             .header("anthropic-version", API_VERSION)
-            .json(&request_body(&self.model, &req));
+            .json(&body);
         if let Some(k) = &self.key {
             http = http.header("x-api-key", k.expose());
         }
@@ -162,6 +190,10 @@ impl LlmProvider for AnthropicProvider {
         log.answered(resp.status().as_u16());
 
         let mut uses: BTreeMap<u64, PendingUse> = BTreeMap::new();
+        let owner = self.replay_owner.clone();
+        let mut thinking = BTreeMap::<u64, Value>::new();
+        let mut thinking_bytes = 0usize;
+        let mut has_call = false;
         // Counts the request once, when the stream is over or dropped (decision 0028).
         let mut meter = StreamMeter::new(request_kind(&req), &self.base_url, &self.model, false);
         Ok(sse_stream(
@@ -189,6 +221,18 @@ impl LlmProvider for AnthropicProvider {
                     }
                     "content_block_start" => {
                         let block = &v["content_block"];
+                        if matches!(
+                            block["type"].as_str(),
+                            Some("thinking" | "redacted_thinking")
+                        ) {
+                            thinking_bytes = thinking_bytes.saturating_add(ev.data.len());
+                            if thinking_bytes > 4 * 1024 * 1024 {
+                                return Err(LlmError::Protocol(
+                                    "слишком большой контекст функций".into(),
+                                ));
+                            }
+                            thinking.insert(v["index"].as_u64().unwrap_or(0), block.clone());
+                        }
                         if block["type"] == "tool_use" {
                             uses.insert(
                                 v["index"].as_u64().unwrap_or(0),
@@ -203,6 +247,31 @@ impl LlmProvider for AnthropicProvider {
                     "content_block_delta" => {
                         let d = &v["delta"];
                         match d["type"].as_str() {
+                            Some("thinking_delta" | "signature_delta") => {
+                                if let Some(block) =
+                                    thinking.get_mut(&v["index"].as_u64().unwrap_or(0))
+                                {
+                                    let field = if d["type"] == "thinking_delta" {
+                                        "thinking"
+                                    } else {
+                                        "signature"
+                                    };
+                                    if let Some(delta) = d[field].as_str() {
+                                        thinking_bytes = thinking_bytes.saturating_add(delta.len());
+                                        if thinking_bytes > 4 * 1024 * 1024 {
+                                            return Err(LlmError::Protocol(
+                                                "слишком большой контекст функций".into(),
+                                            ));
+                                        }
+                                        if !block[field].is_string() {
+                                            block[field] = Value::String(String::new())
+                                        }
+                                        if let Value::String(text) = &mut block[field] {
+                                            text.push_str(delta)
+                                        }
+                                    }
+                                }
+                            }
                             Some("text_delta") => {
                                 if let Some(t) = d["text"].as_str().filter(|t| !t.is_empty()) {
                                     out.push(LlmChunk::Text(t.to_string()));
@@ -219,6 +288,7 @@ impl LlmProvider for AnthropicProvider {
                     }
                     "content_block_stop" => {
                         if let Some(u) = uses.remove(&v["index"].as_u64().unwrap_or(0)) {
+                            has_call = true;
                             let arguments = if u.json.trim().is_empty() {
                                 json!({})
                             } else {
@@ -231,7 +301,15 @@ impl LlmProvider for AnthropicProvider {
                             }));
                         }
                     }
-                    "message_stop" => return Ok(Step::Finished),
+                    "message_stop" => {
+                        if has_call && !thinking.is_empty() {
+                            out.push(LlmChunk::Continuation(mika_core::llm::Continuation::new(
+                                &owner,
+                                std::mem::take(&mut thinking).into_values().collect(),
+                            )));
+                        }
+                        return Ok(Step::Finished);
+                    }
                     // The provider's own refusal, sent after the status 200:
                     // overloaded, the request is too large.
                     "error" => return Err(LlmError::Provider(v["error"].to_string())),

@@ -4,6 +4,34 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
+
+/// Provider output needed for the next step of this turn. Only the provider
+/// instance that produced it may replay it. Never log or serialize its contents.
+#[derive(Clone, PartialEq)]
+pub struct Continuation {
+    owner: Arc<()>,
+    items: Arc<[Value]>,
+}
+
+impl Continuation {
+    pub fn new(owner: &Arc<()>, items: Vec<Value>) -> Self {
+        Self {
+            owner: owner.clone(),
+            items: items.into(),
+        }
+    }
+
+    pub fn for_owner(&self, owner: &Arc<()>) -> Option<&[Value]> {
+        Arc::ptr_eq(&self.owner, owner).then_some(&self.items)
+    }
+}
+
+impl std::fmt::Debug for Continuation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Continuation(..)")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +70,8 @@ pub struct ChatMessage {
     /// persist them in chat history or accept them from the model.
     #[serde(skip)]
     pub needs: Vec<crate::disclosure::Need>,
+    #[serde(skip)]
+    pub continuation: Option<Continuation>,
 }
 
 /// What an attached file became (decision 0053).
@@ -78,6 +108,7 @@ impl ChatMessage {
             images: Vec::new(),
             attachments: Vec::new(),
             needs: Vec::new(),
+            continuation: None,
         }
     }
 
@@ -147,6 +178,7 @@ pub struct LlmRequest {
 pub enum LlmChunk {
     Text(String),
     ToolCall(ToolCall),
+    Continuation(Continuation),
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -449,7 +481,7 @@ pub async fn complete(
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(LlmChunk::Text(t)) => text.push_str(&thoughts.push(&t)),
-                Ok(LlmChunk::ToolCall(_)) => {}
+                Ok(LlmChunk::ToolCall(_) | LlmChunk::Continuation(_)) => {}
                 Err(_) => return None,
             }
         }
@@ -510,7 +542,7 @@ pub async fn complete_capped(
                     break;
                 }
             }
-            LlmChunk::ToolCall(_) => {}
+            LlmChunk::ToolCall(_) | LlmChunk::Continuation(_) => {}
         }
     }
     drop(stream);

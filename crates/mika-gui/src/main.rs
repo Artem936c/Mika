@@ -347,6 +347,7 @@ fn main() {
             bridge::get_sleeping,
             bridge::poke_avatar,
             catalog::list_models,
+            catalog::model_reasoning,
             catalog::list_voices,
             bridge::get_history,
             bridge::clear_history,

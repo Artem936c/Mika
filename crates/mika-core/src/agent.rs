@@ -316,6 +316,14 @@ const MAX_REPLY: usize = 12_000;
 /// and some providers set no token limit.
 const MAX_RAW: usize = 60_000;
 
+#[derive(Debug)]
+struct StepReply {
+    text: String,
+    spoken: Option<String>,
+    calls: Vec<ToolCall>,
+    continuation: Option<crate::llm::Continuation>,
+}
+
 /// How many last lines are compared to notice a loop.
 const LOOP_LINES: usize = 30;
 
@@ -1245,6 +1253,9 @@ impl Agent {
     /// The turn of `conversation` ends: its messages are kept, then what
     /// waited for it.
     fn end_turn(&self, conversation: &str, mut msgs: Vec<ChatMessage>) {
+        for message in &mut msgs {
+            message.continuation = None;
+        }
         crate::document_scope::expire_excerpts(&mut msgs);
         let mut chat = self.log.lock();
         let held = chat.held.take().unwrap_or_default();
@@ -1307,7 +1318,12 @@ impl Agent {
                 msgs.push(ChatMessage::user(RESUME_NOTE));
                 continue;
             }
-            let (text, spoken, calls) = response?;
+            let StepReply {
+                text,
+                spoken,
+                calls,
+                continuation,
+            } = response?;
             marked = spoken.is_some();
             step += 1;
             stats.tools += calls.len();
@@ -1355,7 +1371,9 @@ impl Agent {
                 msgs.push(ChatMessage::assistant(text.clone()));
                 return Ok((text, spoken));
             }
-            msgs.push(ChatMessage::assistant_with_calls(text, calls.clone()));
+            let mut answer = ChatMessage::assistant_with_calls(text, calls.clone());
+            answer.continuation = continuation;
+            msgs.push(answer);
             for call in calls {
                 let (result, proofs) = if revision.is_cancelled() {
                     (
@@ -1407,7 +1425,7 @@ impl Agent {
         cancel: &CancellationToken,
         // The first request of a turn reports how long the provider took to start answering.
         timed: bool,
-    ) -> Result<(String, Option<String>, Vec<ToolCall>), AgentError> {
+    ) -> Result<StepReply, AgentError> {
         let asked = Instant::now();
         let mut waiting_first = timed;
         // One look at the switch decides both the hint and the filter of this step.
@@ -1485,6 +1503,7 @@ impl Agent {
         let mut raw = String::new();
         let mut raw_chars = 0;
         let mut calls = Vec::new();
+        let mut continuation = None;
         // With voice marks on, emotion tags that are no direction leave both
         // copies of the reply; the directions are left to the mark filter.
         let mut tags = if marks_on {
@@ -1564,6 +1583,7 @@ impl Agent {
                     }
                 }
                 Some(Ok(LlmChunk::ToolCall(c))) => calls.push(c),
+                Some(Ok(LlmChunk::Continuation(state))) => continuation = Some(state),
             }
         }
         if !written_calls.is_empty() {
@@ -1602,7 +1622,12 @@ impl Agent {
             .into());
         }
         let spoken = speech.map(|s| (s.said + &s.pending).trim_end().to_string());
-        Ok((text.trim_end().to_string(), spoken, calls))
+        Ok(StepReply {
+            text: text.trim_end().to_string(),
+            spoken,
+            calls,
+            continuation,
+        })
     }
 
     /// Reply text after the reasoning filter, as shown and as spoken. Emotion
@@ -2513,7 +2538,7 @@ Actually, I'll call generate_image.
             let result = agent.one_step(request, &cancel, false).await;
             assert!(result.is_err(), "no tool can be authorized by the document");
             let valid = agent.one_step(request, &cancel, false).await.unwrap();
-            assert_eq!(valid.0, "На странице 2 указана сумма 15.");
+            assert_eq!(valid.text, "На странице 2 указана сумма 15.");
         })
         .await;
         assert!(provider
@@ -2559,6 +2584,34 @@ Actually, I'll call generate_image.
         let req = &p.requests.lock()[0];
         assert_eq!(req.messages[0], ChatMessage::system("sys"));
         assert_eq!(req.tools.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn provider_continuation_survives_a_tool_but_not_the_end_of_the_turn() {
+        let owner = Arc::new(());
+        let state =
+            crate::llm::Continuation::new(&owner, vec![json!({"private":"only-this-turn"})]);
+        let p = FakeProvider::new(vec![
+            Some(vec![
+                call("c1", "echo", json!({"text":"reply"})),
+                Ok(LlmChunk::Continuation(state)),
+            ]),
+            Some(vec![text("Готово")]),
+            Some(vec![text("Дальше")]),
+        ]);
+        let (a, _, _) = agent(p.clone());
+        a.handle("x", CancellationToken::new()).await.unwrap();
+        assert!(p.requests.lock()[1].messages.iter().any(|m| m
+            .continuation
+            .as_ref()
+            .and_then(|c| c.for_owner(&owner))
+            .is_some()));
+        assert!(a.history().iter().all(|m| m.continuation.is_none()));
+        a.handle("y", CancellationToken::new()).await.unwrap();
+        assert!(p.requests.lock()[2]
+            .messages
+            .iter()
+            .all(|m| m.continuation.is_none()));
     }
 
     #[tokio::test]

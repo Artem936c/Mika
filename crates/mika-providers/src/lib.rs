@@ -9,6 +9,7 @@ pub mod live;
 pub mod mcp;
 pub mod metering;
 pub mod openai;
+pub mod reasoning;
 pub mod speech;
 pub mod sse;
 pub mod telegram;

@@ -1175,6 +1175,25 @@ impl ProviderKind {
     }
 }
 
+/// Which wire format the model catalogue advertised for effort control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningApi {
+    Responses,
+    Chat,
+    Router,
+    Anthropic,
+    Ollama,
+}
+
+/// Bound to a model: vision and background jobs may override the chat model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningSetting {
+    pub model: String,
+    pub effort: String,
+    pub api: ReasoningApi,
+}
+
 /// LLM provider. The key lives in the secret store, see `ProviderKind::secret_key`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1185,6 +1204,9 @@ pub struct LlmConfig {
     pub model: String,
     /// Model for questions about a screenshot; empty means `model`.
     pub vision_model: String,
+    /// Absent in older profiles and when the model chooses its own effort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningSetting>,
 }
 
 impl Default for LlmConfig {
@@ -1194,11 +1216,26 @@ impl Default for LlmConfig {
             base_url: String::new(),
             model: "gpt-4o-mini".into(),
             vision_model: String::new(),
+            reasoning: None,
         }
     }
 }
 
 impl LlmConfig {
+    pub fn active_reasoning(&self) -> Option<&ReasoningSetting> {
+        self.reasoning.as_ref().filter(|r| {
+            r.model == self.model.trim()
+                && matches!(
+                    (self.kind, r.api),
+                    (
+                        ProviderKind::Openai,
+                        ReasoningApi::Responses | ReasoningApi::Chat | ReasoningApi::Router
+                    ) | (ProviderKind::Anthropic, ReasoningApi::Anthropic)
+                        | (ProviderKind::Ollama, ReasoningApi::Ollama)
+                )
+        })
+    }
+
     pub fn effective_base_url(&self) -> String {
         let url = self.base_url.trim();
         let url = if url.is_empty() {
@@ -1374,6 +1411,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_is_optional_in_old_profiles_and_bound_to_the_chat_model() {
+        let mut llm: LlmConfig = toml::from_str("model = 'gpt-6-luna'").unwrap();
+        assert!(llm.active_reasoning().is_none());
+        llm.reasoning = Some(ReasoningSetting {
+            model: llm.model.clone(),
+            effort: "high".into(),
+            api: ReasoningApi::Responses,
+        });
+        let mut restored: LlmConfig = toml::from_str(&toml::to_string(&llm).unwrap()).unwrap();
+        assert_eq!(restored.active_reasoning(), llm.reasoning.as_ref());
+        restored.model = "vision-only".into();
+        assert!(restored.active_reasoning().is_none());
+        llm.kind = ProviderKind::Ollama;
+        assert!(llm.active_reasoning().is_none());
+    }
 
     #[test]
     fn an_empty_update_address_uses_the_current_build_channel() {

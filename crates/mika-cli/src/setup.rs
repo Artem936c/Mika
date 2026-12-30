@@ -112,6 +112,7 @@ pub fn run(args: &[String]) -> Option<Result<String, String>> {
                 (*url).to_string()
             };
             c.llm.model = (*model).to_string();
+            c.llm.reasoning = None;
             save(&c)?;
             Ok(format!(
                 "провайдер {} {} {}",

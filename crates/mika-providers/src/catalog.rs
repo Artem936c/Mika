@@ -57,6 +57,7 @@ pub struct ModelInfo {
     pub prices: Vec<Price>,
     /// The model takes tool calls: an agent needs that.
     pub tools: bool,
+    pub reasoning: crate::reasoning::ReasoningInfo,
     /// Prices per one unit, for counting what a call cost. Not for the settings pages.
     #[serde(skip)]
     pub unit: UnitPrices,
@@ -203,6 +204,7 @@ pub fn parse_models(v: &Value) -> Vec<ModelInfo> {
                 .unwrap_or(&id)
                 .to_string();
             Some(ModelInfo {
+                reasoning: crate::reasoning::parse(m),
                 description: m
                     .get("description")
                     .and_then(Value::as_str)
@@ -349,7 +351,7 @@ pub fn currency(base_url: &str) -> &'static str {
 }
 
 async fn get_json(url: &str, key: Option<&Secret>, anthropic: bool) -> Result<Value, String> {
-    let mut req = crate::common::client()
+    let mut req = crate::common::model_client()
         .get(url)
         .timeout(std::time::Duration::from_secs(30));
     if let Some(k) = key.filter(|k| !k.is_empty()) {
@@ -371,6 +373,35 @@ async fn get_json(url: &str, key: Option<&Secret>, anthropic: bool) -> Result<Va
     resp.json::<Value>()
         .await
         .map_err(|e| format!("непонятный ответ провайдера: {}", e.without_url()))
+}
+
+/// /api/show describes a local model without generating a completion.
+pub async fn ollama_reasoning(
+    base: &str,
+    key: Option<&Secret>,
+    model: &str,
+) -> Result<crate::reasoning::ReasoningInfo, String> {
+    let root = base.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let mut req = crate::common::model_client()
+        .post(format!("{root}/api/show"))
+        .timeout(std::time::Duration::from_secs(15))
+        .json(&serde_json::json!({"model":model}));
+    if let Some(key) = key.filter(|key| !key.is_empty()) {
+        req = req.bearer_auth(key.expose());
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|e| crate::redact(&e.without_url().to_string(), key))?;
+    if !response.status().is_success() {
+        return Err(format!("Ollama HTTP {}", response.status().as_u16()));
+    }
+    let model = response
+        .json::<Value>()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    Ok(crate::reasoning::ollama_show(&model))
 }
 
 /// The provider's model list. `base` is the API address without the trailing slash.

@@ -12,6 +12,28 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class MikaInput {
+    private delegate bool Visit(IntPtr w, IntPtr arg);
+    [DllImport("user32")] private static extern bool EnumWindows(Visit cb, IntPtr arg);
+    [DllImport("user32")] private static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+    [DllImport("user32")] private static extern bool IsWindowVisible(IntPtr w);
+    [DllImport("user32", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr w, StringBuilder text, int max);
+    public static IntPtr ForProcess(uint expected) {
+        IntPtr result = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr w, IntPtr arg) {
+            uint owner;
+            GetWindowThreadProcessId(w, out owner);
+            if (owner != expected || !IsWindowVisible(w)) return true;
+            Rect r;
+            if (!GetWindowRect(w, out r) || r.Right-r.Left<350 || r.Bottom-r.Top<250) return true;
+            StringBuilder name = new StringBuilder(64);
+            GetWindowText(w, name, name.Capacity);
+            string title = name.ToString();
+            if (title != "Mika" && title != "Мика" && title != "Mika Dev") return true;
+            result = w;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -38,7 +60,8 @@ function Find-WelcomeButton {
         Start-Sleep -Milliseconds 300
         $app.Refresh()
         if ($app.HasExited) { throw "Mika exited with $($app.ExitCode)" }
-        $hwnd = $app.MainWindowHandle
+        # WebView startup also creates small helper windows.
+        $hwnd = [MikaInput]::ForProcess($app.Id)
         if ($hwnd -eq [IntPtr]::Zero) { continue }
         $root = $elem::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $app.Id) { throw 'Unexpected window owner' }
@@ -59,7 +82,7 @@ function Find-WelcomeButton {
 
 function Test-MikaHit([MikaInput+Point]$Point) {
     $target = [MikaInput]::WindowFromPoint($Point)
-    return ($target -ne [IntPtr]::Zero -and [MikaInput]::GetAncestor($target, 2) -eq $app.MainWindowHandle)
+    return ($target -ne [IntPtr]::Zero -and [MikaInput]::GetAncestor($target, 2) -eq [MikaInput]::ForProcess($app.Id))
 }
 
 function Invoke-WelcomeClick([MikaInput+Point]$Point) {
@@ -70,7 +93,7 @@ function Invoke-WelcomeClick([MikaInput+Point]$Point) {
     }
     if ($Mode -eq 'pinned') {
         $rect = [MikaInput+Rect]::new()
-        if (![MikaInput]::GetWindowRect($app.MainWindowHandle, [ref]$rect)) { throw 'Missing island bounds' }
+        if (![MikaInput]::GetWindowRect([MikaInput]::ForProcess($app.Id), [ref]$rect)) { throw 'Missing island bounds' }
         $margin = [MikaInput+Point]@{ X = ($rect.Left + $rect.Right)/2; Y = $rect.Top + 3 }
         if ($interactive -and ![MikaInput]::SetCursorPos($margin.X, $margin.Y)) {
             throw 'Cannot move cursor outside the island'
@@ -82,14 +105,21 @@ function Invoke-WelcomeClick([MikaInput+Point]$Point) {
         if (![MikaInput]::SetCursorPos($Point.X, $Point.Y)) { throw 'Cannot move cursor to the button' }
     }
     Start-Sleep -Milliseconds 750
-    $style = [MikaInput]::GetWindowLong($app.MainWindowHandle, -20)
+    $style = [MikaInput]::GetWindowLong([MikaInput]::ForProcess($app.Id), -20)
     if (($style -band 0x20) -or !(Test-MikaHit $Point)) {
         throw ('Windows passed the click through Mika ({0}, style 0x{1:x})' -f $Mode,$style)
     }
     if ($interactive) {
+        $center = Find-WelcomeButton
+        if (!$center.Equals($Point)) {
+            $Point = $center
+            if (![MikaInput]::SetCursorPos($Point.X, $Point.Y)) { throw 'Button moved' }
+            Start-Sleep -Milliseconds 450
+        }
+        if (!(Test-MikaHit $Point)) { throw 'Window changed before the click' }
         if (![MikaInput]::GetCursorPos([ref]$cursor) -or !$cursor.Equals($Point)) { throw 'Cursor moved' }
         [MikaInput]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-        [MikaInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+        try { Start-Sleep -Milliseconds 80 } finally { [MikaInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero) }
         Write-Host "$Mode mouse click through Windows input"
     } else {
         # Non-interactive desktops deny cursor reads. Verify the actual target
@@ -98,7 +128,7 @@ function Invoke-WelcomeClick([MikaInput+Point]$Point) {
         $name = [Text.StringBuilder]::new(128)
         [void][MikaInput]::GetClassName($target, $name, $name.Capacity)
         if ($name.ToString() -ne 'Chrome_RenderWidgetHostHWND' -or
-            [MikaInput]::GetAncestor($target, 2) -ne $app.MainWindowHandle -or
+            [MikaInput]::GetAncestor($target, 2) -ne [MikaInput]::ForProcess($app.Id) -or
             ![MikaInput]::ScreenToClient($target, [ref]$Point)) { throw 'Unexpected WebView target' }
         $pos = ($Point.Y -shl 16) -bor ($Point.X -band 0xffff)
         foreach ($msg in 0x200,0x201,0x202) {

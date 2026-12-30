@@ -12,6 +12,7 @@
     baseUrl = '',
     kind = undefined,
     placeholder = '',
+    onpick,
   }: {
     value: string;
     purpose: Purpose;
@@ -20,6 +21,7 @@
     /** The LLM kind in the form being edited (only for the chat model). */
     kind?: string;
     placeholder?: string;
+    onpick?: () => void;
   } = $props();
 
   let open = $state(false);
@@ -73,6 +75,7 @@
   function pick(m: ModelInfo) {
     value = m.id;
     open = false;
+    onpick?.();
   }
 </script>
 
@@ -103,6 +106,7 @@
                     {#if m.prices.length}<span>{priceLine(m)}</span>{/if}
                     {#if m.context}<span>{contextLabel(m.context)}</span>{/if}
                     {#if m.tools}<span class="tag">{t('models.tools')}</span>{/if}
+                    {#if purpose === 'chat' && m.reasoning?.supported}<span class="tag">{t('reasoning.reasoningBadge')}</span>{/if}
                   </span>
                 </button>
               </li>
@@ -117,6 +121,9 @@
               <div class="chips">
                 {#if focus.context}<span>{t('models.context', { value: contextLabel(focus.context) })}</span>{/if}
                 {#if focus.tools}<span>{t('models.tools')}</span>{/if}
+                {#if purpose === 'chat' && focus.reasoning?.supported}
+                  <span>{t('reasoning.reasoningBadge')}{focus.reasoning.levels.length ? ' · ' + focus.reasoning.levels.join(', ') : ''}</span>
+                {/if}
                 {#if focus.inputs.length}<span>{t('models.in')}: {focus.inputs.map((x) => label('models.mod', x)).join(', ')}</span>{/if}
                 {#if focus.outputs.length}<span>{t('models.out')}: {focus.outputs.map((x) => label('models.mod', x)).join(', ')}</span>{/if}
               </div>

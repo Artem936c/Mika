@@ -1,8 +1,10 @@
 //! OpenAI-compatible `/chat/completions` with streaming. Also serves Ollama.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use mika_core::config::{ReasoningApi, ReasoningSetting};
 use mika_core::llm::{
     ChatMessage, LlmChunk, LlmError, LlmProvider, LlmRequest, LlmStream, Role, ToolCall,
 };
@@ -15,6 +17,8 @@ use crate::consent::{model_needs, Transfer};
 use crate::metering::{request_kind, StreamMeter};
 use crate::trace::RequestLog;
 use mika_core::disclosure::Disclosure;
+
+mod responses;
 
 /// What a provider said to `stream_options`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +79,8 @@ pub struct OpenAiProvider {
     key: Option<Secret>,
     http: reqwest::Client,
     disclosure: Disclosure,
+    reasoning: Option<ReasoningSetting>,
+    replay_owner: Arc<()>,
 }
 
 impl OpenAiProvider {
@@ -90,12 +96,68 @@ impl OpenAiProvider {
             key: api_key.filter(|k| !k.is_empty()),
             http: model_client(),
             disclosure: Disclosure::default(),
+            reasoning: None,
+            replay_owner: Arc::new(()),
         }
     }
 
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.into();
         self
+    }
+
+    pub fn with_reasoning(mut self, setting: Option<&ReasoningSetting>) -> Self {
+        self.reasoning = setting.filter(|s| s.model == self.model).cloned();
+        self
+    }
+
+    fn use_responses(&self, req: &LlmRequest) -> bool {
+        self.name == "openai"
+            && (self
+                .reasoning
+                .as_ref()
+                .is_some_and(|s| s.api == ReasoningApi::Responses)
+                || (!req.tools.is_empty()
+                    && crate::reasoning::official(&self.base_url)
+                    && crate::reasoning::tools_require_responses(&self.model)))
+    }
+
+    fn chat_body(&self, req: &LlmRequest) -> Value {
+        let mut body = request_body(&self.model, req);
+        for (index, message) in req.messages.iter().enumerate() {
+            if let Some(details) = message
+                .continuation
+                .as_ref()
+                .and_then(|c| c.for_owner(&self.replay_owner))
+            {
+                body["messages"][index]["reasoning_details"] = json!(details);
+            }
+        }
+        if self.name == "ollama" {
+            body.as_object_mut().unwrap().remove("reasoning_effort");
+        }
+        if let Some(reasoning) = &self.reasoning {
+            let effort = reasoning.effort.as_str();
+            match reasoning.api {
+                ReasoningApi::Router => {
+                    body.as_object_mut().unwrap().remove("reasoning_effort");
+                    body["reasoning"] = match effort {
+                        "off" | "on" => json!({"enabled":effort=="on"}),
+                        _ => json!({"effort":effort}),
+                    };
+                }
+                ReasoningApi::Chat => body["reasoning_effort"] = json!(effort),
+                ReasoningApi::Ollama => {
+                    body["reasoning_effort"] = json!(match effort {
+                        "off" => "none",
+                        "on" => "medium",
+                        other => other,
+                    })
+                }
+                _ => {}
+            }
+        }
+        body
     }
 }
 
@@ -140,6 +202,11 @@ pub fn request_body(model: &str, req: &LlmRequest) -> Value {
         "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),
     });
     if !req.tools.is_empty() {
+        // On Luna and Sol, Chat Completions rejects function tools with
+        // the model's default effort. Explicit OpenAI levels use Responses.
+        if crate::reasoning::chat_tools_need_none(model) {
+            body["reasoning_effort"] = json!("none");
+        }
         body["tools"] = req
             .tools
             .iter()
@@ -202,6 +269,9 @@ impl LlmProvider for OpenAiProvider {
         )
         .await
         .map_err(LlmError::NotConfigured)?;
+        if self.use_responses(&req) {
+            return self.responses_stream(req, permit).await;
+        }
         let post = |body: &Value| {
             let mut http = self
                 .http
@@ -216,7 +286,7 @@ impl LlmProvider for OpenAiProvider {
         // RouterAI and OpenRouter the cost (decision 0028). Asked for only
         // while paid calls are counted, and never a reason for a request to
         // fail: a refusal is tried once more without the field.
-        let mut body = request_body(&self.model, &req);
+        let mut body = self.chat_body(&req);
         // Written once, when the request is over, however it ends.
         let mut log = RequestLog::new(
             &self.name,
@@ -276,6 +346,21 @@ impl LlmProvider for OpenAiProvider {
         log.answered(resp.status().as_u16());
 
         let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
+        let owner = self.replay_owner.clone();
+        let mut details = Vec::<Value>::new();
+        let mut details_bytes = 0usize;
+        let finish_calls = move |calls: &mut BTreeMap<u64, PendingCall>,
+                                 details: &mut Vec<Value>,
+                                 out: &mut Vec<LlmChunk>| {
+            let replay = !calls.is_empty() && !details.is_empty();
+            flush(calls, out);
+            if replay {
+                out.push(LlmChunk::Continuation(mika_core::llm::Continuation::new(
+                    &owner,
+                    std::mem::take(details),
+                )));
+            }
+        };
         // Counts the request once, when the stream is over or dropped. Ollama
         // takes no money on this computer or in the home network; at a public
         // address it may be a paid service, and is counted as any other.
@@ -289,7 +374,7 @@ impl LlmProvider for OpenAiProvider {
             log,
             move |ev, out, log| {
                 if ev.data.trim() == "[DONE]" {
-                    flush(&mut calls, out);
+                    finish_calls(&mut calls, &mut details, out);
                     return Ok(Step::Finished);
                 }
                 let v: Value = serde_json::from_str(&ev.data).map_err(|e| LlmError::BadJson {
@@ -310,6 +395,17 @@ impl LlmProvider for OpenAiProvider {
                     return Ok(Step::Continue);
                 };
                 let delta = &choice["delta"];
+                // OpenRouter requires the original blocks, in order, with
+                // the function result. Do not turn these into visible text.
+                if let Some(blocks) = delta["reasoning_details"].as_array() {
+                    details_bytes = details_bytes.saturating_add(ev.data.len());
+                    if details_bytes > 4 * 1024 * 1024 {
+                        return Err(LlmError::Protocol(
+                            "слишком большой контекст функций".into(),
+                        ));
+                    }
+                    details.extend_from_slice(blocks);
+                }
                 if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
                     out.push(LlmChunk::Text(text.to_string()));
                 }
@@ -330,7 +426,7 @@ impl LlmProvider for OpenAiProvider {
                 }
                 if let Some(reason) = choice["finish_reason"].as_str() {
                     log.stop(reason);
-                    flush(&mut calls, out);
+                    finish_calls(&mut calls, &mut details, out);
                 }
                 Ok(Step::Continue)
             },
@@ -342,6 +438,30 @@ impl LlmProvider for OpenAiProvider {
 mod tests {
     use super::*;
     use mika_core::llm::ToolSpec;
+
+    #[test]
+    fn luna_chat_turns_with_tools_disable_the_conflicting_default_effort() {
+        let mut req = LlmRequest {
+            messages: vec![ChatMessage::user("Привет")],
+            tools: vec![ToolSpec {
+                name: "clock".into(),
+                description: "Current time".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            }],
+        };
+        for model in ["gpt-6-luna", "gpt-6-sol"] {
+            let body = request_body(model, &req);
+            assert_eq!(body["reasoning_effort"], "none");
+            assert_eq!(body["tools"][0]["function"]["name"], "clock");
+        }
+        for other in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-4o-mini", "local-luna"] {
+            assert!(request_body(other, &req).get("reasoning_effort").is_none());
+        }
+        req.tools.clear();
+        assert!(request_body("gpt-6-luna", &req)
+            .get("reasoning_effort")
+            .is_none());
+    }
 
     #[test]
     fn request_body_encodes_tool_calls_and_results() {

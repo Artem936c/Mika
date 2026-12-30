@@ -1,5 +1,6 @@
 <script lang="ts">
   import ModelPicker from './ModelPicker.svelte';
+  import ReasoningPicker from './ReasoningPicker.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
   import Icon from '../Icon.svelte';
@@ -14,6 +15,7 @@
     default_base_url: string;
     model: string;
     has_key: boolean;
+    reasoning_effort?: string | null;
   }
 
   const KINDS: { id: Kind; url: string }[] = [
@@ -31,11 +33,30 @@
   let status = $state('');
   let statusKind = $state<'ok' | 'bad' | ''>('');
   let saving = $state(false);
+  let effortOwner = $state('');
+  let effort = $state('');
+  let checkingReasoning = $state(false);
+  let picked = $state(0);
   /** Milliseconds to the first chunk from the last check. */
   let latency = $state<number | null>(null);
 
   const placeholderUrl = $derived(KINDS.find((k) => k.id === kind)?.url ?? '');
   const needKey = $derived(!hasKey && kind !== 'ollama');
+  const identity = $derived(JSON.stringify([kind, (baseUrl.trim() || placeholderUrl).replace(/\/+$/, ''), model.trim()]));
+  const selectedEffort = $derived(effortOwner === identity ? effort : '');
+
+  function setEffort(next: string) {
+    effortOwner = identity;
+    effort = next;
+    latency = null;
+    status = '';
+  }
+
+  $effect(() => {
+    void identity;
+    latency = null;
+    status = '';
+  });
 
   onMount(async () => {
     const s = await invoke<LlmSettings>('get_llm_settings');
@@ -43,6 +64,7 @@
     baseUrl = s.base_url;
     model = s.model;
     hasKey = s.has_key;
+    setEffort(s.reasoning_effort ?? '');
   });
 
   function fail(e: unknown) {
@@ -54,7 +76,7 @@
     saving = true;
     latency = null;
     try {
-      await invoke('save_llm_settings', { kind, baseUrl, model, apiKey: key ? key : null });
+      await invoke('save_llm_settings', { kind, baseUrl, model, apiKey: key ? key : null, reasoningEffort: selectedEffort || null });
       if (key) hasKey = true;
       key = '';
       return true;
@@ -75,7 +97,7 @@
 
   async function forgetKey() {
     try {
-      await invoke('save_llm_settings', { kind, baseUrl, model, apiKey: '' });
+      await invoke('save_llm_settings', { kind, baseUrl, model, apiKey: '', reasoningEffort: selectedEffort || null });
       hasKey = false;
       latency = null;
       status = t('providers.forgot');
@@ -127,8 +149,12 @@
   </label>
   <div class="lab">
     <span class="lbl">{t('providers.model')}</span>
-    <ModelPicker bind:value={model} purpose="chat" {baseUrl} {kind} placeholder="gpt-4o-mini" />
+    <ModelPicker bind:value={model} purpose="chat" {baseUrl} {kind} placeholder="gpt-4o-mini" onpick={() => picked++} />
   </div>
+  {#if model.trim()}
+    <ReasoningPicker {kind} {model} {baseUrl} {picked} apiKey={key} value={selectedEffort}
+      onchange={setEffort} bind:busy={checkingReasoning} />
+  {/if}
   <label>
     <span class="lbl">{t('providers.key')}</span>
     <input
@@ -141,8 +167,8 @@
   </label>
   <p class="hint">{t('providers.key_hint')}</p>
   <div class="row">
-    <button class="bt pri" onclick={onsave} disabled={saving}>{t('providers.save')}</button>
-    <button class="bt" onclick={check} disabled={saving}>{t('providers.check')}</button>
+    <button class="bt pri" onclick={onsave} disabled={saving || checkingReasoning}>{t('providers.save')}</button>
+    <button class="bt" onclick={check} disabled={saving || checkingReasoning}>{t('providers.check')}</button>
     {#if hasKey}<button class="bt no" onclick={forgetKey}>{t('providers.forget')}</button>{/if}
     {#if status}<span class="status {statusKind}">{status}</span>{/if}
   </div>

@@ -454,6 +454,8 @@ impl DocumentReply {
             let size = match &chunk {
                 LlmChunk::Text(t) => t.chars().count(),
                 LlmChunk::ToolCall(c) => c.id.len() + c.name.len() + c.arguments.to_string().len(),
+                // Opaque replay data is bounded by the adapter and never rendered.
+                LlmChunk::Continuation(_) => 0,
             };
             total = total.saturating_add(size.max(1));
             if total > max {

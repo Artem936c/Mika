@@ -291,6 +291,7 @@ pub struct LlmSettingsView {
     default_base_url: &'static str,
     model: String,
     has_key: bool,
+    reasoning_effort: Option<String>,
 }
 
 #[tauri::command]
@@ -298,6 +299,7 @@ pub fn get_llm_settings(ctx: CtxState<'_>) -> LlmSettingsView {
     let llm = ctx.config.lock().llm.clone();
     let has_key = matches!(ctx.secrets.get(&llm.kind.secret_key()), Ok(Some(_)));
     LlmSettingsView {
+        reasoning_effort: llm.active_reasoning().map(|s| s.effort.clone()),
         kind: llm.kind,
         default_base_url: llm.kind.default_base_url(),
         base_url: llm.base_url,
@@ -314,7 +316,15 @@ pub fn save_llm_settings(
     base_url: String,
     model: String,
     api_key: Option<String>,
+    reasoning_effort: Option<String>,
 ) -> Result<(), String> {
+    let reasoning = crate::catalog::selected_effort(
+        &ctx.config.lock().llm,
+        kind,
+        &base_url,
+        &model,
+        reasoning_effort,
+    )?;
     if let Some(key) = api_key {
         ctx.secrets
             .set(
@@ -328,6 +338,7 @@ pub fn save_llm_settings(
         cfg.llm.kind = kind;
         cfg.llm.base_url = base_url.trim().to_string();
         cfg.llm.model = model.trim().to_string();
+        cfg.llm.reasoning = reasoning;
     }
     ctx.save_config()?;
     ctx.reload_provider();

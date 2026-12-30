@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use mika_core::config::{LlmConfig, ProviderKind};
 use mika_core::disclosure::{Disclosure, Source};
-use mika_core::llm::{ChatMessage, LlmError, LlmProvider, LlmRequest};
+use mika_core::llm::{ChatMessage, LlmError, LlmProvider, LlmRequest, ToolSpec};
 use mika_core::secrets::{Secret, SecretStore};
 
 use crate::anthropic::AnthropicProvider;
@@ -46,18 +46,24 @@ pub fn build_provider_with(
         return Err(LlmError::NotConfigured("не указана модель".into()));
     }
     let model = cfg.model.trim().to_string();
+    let reasoning = cfg.active_reasoning();
     Ok(match cfg.kind {
-        ProviderKind::Openai => {
-            Arc::new(OpenAiProvider::new(url, model, key).with_disclosure(access))
-        }
+        ProviderKind::Openai => Arc::new(
+            OpenAiProvider::new(url, model, key)
+                .with_reasoning(reasoning)
+                .with_disclosure(access),
+        ),
         ProviderKind::Ollama => Arc::new(
             OpenAiProvider::new(url, model, key)
+                .with_reasoning(reasoning)
                 .with_disclosure(access)
                 .named("ollama"),
         ),
-        ProviderKind::Anthropic => {
-            Arc::new(AnthropicProvider::new(url, model, key).with_disclosure(access))
-        }
+        ProviderKind::Anthropic => Arc::new(
+            AnthropicProvider::new(url, model, key)
+                .with_effort(reasoning.map(|r| r.effort.as_str()))
+                .with_disclosure(access),
+        ),
     })
 }
 
@@ -104,7 +110,13 @@ pub async fn probe(provider: &dyn LlmProvider) -> Result<Duration, LlmError> {
     let mut stream = provider
         .stream(LlmRequest {
             messages: vec![ChatMessage::user("Ответь одним словом: ок").from_source(Source::Test)],
-            tools: Vec::new(),
+            // Exercise the same function-calling protocol as chat without
+            // sending real tools, history or executing any returned call.
+            tools: vec![ToolSpec {
+                name: "connection_check".into(),
+                description: "A connection test. Reply with text only.".into(),
+                parameters: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            }],
         })
         .await?;
     match stream.next().await {
