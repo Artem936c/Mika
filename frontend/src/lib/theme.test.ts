@@ -34,6 +34,10 @@ describe('themes', () => {
       expect(luminance(p['--panel']), id).toBeLessThan(0.02);
       expect(contrast(p['--ink'], p['--panel']), id).toBeGreaterThan(12);
       expect(contrast(p['--mute'], p['--panel']), id).toBeGreaterThanOrEqual(MIN_ACCENT_CONTRAST);
+      // Form labels, TinyASR status and help text are small but informative.
+      for (const surface of ['--panel', '--raised', '--raised-v'] as const) {
+        expect(contrast(p['--dim'], p[surface]), `${id} on ${surface}`).toBeGreaterThanOrEqual(4.5);
+      }
       expect(contrast(p['--v'], p['--panel']), id).toBeGreaterThanOrEqual(MIN_ACCENT_CONTRAST);
       // The text of a button sits on the accent; violet keeps its look of 2.9.
       expect(contrast(p['--on-v'], p['--v']), id).toBeGreaterThanOrEqual(2.8);
