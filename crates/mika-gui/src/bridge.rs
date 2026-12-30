@@ -480,6 +480,16 @@ pub fn set_cloud_access(
     Ok(ctx.disclosure().status())
 }
 
+fn probe_message(error: mika_core::llm::LlmError) -> String {
+    use mika_core::llm::LlmError;
+    match error {
+        LlmError::Http { status, .. } => mika_providers::catalog::service_error(status),
+        LlmError::Network(_) => tr("providers.network_error"),
+        LlmError::Protocol(_) | LlmError::BadJson { .. } => tr("providers.protocol_error"),
+        other => other.to_string(),
+    }
+}
+
 /// Probe a temporary configuration. The saved provider is never reloaded.
 #[tauri::command]
 pub async fn test_provider(
@@ -514,7 +524,7 @@ pub async fn test_provider(
     mika_providers::probe(provider.as_ref())
         .await
         .map(|d| d.as_millis() as u64)
-        .map_err(|e| e.to_string())
+        .map_err(probe_message)
 }
 
 #[derive(serde::Serialize)]
@@ -799,6 +809,24 @@ pub fn wipe_all_data(app: AppHandle, ctx: CtxState<'_>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_check_has_actionable_errors_without_remote_payloads() {
+        use mika_core::llm::LlmError;
+        for status in [400, 401, 403, 404, 422, 429, 503, 418] {
+            let remote = LlmError::Http {
+                status,
+                body: "private-response-body".into(),
+            };
+            let message = probe_message(remote);
+            assert!(message.contains(&status.to_string()));
+            assert!(!message.contains("private-response-body"));
+            assert!(!message.contains("providers."));
+        }
+        let issue = probe_message(LlmError::Network("private-url".into()));
+        assert!(!issue.contains("private-url"));
+        assert!(!issue.contains("providers."));
+    }
 
     #[test]
     fn provider_probe_keeps_the_working_configuration_and_key() {

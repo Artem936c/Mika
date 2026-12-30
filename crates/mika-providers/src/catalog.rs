@@ -350,6 +350,21 @@ pub fn currency(base_url: &str) -> &'static str {
     mika_core::costs::currency_sign(mika_core::costs::currency_code(base_url))
 }
 
+/// A short, actionable settings error. Response bodies can include tokens,
+/// HTML pages or partial JSON and are never needed to identify an HTTP status.
+pub fn service_error(status: u16) -> String {
+    let message = match status {
+        400 | 422 => "providers.request_error",
+        401 => "providers.auth_error",
+        403 => "providers.access_error",
+        404 => "providers.not_found",
+        429 => "providers.rate_error",
+        500..=599 => "providers.server_error",
+        _ => "providers.http_error",
+    };
+    mika_core::i18n::tr_args(message, &[("code", &status.to_string())])
+}
+
 async fn get_json(url: &str, key: Option<&Secret>, anthropic: bool) -> Result<Value, String> {
     let mut req = crate::common::model_client()
         .get(url)
@@ -368,7 +383,7 @@ async fn get_json(url: &str, key: Option<&Secret>, anthropic: bool) -> Result<Va
         .map_err(|e| crate::redact(&e.without_url().to_string(), key))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("провайдер ответил {}", status.as_u16()));
+        return Err(service_error(status.as_u16()));
     }
     resp.json::<Value>()
         .await
@@ -395,7 +410,7 @@ pub async fn ollama_reasoning(
         .await
         .map_err(|e| crate::redact(&e.without_url().to_string(), key))?;
     if !response.status().is_success() {
-        return Err(format!("Ollama HTTP {}", response.status().as_u16()));
+        return Err(service_error(response.status().as_u16()));
     }
     let model = response
         .json::<Value>()
@@ -418,7 +433,7 @@ pub async fn fetch_models(
     let v = get_json(&url, key, anthropic).await?;
     let models = parse_models(&v);
     if models.is_empty() {
-        return Err("провайдер не отдал список моделей".into());
+        return Err(mika_core::i18n::tr("providers.empty_catalog"));
     }
     Ok(models)
 }

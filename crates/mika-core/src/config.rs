@@ -1444,7 +1444,17 @@ impl Config {
         slot: Option<&str>,
         replacement: Option<&crate::secrets::Secret>,
     ) -> Result<(), String> {
-        let save = || self.save(path).map_err(|e| e.to_string());
+        let save = || {
+            self.save(path).map_err(|error| {
+                let key = match error {
+                    ConfigError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        "providers.write_denied"
+                    }
+                    _ => "providers.write_error",
+                };
+                crate::i18n::tr(key)
+            })
+        };
         let Some(key) = replacement else {
             return save();
         };
