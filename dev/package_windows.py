@@ -196,6 +196,8 @@ def main():
     version = config["version"]
     if config["productName"] != "Mika Dev" or not re.fullmatch(r"\d+\.\d+\.\d+-(?:dev|rc)\.\d+", version):
         raise ValueError("This script packages Mika Dev test builds only")
+    if "-rc." in version and not args.tinyasr:
+        parser.error("Release candidates require --tinyasr with the bundled offline recognizer")
     exe = (args.release / "mika-gui.exe").read_bytes()
     dependencies = imports(exe)
     count = check_assets(exe, ROOT / "frontend/dist", (ROOT / "frontend/src/assets/voice/mika-intro.mp3").read_bytes())

@@ -15,8 +15,10 @@ git -c core.autocrlf=false clone --filter=blob:none --no-checkout https://github
 git -C target/tinyasr-src config core.autocrlf false
 git -C target/tinyasr-src sparse-checkout set --no-cone /Cargo.toml /README.md /LICENSE /LICENSE-EXCEPTION.md /src/ /models/en-ru-uk.tzf.gz /models/silero_vad.onnx.gz
 git -C target/tinyasr-src checkout --detach 8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0
-python dev/tinyasr/build.py target/tinyasr-src target/release/tinyasr
-python dev/tinyasr/test_engine.py target/release/tinyasr/tinyasr.exe frontend/src/assets/voice/mika-intro.mp3
+python dev/tinyasr/build.py target/tinyasr-src target/tinyasr
+python dev/tinyasr/test_engine.py target/tinyasr/tinyasr.exe frontend/src/assets/voice/mika-intro.mp3
 ```
 
-Для последней проверки нужен FFmpeg. Проверка выполняется локально на согласованном примере, отдельно от сборки. Утилита работает из своей папки. Перемещайте папку целиком.
+Для последней проверки нужен FFmpeg в PATH или полный путь к нему в переменной `FFMPEG`. Проверка выполняется локально на согласованном примере. Утилита работает из своей папки. Перемещайте папку целиком.
+
+Перед сборкой Мики запишите SHA-256 файла `target/tinyasr/tinyasr.exe` в переменную окружения `MIKA_TINYASR_SHA256`. В PowerShell это `$env:MIKA_TINYASR_SHA256 = (Get-FileHash target/tinyasr/tinyasr.exe).Hash.ToLowerInvariant()`. Передайте Tauri параметр `--config tauri.tinyasr.conf.json` из `crates/mika-gui`, а скрипту `dev/package_windows.py` из корня проекта — `--tinyasr target/tinyasr`. Эти шаги и проверку обеих копий выполняет задание `candidate` в GitHub Actions. Декодер для тестового MP3 в поставку не входит.

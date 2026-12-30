@@ -4,13 +4,48 @@ from pathlib import Path
 import struct
 import tempfile
 from unittest import TestCase
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import package_windows as pkg
+import verify_nsis
 from verify_nsis import verify
 
 
 class InstallerTest(TestCase):
+    def test_candidate_needs_the_same_bound_offline_kit_in_both_copies(self):
+        exe = image(subsystem=3)
+        digest = sha256(exe).hexdigest().encode()
+        models = {"en-ru-uk.tzf": b"speech", "silero_vad.onnx": b"vad"}
+        contents = {
+            "tinyasr.exe": exe, **models, "LICENSE": b"license", "LICENSE-EXCEPTION.md": b"extra",
+            "source/upstream/src/lib.rs": b"lib", "source/build.py": b"build", "source/main.rs": b"main",
+        }
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            "tinyasr.build.MODELS", {k: ("", sha256(v).hexdigest()) for k, v in models.items()}
+        ):
+            apps = [Path(folder) / variant / "mika-gui.exe" for variant in ("portable", "installed")]
+            for app in apps:
+                kit = app.parent / "tinyasr"
+                for name, data in contents.items():
+                    (kit / name).parent.mkdir(parents=True, exist_ok=True)
+                    (kit / name).write_bytes(data)
+                (kit / "SHA256SUMS.txt").write_text(
+                    "".join(f"{sha256(data).hexdigest()}  {name}\n" for name, data in contents.items())
+                )
+                app.write_bytes(b"MZ" + digest)
+            verify_nsis.verify_tinyasr(*apps)
+            apps[1].write_bytes(b"MZ")
+            with self.assertRaisesRegex(ValueError, "unbound"):
+                verify_nsis.verify_tinyasr(*apps)
+            apps[1].write_bytes(b"MZ" + digest)
+            (kit / "en-ru-uk.tzf").write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                verify_nsis.verify_tinyasr(*apps)
+            (kit / "SHA256SUMS.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                verify_nsis.verify_tinyasr(*apps)
+
     def test_only_the_nsis_marker_can_change(self):
         raw = b"MZ__TAURI_BUNDLE_TYPE_VAR_UNKpayload"
         installed = b"MZ__TAURI_BUNDLE_TYPE_VAR_NSSpayload"

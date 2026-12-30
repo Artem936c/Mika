@@ -2316,7 +2316,7 @@ export async function install(scenario: string) {
             follow_up: true,
             local_recognition: false,
             tiny_asr: false,
-            tiny_installed: true,
+            tiny_installed: !params.has('missingTiny'),
             continuous: false,
             spellings,
             quick: !params.has('noquick'),

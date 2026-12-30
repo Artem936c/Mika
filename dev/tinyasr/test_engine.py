@@ -1,5 +1,6 @@
 """Offline test of a standalone recognizer with no accounts or microphone."""
 import io
+import os
 import re
 import subprocess
 import sys
@@ -33,7 +34,7 @@ def exercise(exe, sample):
     assert not invoke(wav(bytes(32000)))[0]
     correct = "привет я мика и меня сильно прокачали".split()
     for speed in [1, 0.9, 1.1]:
-        pcm = subprocess.check_output(['ffmpeg','-v','error','-i',str(sample),'-af',f'atempo={speed}',
+        pcm = subprocess.check_output([os.environ.get('FFMPEG', 'ffmpeg'),'-v','error','-i',str(sample),'-af',f'atempo={speed}',
                                      '-ac','1','-ar','16000','-f','s16le','-'])
         text, ms = invoke(wav(pcm))
         print(f"{speed}x · {ms} ms · {text}")

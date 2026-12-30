@@ -103,14 +103,19 @@
   let written = $state('');
   let saving = $state(false);
   const engine = $derived(s?.tiny_asr ? 'tinyasr' : s?.local_recognition ? 'vosk' : 'auto');
-  const canHear = $derived(s && (engine === 'tinyasr' ? s.tiny_installed : engine === 'vosk' ? s.vosk_installed :
+  // Match TinyASR's locale handling without overwriting an existing provider language.
+  const tinyLanguage = $derived((s?.stt_language.trim() || 'ru').split(/[-_]/)[0].toLowerCase());
+  const tinySupported = $derived(['ru', 'en', 'uk'].includes(tinyLanguage));
+  const canHear = $derived(s && (engine === 'tinyasr' ? s.tiny_installed && tinySupported : engine === 'vosk' ? s.vosk_installed :
     (s.tiny_installed || s.vosk_installed || !!s.stt_model.trim())));
-  async function setConversation(continuous: boolean, next: string) {
+  async function setConversation(continuous: boolean, next: string, language: string | null = null) {
     if (!s) return;
     try {
       const localRecognition = next !== 'auto', tinyAsr = next === 'tinyasr';
-      await invoke('set_conversation', { continuous, localRecognition, tinyAsr });
+      await invoke('set_conversation', { continuous, localRecognition, tinyAsr, tinyLanguage: language });
       s.tiny_asr = tinyAsr;
+      if (language) s.stt_language = language;
+      heard = '';
       s.continuous = continuous;
       s.local_recognition = localRecognition;
       if (continuous) s.follow_up = true;
@@ -395,7 +400,7 @@
       invoke('test_microphone').catch(() => {});
       return;
     }
-    if (!(await saveSpeech())) return;
+    if (engine !== 'tinyasr' && !(await saveSpeech())) return;
     note = '';
     heard = '';
     listening = true;
@@ -409,6 +414,12 @@
     }
   }
 </script>
+
+{#snippet micTest()}
+  <button class="bt" data-mic-test onclick={testMic} disabled={!s?.microphone_enabled || !canHear}>
+    {t(listening ? 'voice.mic_stop' : 'voice.mic_test')}
+  </button>
+{/snippet}
 
 {#if s}
   <VoiceSample disabled={listening} />
@@ -531,10 +542,27 @@
       </select>
     </label>
     <p class={canHear || engine === 'auto' ? 'hint' : 'warn'} data-engine-state aria-live="polite">
-      {#if engine === 'tinyasr'}{s.tiny_installed ? t('voice.tiny_info') : t('voice.tiny_missing')}
+      {#if engine === 'tinyasr'}{!s.tiny_installed ? t('voice.tiny_missing') : !tinySupported ? t('voice.tiny_select') : t('voice.tiny_info')}
       {:else if engine === 'vosk'}{s.vosk_installed ? t('voice.local_only_sub') : t('voice.local_needs')}
       {:else}{t('voice.auto_info')}{/if}
     </p>
+    {#if engine === 'tinyasr'}
+      <div class="acts tiny-controls">
+        <label>
+          <span class="lbl">{t('voice.stt_language')}</span>
+          <select class="fld" data-tiny-language value={tinyLanguage} disabled={listening}
+            onchange={(e) => s && setConversation(s.continuous, engine, e.currentTarget.value)}>
+            {#if !tinySupported}<option disabled value={tinyLanguage}>{s.stt_language}</option>{/if}
+            <option value="ru">{t('voice.tiny_ru')}</option>
+            <option value="en">{t('voice.tiny_en')}</option>
+            <option value="uk">{t('voice.tiny_uk')}</option>
+          </select>
+        </label>
+        {@render micTest()}
+      </div>
+      {#if s.tiny_installed && !s.microphone_enabled}<p class="hint">{t('voice.tiny_mic')}</p>{/if}
+      {#if heard}<p class="heard">{t('voice.heard', { text: heard })}</p>{/if}
+    {/if}
     <p class="hint">{t('voice.preview_sub')}</p>
     <div class="lbl top">{t('voice.lexicon')}</div>
     <p class="hint">{t('voice.lexicon_sub')}</p>
@@ -583,14 +611,16 @@
       <button class="bt" onclick={installVosk}>{t('voice.vosk_get')}</button>
     </div>
   {/if}
-  <div class="lab">
-    <span class="lbl">{t('voice.stt_model')}</span>
-    <ModelPicker bind:value={s.stt_model} purpose="stt" baseUrl={s.speech_base_url} placeholder="qwen/qwen3-asr-0.6b" />
-  </div>
-  <label>
-    <span class="lbl">{t('voice.stt_language')}</span>
-    <input class="fld short" bind:value={s.stt_language} maxlength="8" placeholder="ru" spellcheck="false" />
-  </label>
+  {#if engine !== 'tinyasr'}
+    <div class="lab">
+      <span class="lbl">{t('voice.stt_model')}</span>
+      <ModelPicker bind:value={s.stt_model} purpose="stt" baseUrl={s.speech_base_url} placeholder="qwen/qwen3-asr-0.6b" />
+    </div>
+    <label>
+      <span class="lbl">{t('voice.stt_language')}</span>
+      <input class="fld short" bind:value={s.stt_language} maxlength="8" placeholder="ru" spellcheck="false" />
+    </label>
+  {/if}
 
   <div class="lbl sect">{t('voice.provider')}</div>
   <label>
@@ -603,16 +633,16 @@
   </label>
   <div class="acts">
     <button class="bt pri" onclick={saveSpeech}>{t('providers.save')}</button>
-    <button class="bt" onclick={testMic} disabled={!s.microphone_enabled || !canHear}>
-      {t(listening ? 'voice.mic_stop' : 'voice.mic_test')}
-    </button>
+    {#if engine !== 'tinyasr'}{@render micTest()}{/if}
   </div>
-  {#if heard}<p class="heard">{t('voice.heard', { text: heard })}</p>{/if}
+  {#if heard && engine !== 'tinyasr'}<p class="heard">{t('voice.heard', { text: heard })}</p>{/if}
 {/if}
 {#if note}<p class="note {noteKind}">{note}</p>{/if}
 
 <style>
   .conversation-settings { display: grid; gap: 9px; min-width: 0; }
+  .acts.tiny-controls { align-items: end; flex-wrap: wrap; }
+  .tiny-controls label { flex: 1 1 180px; }
   .terms { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
   .terms label { flex: 1 1 120px; min-width: 0; }
   .terms input { width: 100%; min-width: 0; }

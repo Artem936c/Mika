@@ -1487,7 +1487,14 @@ pub fn set_conversation(
     continuous: bool,
     local_recognition: bool,
     tiny_asr: bool,
+    tiny_language: Option<String>,
 ) -> Result<(), String> {
+    if tiny_language
+        .as_deref()
+        .is_some_and(|code| !tiny_asr || !matches!(code, "ru" | "en" | "uk"))
+    {
+        return Err(crate::strings::tr("voice.tiny_select"));
+    }
     ctx.end_voice_dialog();
     ctx.cancel_listening();
     {
@@ -1495,9 +1502,16 @@ pub fn set_conversation(
         settings.voice.continuous = continuous;
         settings.voice.local_recognition = local_recognition || tiny_asr;
         settings.voice.tiny_asr = tiny_asr;
+        if let Some(code) = &tiny_language {
+            settings.voice.stt_language.clone_from(code);
+        }
         settings.voice.follow_up |= continuous;
     }
-    ctx.save_config()
+    ctx.save_config()?;
+    if tiny_language.is_some() {
+        crate::lang::pick_voice(&ctx);
+    }
+    Ok(())
 }
 
 #[tauri::command]

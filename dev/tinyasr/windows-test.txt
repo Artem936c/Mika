@@ -1,0 +1,2 @@
+# Windows x64 decoder for the existing MP3 test fixture. Never shipped with Mika.
+imageio-ffmpeg==0.6.0 --hash=sha256:02fa47c83703c37df6bfe4896aab339013f62bf02c5ebf2dce6da56af04ffc0a

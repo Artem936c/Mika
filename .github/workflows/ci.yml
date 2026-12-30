@@ -53,12 +53,27 @@ jobs:
       - run: npm --prefix frontend ci
       - run: npm --prefix frontend run build
       - run: rustup toolchain install stable --profile minimal
+      - name: Build and pin the offline TinyASR recognizer
+        shell: pwsh
+        run: |
+          # Preserve upstream LF bytes. build.py verifies all sources and both models before invoking rustc.
+          $src = 'target/tinyasr-src'
+          git -c core.autocrlf=false clone --filter=blob:none --no-checkout https://github.com/dkaraush/tinyasr.git $src
+          if ($LASTEXITCODE) { throw 'TinyASR clone failed' }
+          git -C $src config core.autocrlf false
+          git -C $src sparse-checkout set --no-cone /Cargo.toml /README.md /LICENSE /LICENSE-EXCEPTION.md /src/ /models/en-ru-uk.tzf.gz /models/silero_vad.onnx.gz
+          if ($LASTEXITCODE) { throw 'TinyASR sparse checkout failed' }
+          git -C $src checkout --detach 8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0
+          if ($LASTEXITCODE) { throw 'TinyASR revision unavailable' }
+          python -B dev/tinyasr/build.py $src target/tinyasr
+          if ($LASTEXITCODE) { throw 'TinyASR build failed' }
+          "MIKA_TINYASR_SHA256=$((Get-FileHash target/tinyasr/tinyasr.exe).Hash.ToLowerInvariant())" >> $env:GITHUB_ENV
       - name: Build Windows x64 installer
         working-directory: crates/mika-gui
-        run: npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis -- --locked
+        run: npx --yes @tauri-apps/cli@2.13.1 build --config tauri.tinyasr.conf.json --bundles nsis -- --locked
       - name: Verify embedded frontend
         run: node dev/embedded.cjs target/release target/release/mika-gui.exe
-      - run: python -B dev/package_windows.py target/release
+      - run: python -B dev/package_windows.py target/release --tinyasr target/tinyasr
       - name: Collect installer, ZIP and checksums
         shell: pwsh
         run: |
@@ -74,6 +89,9 @@ jobs:
           } | Set-Content -Encoding utf8NoBOM out/SHA256SUMS.txt
           Get-Content out/SHA256SUMS.txt
           Get-FileHash out/SHA256SUMS.txt | Format-List
+      - name: Prepare the test audio decoder outside the release
+        run: |
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r dev/tinyasr/windows-test.txt --target target/fftools
       - name: Test the installer and portable copy on the disposable Windows runner
         timeout-minutes: 5
         shell: pwsh
@@ -91,13 +109,18 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "Installer exit $($install.ExitCode)" }
           python -B dev/verify_nsis.py "$portable/mika-gui.exe" "$folder/mika-gui.exe"
           if ($LASTEXITCODE) { throw 'Installed payload mismatch' }
+          $env:FFMPEG = (Get-Item target/fftools/imageio_ffmpeg/binaries/*.exe).FullName
+          foreach ($copy in @($folder, $portable)) {
+            python -B dev/tinyasr/test_engine.py "$copy/tinyasr/tinyasr.exe" frontend/src/assets/voice/mika-intro.mp3
+            if ($LASTEXITCODE) { throw "Offline speech test failed in $copy" }
+          }
           if ((Get-FileHash "$folder/licenses/Mika.txt").Hash -ne (Get-FileHash LICENSE).Hash) { throw 'License mismatch' }
           pwsh -NoProfile -NonInteractive -File dev/verify_window.ps1 -Exe "$folder/mika-gui.exe" -Mode window
           if ($LASTEXITCODE) { throw 'Installed window input test failed' }
           pwsh -NoProfile -NonInteractive -File dev/verify_window.ps1 -Exe "$portable/mika-gui.exe" -Mode pinned
           if ($LASTEXITCODE) { throw 'Portable island input test failed' }
           $uninstall = Start-Process -FilePath "$folder/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$folder/mika-gui.exe")) { throw 'Uninstall failed' }
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$folder/mika-gui.exe") -or (Test-Path "$folder/tinyasr")) { throw 'Uninstall failed' }
           Write-Host 'Installation, binary comparison, license and uninstall passed'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
