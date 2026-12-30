@@ -149,6 +149,27 @@ fn go_telemetry_is_off_before_the_first_version_probe() {
     assert_eq!(fs::read_to_string(mode).unwrap(), "local\n");
 }
 
+#[cfg(windows)]
+#[test]
+fn msvc_discovery_is_limited_to_rust_build_tools() {
+    for (tool, needs_catalogue) in [
+        ("cargo.exe", true),
+        (r"C:\Tools\RUSTC.EXE", true),
+        ("notrustc.exe", false),
+        ("node.exe", false),
+    ] {
+        let mut cmd = Command::new(tool);
+        cmd.env_clear();
+        windows::rust_build_environment(&mut cmd).unwrap();
+        let vars: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(vars.len(), usize::from(needs_catalogue));
+        if needs_catalogue {
+            assert!(vars[0].0.eq_ignore_ascii_case("ProgramData"));
+            assert!(Path::new(vars[0].1.unwrap()).is_dir());
+        }
+    }
+}
+
 #[test]
 fn debug_registers_only_a_new_owned_process_before_inspection() {
     use std::cell::Cell;

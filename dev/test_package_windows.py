@@ -7,6 +7,22 @@ from unittest import TestCase
 from zipfile import ZipFile
 
 import package_windows as pkg
+from verify_nsis import verify
+
+
+class InstallerTest(TestCase):
+    def test_only_the_nsis_marker_can_change(self):
+        raw = b"MZ__TAURI_BUNDLE_TYPE_VAR_UNKpayload"
+        installed = b"MZ__TAURI_BUNDLE_TYPE_VAR_NSSpayload"
+        verify(raw, installed)
+        for original, other in [
+            (raw, raw), (raw, installed + b"!"), (raw, installed[:-1]),
+            (raw, installed.replace(b"NSS", b"MSI")),
+            (raw, installed.replace(b"payload", b"changed")),
+            (raw + raw, installed + raw), (b"MZ", b"MZ"),
+        ]:
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                verify(original, other)
 
 
 def image(*, machine=0x8664, subsystem=2, dll=False):

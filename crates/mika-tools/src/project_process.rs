@@ -167,6 +167,7 @@ fn private_env(cmd: &mut Command, cwd: &Path, paths: &[PathBuf]) -> io::Result<(
         );
         path.push(root.join("System32"));
         cmd.env("SystemRoot", &root).env("WINDIR", &root);
+        windows::rust_build_environment(cmd)?;
     }
     #[cfg(target_os = "linux")]
     {

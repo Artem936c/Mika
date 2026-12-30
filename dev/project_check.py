@@ -1,5 +1,5 @@
 """Use synthetic project metadata. No live file views or real Git commands."""
-from figure_check import OUTPUT, main
+from figure_check import OUTPUT, hold_reply, main, release_reply
 
 
 def ready(panel):
@@ -65,9 +65,11 @@ def exercise(browser, url):
     assert "LATE_RESPONSE" not in page.locator("body").inner_text()
     assert not panel.locator("pre").count()
     page.goto(start + "&slowproject")
+    panel.wait_for(timeout=90000)
+    hold_reply(page, "review_project")
     ready(panel).click()
     panel.get_by_role("button", name="Остановить").click()
-    page.wait_for_timeout(800)
+    release_reply(page)
     assert not panel.locator("pre").count()
     assert panel.get_by_role("button", name="Выбрать проект").is_enabled()
     assert not errors, errors

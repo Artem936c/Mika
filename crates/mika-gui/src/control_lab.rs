@@ -94,11 +94,7 @@ pub fn control_lab(
         .ok_or_else(|| tr("lab.unavailable"))?;
     match action {
         Action::Cancel => current.cancel(),
-        Action::Resume => {
-            if !current.resume(&source()?, now) {
-                return Err(tr("lab.changed"));
-            }
-        }
+        Action::Resume if !current.resume(&source()?, now) => return Err(tr("lab.changed")),
         _ => {}
     }
     Ok(current.advance(now))

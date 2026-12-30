@@ -31,6 +31,36 @@ use windows_sys::Win32::System::{
     },
 };
 
+/// Rust's MSVC discovery needs the machine's Visual Studio instance catalogue.
+/// Obtain the known folder from Windows instead of inheriting PATH, LIB,
+/// INCLUDE, the user's Cargo settings or an arbitrary ProgramData override.
+pub(super) fn rust_build_environment(cmd: &mut Command) -> io::Result<()> {
+    use std::path::Path;
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT},
+    };
+
+    let program = Path::new(cmd.get_program()).file_name().unwrap_or_default();
+    if !program.eq_ignore_ascii_case("cargo.exe") && !program.eq_ignore_ascii_case("rustc.exe") {
+        return Ok(());
+    }
+    // SAFETY: the known folder returns a COM-allocated, nul-terminated string.
+    // Copy the string and release the allocation even on a conversion error.
+    let folder = unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None)
+            .map_err(io::Error::other)?;
+        let value = ptr.to_string();
+        CoTaskMemFree(Some(ptr.0.cast()));
+        value.map_err(io::Error::other)?
+    };
+    if !Path::new(&folder).is_absolute() || folder.starts_with(r"\\") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    cmd.env("ProgramData", folder);
+    Ok(())
+}
+
 // Stable Rust does not expose Child's primary thread handle. Capture only the
 // suspended child's threads, never a system-wide list. Fail closed if we cannot
 // identify a single thread or its ID was reused before we opened the handle.

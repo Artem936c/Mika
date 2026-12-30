@@ -1,5 +1,5 @@
 """Exercise only the desktop test fixtures. No access to the owner's documents."""
-from figure_check import OUTPUT, main
+from figure_check import OUTPUT, hold_reply, main, release_reply
 
 
 def exercise(browser, url):
@@ -38,10 +38,12 @@ def exercise(browser, url):
     assert not review.locator("details").count()
     page.goto(start + "&slowdocs=1")
     review.wait_for(timeout=90000)
+    hold_reply(page, "review_documents")
     select.click()
     review.get_by_role("button", name="Остановить").click()
     review.get_by_text("Проверка остановлена", exact=True).wait_for()
-    page.wait_for_timeout(550)
+    release_reply(page)
+    review.get_by_text("Проверка остановлена", exact=True).wait_for()
     assert not review.locator("details").count()
     assert select.is_enabled()
     assert not errors, errors

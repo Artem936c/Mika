@@ -16,6 +16,28 @@ OUTPUT = Path(os.environ.get("MIKA_FIGURE_OUTPUT", ROOT / "target/figure-checks"
 OUTPUT.mkdir(exist_ok=True, parents=True)
 
 
+def hold_reply(page, command):
+    """Delay one mock operation so cancellation always precedes its reply."""
+    page.evaluate("""name => {
+        const api=window.__TAURI_INTERNALS__, invoke=api.invoke.bind(api);
+        const gate=new Promise(resolve=>window.finishOperation=resolve);
+        api.invoke=async(cmd,...args)=>{
+            const result=await invoke(cmd,...args);
+            if(cmd===name) {
+                await gate;
+                window.operationReturned=true;
+            }
+            return result;
+        };
+    }""", command)
+
+
+def release_reply(page):
+    page.evaluate("window.finishOperation()")
+    page.wait_for_function("window.operationReturned === true")
+    page.evaluate("new Promise(resolve=>requestAnimationFrame(()=>resolve(true)))")
+
+
 def exercise(browser, url):
     for scale in (1, 1.25, 1.5, 2):
         page = browser.new_page(viewport={"width": 560, "height": 470}, device_scale_factor=scale)
